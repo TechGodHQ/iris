@@ -897,8 +897,7 @@ impl TelegramProvider {
         let result = envelope.into_result()?;
         Ok(result
             .as_array()
-            .map(std::borrow::ToOwned::to_owned)
-            .unwrap_or_default())
+            .map_or_else(Default::default, std::borrow::ToOwned::to_owned))
     }
 
     /// Classify one raw Telegram update for the realtime pipeline.
@@ -912,8 +911,7 @@ impl TelegramProvider {
         let update_id = update
             .get("update_id")
             .and_then(serde_json::Value::as_i64)
-            .map(|id| id.to_string())
-            .unwrap_or_default();
+            .map_or_else(Default::default, |id| id.to_string());
 
         let Some(message_value) = update.get("message") else {
             // Unsupported shape: audited as ignored_update, acknowledged.
