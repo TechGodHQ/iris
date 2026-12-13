@@ -684,7 +684,7 @@ impl ReplayBroker {
                     cancel,
                     completion,
                 });
-                new_controls.push((provider_id.clone(), control.clone()));
+                new_controls.push((provider_id.clone(), control));
                 demands.push(ProviderDemand {
                     provider_id: provider_id.clone(),
                     generation,
@@ -879,20 +879,18 @@ impl ReplayBroker {
                     .any(|provider| provider == &event.provider_id)
             })
         };
-        let replay = after
-            .map(|cursor| {
-                state
-                    .retained
-                    .iter()
-                    .filter(|event| {
-                        event.cursor.sequence > cursor.sequence
-                            && filter.matches(event)
-                            && matches_provider(event)
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let replay = after.map_or_else(Default::default, |cursor| {
+            state
+                .retained
+                .iter()
+                .filter(|event| {
+                    event.cursor.sequence > cursor.sequence
+                        && filter.matches(event)
+                        && matches_provider(event)
+                })
+                .cloned()
+                .collect()
+        });
         let id = state.next_subscriber_id;
         state.next_subscriber_id = state
             .next_subscriber_id
