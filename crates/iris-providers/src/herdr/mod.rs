@@ -372,8 +372,9 @@ fn workspace_ids(data: &Map<String, Value>) -> Vec<&str> {
     }
     data.get("workspace_ids")
         .and_then(Value::as_array)
-        .map(|ids| ids.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+        .map_or_else(Default::default, |ids| {
+            ids.iter().filter_map(Value::as_str).collect()
+        })
 }
 
 fn workspace_id_from_tab_event(data: &Map<String, Value>) -> Option<&str> {

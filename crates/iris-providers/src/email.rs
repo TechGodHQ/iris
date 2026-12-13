@@ -816,9 +816,9 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
     EmailEnvelope {
         source_id,
         subject: parsed.subject().map(ToOwned::to_owned),
-        from: parsed.from().map(addresses).unwrap_or_default(),
-        to: parsed.to().map(addresses).unwrap_or_default(),
-        cc: parsed.cc().map(addresses).unwrap_or_default(),
+        from: parsed.from().map_or_else(Default::default, addresses),
+        to: parsed.to().map_or_else(Default::default, addresses),
+        cc: parsed.cc().map_or_else(Default::default, addresses),
         date: parsed
             .date()
             .and_then(|date| Utc.timestamp_opt(date.to_timestamp(), 0).single())
@@ -826,8 +826,7 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
         body: parsed
             .body_text(0)
             .or_else(|| parsed.body_html(0))
-            .map(std::borrow::Cow::into_owned)
-            .unwrap_or_default(),
+            .map_or_else(Default::default, std::borrow::Cow::into_owned),
         attachments,
         raw_attachments: parsed_attachments,
         references: header_text_values(parsed.references()),
@@ -859,9 +858,9 @@ fn parse_lossy_email(raw: &[u8]) -> EmailEnvelope {
         body: body.trim().to_owned(),
         attachments: Vec::new(),
         raw_attachments: Vec::new(),
-        references: first_header(&headers, "references")
-            .map(|value| value.split_whitespace().map(ToOwned::to_owned).collect())
-            .unwrap_or_default(),
+        references: first_header(&headers, "references").map_or_else(Default::default, |value| {
+            value.split_whitespace().map(ToOwned::to_owned).collect()
+        }),
         in_reply_to: first_header(&headers, "in-reply-to"),
     }
 }
@@ -1429,8 +1428,7 @@ mod tests {
         let header_line = |prefix: &str| -> String {
             text.lines()
                 .find(|line| line.starts_with(prefix))
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default()
+                .map_or_else(Default::default, std::string::ToString::to_string)
         };
 
         assert_eq!(

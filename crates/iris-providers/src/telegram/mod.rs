@@ -1604,11 +1604,10 @@ mod tests {
                     part.to_ascii_lowercase()
                         .contains(&format!("form-data; name=\"{name}\""))
                 })
-                .map(|part| {
+                .map_or_else(Default::default, |part| {
                     let idx = part.find("\r\n\r\n").map_or(part.len(), |i| i + 4);
                     part[idx..].trim_end_matches("\r\n").to_owned()
                 })
-                .unwrap_or_default()
         };
         // Every form should carry chat_id and caption text fields plus the
         // media file part.
