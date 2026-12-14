@@ -1,6 +1,7 @@
 //! Email provider backed by IMAP for reads and SMTP for sends.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -173,8 +174,32 @@ impl EmailProvider {
         let mut session = client
             .login(&self.username, &self.password)
             .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result = Self::fetch_messages_from_session(
+            &mut session,
+            &self.mailbox,
+            options,
+            self.page_size,
+            self.max_messages,
+        );
+        let _ = session.logout();
+        result
+    }
+
+    /// Run the read-only IMAP read path on an authenticated session.
+    ///
+    /// The read path must never mutate mailbox state: `EXAMINE` selects the
+    /// mailbox read-only, and `BODY.PEEK[]` fetches the body without setting
+    /// `\Seen` (RFC 3501 §6.3.2 and §6.4.5). Kept generic over the transport
+    /// so a scripted test session can verify the exact commands issued.
+    fn fetch_messages_from_session<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        mailbox: &str,
+        options: &FetchOptions,
+        page_size: u32,
+        max_messages: u32,
+    ) -> Result<FetchResult> {
         let mailbox = session
-            .select(&self.mailbox)
+            .examine(mailbox)
             .map_err(|error| IrisError::Provider {
                 provider: PROVIDER_ID.into(),
                 message: error.to_string(),
@@ -188,10 +213,9 @@ impl EmailProvider {
                 message: error.to_string(),
             })?;
         let mut uids: Vec<_> = uids.into_iter().collect();
-        uids = select_uids(uids, options, self.max_messages);
+        uids = select_uids(uids, options, max_messages);
 
         if uids.is_empty() {
-            let _ = session.logout();
             return Ok(FetchResult {
                 messages: Vec::new(),
                 uid_validity,
@@ -205,7 +229,7 @@ impl EmailProvider {
 
         // Fetch in pages to avoid sending one massive request that could
         // overwhelm the server or consume excessive memory.
-        let page_size = self.page_size as usize;
+        let page_size = page_size as usize;
         let mut messages = Vec::with_capacity(uids.len());
         for chunk in uids.chunks(page_size) {
             let sequence = chunk
@@ -213,13 +237,12 @@ impl EmailProvider {
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let fetches =
-                session
-                    .uid_fetch(sequence, "RFC822")
-                    .map_err(|error| IrisError::Provider {
-                        provider: PROVIDER_ID.into(),
-                        message: error.to_string(),
-                    })?;
+            let fetches = session
+                .uid_fetch(sequence, "BODY.PEEK[]")
+                .map_err(|error| IrisError::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: error.to_string(),
+                })?;
             for fetch in &fetches {
                 if let Some(body) = fetch.body() {
                     messages.push(parse_email(body));
@@ -227,7 +250,6 @@ impl EmailProvider {
             }
         }
 
-        let _ = session.logout();
         Ok(FetchResult {
             messages,
             uid_validity,
@@ -1728,5 +1750,110 @@ mod tests {
                 assert_eq!(sent.body, "see attached");
             }
         }
+    }
+
+    /// Minimal scripted IMAP transport: serves a canned server response and
+    /// records every byte the client writes. This lets the read path be
+    /// exercised through the real `imap` client without a live server or any
+    /// weakening of production TLS verification.
+    #[derive(Debug)]
+    struct ScriptedImapStream {
+        response: Vec<u8>,
+        position: usize,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl ScriptedImapStream {
+        fn new(response: Vec<u8>, written: Arc<Mutex<Vec<u8>>>) -> Self {
+            Self {
+                response,
+                position: 0,
+                written,
+            }
+        }
+    }
+
+    impl Read for ScriptedImapStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.position >= self.response.len() {
+                return Ok(0);
+            }
+            let len = (self.response.len() - self.position).min(buf.len());
+            buf[..len].copy_from_slice(&self.response[self.position..self.position + len]);
+            self.position += len;
+            Ok(len)
+        }
+    }
+
+    impl Write for ScriptedImapStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_path_issues_examine_and_body_peek_without_setting_seen() {
+        let body = b"Message-ID: <peek@example.com>\r\nSubject: unread\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\nstill unread\r\n";
+        let mut script = Vec::new();
+        script.extend_from_slice(b"* OK mock IMAP ready\r\n");
+        script.extend_from_slice(b"a1 OK LOGIN completed\r\n");
+        script.extend_from_slice(b"* 1 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n");
+        script.extend_from_slice(b"a2 OK EXAMINE completed\r\n");
+        script.extend_from_slice(b"* SEARCH 1\r\n");
+        script.extend_from_slice(b"a3 OK SEARCH completed\r\n");
+        script.extend_from_slice(
+            format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n", body.len()).as_bytes(),
+        );
+        script.extend_from_slice(body);
+        script.extend_from_slice(b")\r\n");
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut client = imap::Client::new(ScriptedImapStream::new(script, written.clone()));
+        client.read_greeting().expect("greeting");
+        let mut session = client
+            .login("alice@example.com", "secret")
+            .expect("login against the scripted session");
+        let result = EmailProvider::fetch_messages_from_session(
+            &mut session,
+            "INBOX",
+            &FetchOptions::default(),
+            50,
+            500,
+        )
+        .expect("read path succeeds against the scripted session");
+
+        assert_eq!(result.uid_validity, Some(42));
+        assert_eq!(result.last_uid, Some(1));
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].subject.as_deref(), Some("unread"));
+        assert_eq!(result.messages[0].body, "still unread\r\n");
+
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("a2 EXAMINE \"INBOX\"\r\n"),
+            "read path must open the mailbox read-only with EXAMINE: {commands}"
+        );
+        assert!(
+            commands.contains("a4 UID FETCH 1 BODY.PEEK[]\r\n"),
+            "read path must fetch with BODY.PEEK[]: {commands}"
+        );
+        assert!(
+            !commands.contains("SELECT "),
+            "read path must never use SELECT: {commands}"
+        );
+        assert!(
+            !commands.contains("RFC822"),
+            "read path must never use RFC822: {commands}"
+        );
+        assert!(
+            !commands.contains("BODY[]"),
+            "read path must never request BODY[] (only BODY.PEEK[]): {commands}"
+        );
     }
 }
