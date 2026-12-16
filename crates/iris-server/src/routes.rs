@@ -612,6 +612,25 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
             }),
         )
             .into_response(),
+        Ok(IngestOutcome::AlreadyPresent) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"outcome": "already_present"})),
+        )
+            .into_response(),
+        Ok(IngestOutcome::ArchivedThread) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "batch would change an archived thread".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(IngestOutcome::MessageConflict) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "message identity conflicts with an existing stored payload".to_string(),
+            }),
+        )
+            .into_response(),
         Err(IrisError::Storage(error) | IrisError::Transport(error)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ErrorResponse { error }),

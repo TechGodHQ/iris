@@ -26,7 +26,10 @@ use iris_core::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{LocalFsIngestStore, ingest::read_state};
+use crate::{
+    LocalFsIngestStore,
+    ingest::{archived_generation, read_state},
+};
 
 /// Maximum number of active retained snapshot records per backend.
 const SNAPSHOT_CAPACITY: usize = 1_024;
@@ -262,6 +265,13 @@ fn snapshot_content(
         }
         RetainedOperation::Threads => {
             let mut items: Vec<Thread> = state.threads.values().cloned().collect();
+            for thread in &mut items {
+                if let Some(generation) =
+                    archived_generation(state, &thread.source, &thread.source_id)
+                {
+                    mark_thread_archived(&mut thread.metadata, generation);
+                }
+            }
             items.sort_by(compare_threads);
             let oldest = items.iter().map(|thread| thread.last_message_at).min();
             let newest = items.iter().map(|thread| thread.last_message_at).max();
@@ -340,6 +350,21 @@ fn coverage_summary(
     }
 }
 
+/// Expose archive state and its commit generation in the normalized metadata
+/// without changing any other pinned thread value.
+fn mark_thread_archived(metadata: &mut serde_json::Value, generation: u64) {
+    if !metadata.is_object() {
+        *metadata = serde_json::json!({});
+    }
+    if let Some(object) = metadata.as_object_mut() {
+        object.insert("archived".to_owned(), serde_json::Value::Bool(true));
+        object.insert(
+            "archive_generation".to_owned(),
+            serde_json::Value::from(generation),
+        );
+    }
+}
+
 fn page_from_record(record: &SnapshotRecord, limit: u32, cursor: String) -> RetainedQueryResult {
     let start = record.position.min(record.items.len());
     let end = start.saturating_add(limit as usize).min(record.items.len());
@@ -350,25 +375,30 @@ fn page_from_record(record: &SnapshotRecord, limit: u32, cursor: String) -> Reta
         commit_generation: record.commit_generation,
         captured_at: record.captured_at,
     };
-    let coverage = record.coverage.clone();
     match &record.items {
-        SnapshotItems::Messages(items) => RetainedQueryResult::Messages(RetainedPage {
-            items: items[start..end].to_vec(),
-            next_cursor,
-            snapshot,
-            coverage,
-        }),
+        SnapshotItems::Messages(items) => {
+            // Attachment-content coverage describes the returned page values,
+            // while the other coverage fields stay snapshot-scoped.
+            let mut coverage = record.coverage.clone();
+            coverage.attachment_content = attachment_content_status(&items[start..end]);
+            RetainedQueryResult::Messages(RetainedPage {
+                items: items[start..end].to_vec(),
+                next_cursor,
+                snapshot,
+                coverage,
+            })
+        }
         SnapshotItems::Threads(items) => RetainedQueryResult::Threads(RetainedPage {
             items: items[start..end].to_vec(),
             next_cursor,
             snapshot,
-            coverage,
+            coverage: record.coverage.clone(),
         }),
         SnapshotItems::Contacts(items) => RetainedQueryResult::Contacts(RetainedPage {
             items: items[start..end].to_vec(),
             next_cursor,
             snapshot,
-            coverage,
+            coverage: record.coverage.clone(),
         }),
     }
 }
@@ -456,8 +486,8 @@ fn advance(record: &mut SnapshotRecord, limit: u32) {
 mod tests {
     use chrono::{TimeZone, Utc};
     use iris_core::{
-        Contact, IngestBatch, IngestMutation, IngestStore, Message, MessageKind, RetainedError,
-        RetainedOperation, RetainedQuery, Thread,
+        Attachment, Contact, IngestBatch, IngestMutation, IngestOutcome, IngestStore, Message,
+        MessageKind, RetainedError, RetainedOperation, RetainedQuery, Thread,
     };
     use serde_json::json;
 
@@ -899,5 +929,180 @@ mod tests {
         evict_lru(&mut records);
         assert!(!records.contains_key("00000000000000000000000000000000"));
         assert!(records.contains_key("00000000000000000000000000000002"));
+    }
+
+    #[tokio::test]
+    async fn archived_thread_exposes_metadata_and_remains_readable() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        seed(&store).await;
+        let archive = batch(
+            "event-2",
+            vec![IngestMutation::ArchiveThread {
+                source: "telegram".into(),
+                source_id: "chat-7".into(),
+            }],
+        );
+        assert!(matches!(
+            store.apply_batch(archive).await.unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+
+        let threads = page_threads(
+            store
+                .retained_page(query(RetainedOperation::Threads, 50, None))
+                .await,
+        );
+        let archived = threads
+            .items
+            .iter()
+            .find(|thread| thread.id == THREAD_A)
+            .unwrap();
+        assert_eq!(archived.metadata.get("archived"), Some(&json!(true)));
+        assert_eq!(archived.metadata.get("archive_generation"), Some(&json!(2)));
+        let live = threads
+            .items
+            .iter()
+            .find(|thread| thread.id == THREAD_B)
+            .unwrap();
+        assert!(live.metadata.get("archived").is_none());
+
+        // Archived threads remain readable; the message history is untouched.
+        let page = page_messages(
+            store
+                .retained_page(query(
+                    RetainedOperation::Messages {
+                        thread_id: THREAD_A,
+                    },
+                    50,
+                    None,
+                ))
+                .await,
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, MESSAGE_A1);
+        assert_eq!(page.items[0].body, "same body");
+    }
+
+    #[tokio::test]
+    async fn attachment_content_coverage_tracks_the_returned_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        let mut with_attachment = message(MESSAGE_A2, THREAD_A, "attached", 20);
+        with_attachment.attachments.push(Attachment {
+            id: Uuid::from_u128(5),
+            mime_type: "text/plain".into(),
+            url: "iris://attachment/5".into(),
+            filename: None,
+            size: None,
+        });
+        store
+            .apply_batch(batch(
+                "event-1",
+                vec![
+                    IngestMutation::UpsertThread(thread(THREAD_A, "chat-7", 20)),
+                    IngestMutation::AppendMessage(message(MESSAGE_A1, THREAD_A, "plain", 10)),
+                    IngestMutation::AppendMessage(with_attachment),
+                ],
+            ))
+            .await
+            .unwrap();
+
+        let page_one = page_messages(
+            store
+                .retained_page(query(
+                    RetainedOperation::Messages {
+                        thread_id: THREAD_A,
+                    },
+                    1,
+                    None,
+                ))
+                .await,
+        );
+        assert_eq!(page_one.items[0].id, MESSAGE_A1);
+        assert_eq!(
+            page_one.coverage.attachment_content,
+            AttachmentContentStatus::NotApplicable
+        );
+        let cursor = page_one.next_cursor.clone().unwrap();
+        let page_two = page_messages(
+            store
+                .retained_page(query(
+                    RetainedOperation::Messages {
+                        thread_id: THREAD_A,
+                    },
+                    1,
+                    Some(cursor),
+                ))
+                .await,
+        );
+        assert_eq!(page_two.items[0].id, MESSAGE_A2);
+        assert_eq!(
+            page_two.coverage.attachment_content,
+            AttachmentContentStatus::Complete
+        );
+
+        // Snapshot-scoped coverage fields stay pinned across both pages.
+        assert_eq!(page_one.coverage.as_of_generation, 1);
+        assert_eq!(page_two.coverage.as_of_generation, 1);
+        assert_eq!(
+            page_one.snapshot.commit_generation,
+            page_two.snapshot.commit_generation
+        );
+    }
+
+    #[tokio::test]
+    async fn thread_upsert_cannot_regress_last_message_at() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        store
+            .apply_batch(batch(
+                "event-1",
+                vec![
+                    IngestMutation::UpsertThread(thread(THREAD_A, "chat-7", 30)),
+                    IngestMutation::AppendMessage(message(MESSAGE_A1, THREAD_A, "body", 30)),
+                ],
+            ))
+            .await
+            .unwrap();
+        store
+            .apply_batch(batch(
+                "event-2",
+                vec![IngestMutation::UpsertThread(thread(THREAD_A, "chat-7", 5))],
+            ))
+            .await
+            .unwrap();
+        let threads = page_threads(
+            store
+                .retained_page(query(RetainedOperation::Threads, 50, None))
+                .await,
+        );
+        let restored = threads
+            .items
+            .iter()
+            .find(|thread| thread.id == THREAD_A)
+            .unwrap();
+        assert_eq!(restored.last_message_at, Utc.timestamp_opt(30, 0).unwrap());
+
+        // Even an upsert claiming a newer timestamp cannot exceed the maximum
+        // accepted message timestamp.
+        store
+            .apply_batch(batch(
+                "event-3",
+                vec![IngestMutation::UpsertThread(thread(THREAD_A, "chat-7", 50))],
+            ))
+            .await
+            .unwrap();
+        let threads = page_threads(
+            store
+                .retained_page(query(RetainedOperation::Threads, 50, None))
+                .await,
+        );
+        let pinned = threads
+            .items
+            .iter()
+            .find(|thread| thread.id == THREAD_A)
+            .unwrap();
+        assert_eq!(pinned.last_message_at, Utc.timestamp_opt(30, 0).unwrap());
     }
 }

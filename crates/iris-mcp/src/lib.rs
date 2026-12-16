@@ -277,6 +277,15 @@ impl McpServer {
             IngestOutcome::ReplayConflict => {
                 anyhow::bail!("replay key conflicts with an existing batch")
             }
+            IngestOutcome::AlreadyPresent => {
+                json!({"outcome": "already_present"})
+            }
+            IngestOutcome::ArchivedThread => {
+                anyhow::bail!("batch would change an archived thread")
+            }
+            IngestOutcome::MessageConflict => {
+                anyhow::bail!("message identity conflicts with an existing stored payload")
+            }
         })
     }
 
