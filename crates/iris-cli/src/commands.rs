@@ -2,12 +2,13 @@
 
 use clap::Args;
 use iris_core::{
-    AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, MessageProvider,
-    OutboundAttachment, OutboundMessage,
+    AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, IrisError, MessageProvider,
+    OutboundAttachment, OutboundMessage, RetainedError,
 };
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
 };
+use iris_providers::retained::{RetainedQueryService, retained_error_json};
 
 use crate::generated;
 
@@ -67,6 +68,9 @@ async fn execute_generated_operation(
         "list_messages" => list_messages(serde_json::from_value(parameters)?).await,
         "list_threads" => list_threads(serde_json::from_value(parameters)?).await,
         "list_contacts" => list_contacts(serde_json::from_value(parameters)?).await,
+        "list_messages_v2" => list_messages_v2(serde_json::from_value(parameters)?).await,
+        "list_threads_v2" => list_threads_v2(serde_json::from_value(parameters)?).await,
+        "list_contacts_v2" => list_contacts_v2(serde_json::from_value(parameters)?).await,
         "send_message" => send_message(serde_json::from_value(parameters)?).await,
         "audit_query" => audit_query(serde_json::from_value(parameters)?).await,
         "ingest_batch" => ingest_batch(serde_json::from_value(parameters)?).await,
@@ -171,6 +175,51 @@ async fn list_contacts(args: generated::ListContactsArgs) -> anyhow::Result<()> 
         contacts.truncate(limit as usize);
     }
     print_json(&contacts)
+}
+
+fn retained_service() -> anyhow::Result<RetainedQueryService> {
+    let config = load_default_config()?;
+    let (store, _, _) = ingest_configuration(&config);
+    let Some(store) = store else {
+        return Err(
+            iris_core::IrisError::Retained(RetainedError::StoreUnavailable(
+                "ingest service is not configured".to_owned(),
+            ))
+            .into(),
+        );
+    };
+    Ok(RetainedQueryService::new(store))
+}
+
+async fn list_messages_v2(args: generated::ListMessagesV2Args) -> anyhow::Result<()> {
+    let service = retained_service()?;
+    match service
+        .list_messages(&args.thread_id, args.limit, args.cursor)
+        .await
+    {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(retained_cli_error(&error)),
+    }
+}
+
+async fn list_threads_v2(args: generated::ListThreadsV2Args) -> anyhow::Result<()> {
+    let service = retained_service()?;
+    match service.list_threads(args.limit, args.cursor).await {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(retained_cli_error(&error)),
+    }
+}
+
+async fn list_contacts_v2(args: generated::ListContactsV2Args) -> anyhow::Result<()> {
+    let service = retained_service()?;
+    match service.list_contacts(args.limit, args.cursor).await {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(retained_cli_error(&error)),
+    }
+}
+
+fn retained_cli_error(error: &IrisError) -> anyhow::Error {
+    anyhow::anyhow!(retained_error_json(error).to_string())
 }
 
 async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {

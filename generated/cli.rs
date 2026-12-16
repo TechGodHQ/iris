@@ -12,6 +12,12 @@ pub enum GeneratedCommand {
     ListThreads(ListThreadsArgs),
     /// List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     ListContacts(ListContactsArgs),
+    /// List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
+    ListMessagesV2(ListMessagesV2Args),
+    /// List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    ListThreadsV2(ListThreadsV2Args),
+    /// List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    ListContactsV2(ListContactsV2Args),
     /// Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it.
     SendMessage(SendMessageArgs),
     /// Query tamper-evident provider audit events.
@@ -28,6 +34,9 @@ impl GeneratedCommand {
             Self::ListMessages(_) => "list_messages",
             Self::ListThreads(_) => "list_threads",
             Self::ListContacts(_) => "list_contacts",
+            Self::ListMessagesV2(_) => "list_messages_v2",
+            Self::ListThreadsV2(_) => "list_threads_v2",
+            Self::ListContactsV2(_) => "list_contacts_v2",
             Self::SendMessage(_) => "send_message",
             Self::AuditQuery(_) => "audit_query",
             Self::IngestBatch(_) => "ingest_batch",
@@ -40,6 +49,9 @@ impl GeneratedCommand {
             Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone()}),
             Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListThreadsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListContactsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "subject": args.subject.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
             Self::AuditQuery(args) => serde_json::json!({"provider": args.provider.clone(), "action": args.action.clone(), "since": args.since.clone(), "until": args.until.clone(), "source_id": args.source_id.clone(), "limit": args.limit.clone()}),
             Self::IngestBatch(args) => serde_json::json!({"batch": args.batch.clone()}),
@@ -76,6 +88,38 @@ pub struct ListContactsArgs {
     #[arg(long)]
     pub limit: Option<u32>,
     /// Contact ID cursor; returns contacts after this ID in deterministic sort order.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListMessagesV2Args {
+    /// Exact canonical retained thread ID.
+    pub thread_id: String,
+    /// Maximum number of retained messages to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListThreadsV2Args {
+    /// Maximum number of retained threads to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListContactsV2Args {
+    /// Maximum number of retained contacts to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
     #[arg(long)]
     pub cursor: Option<String>,
 }

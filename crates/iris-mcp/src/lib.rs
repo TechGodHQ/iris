@@ -8,8 +8,10 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, AuditLog, Contact, IngestBatch, IngestOutcome,
-    IngestStore, IrisError, Message, MessageProvider, OutboundMessage, Thread,
+    IngestStore, IrisError, Message, MessageProvider, OutboundMessage, RetainedError, RetainedPage,
+    Thread,
 };
+use iris_providers::retained::{RetainedQueryService, retained_error_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -101,6 +103,18 @@ impl McpServer {
             "list_threads" => serde_json::to_value(self.list_threads(&request.arguments).await?)?,
             "list_contacts" => serde_json::to_value(self.list_contacts(&request.arguments).await?)?,
             "list_messages" => serde_json::to_value(self.list_messages(&request.arguments).await?)?,
+            "list_messages_v2" => match self.list_messages_v2(&request.arguments).await {
+                Ok(page) => json!(page),
+                Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
+            },
+            "list_threads_v2" => match self.list_threads_v2(&request.arguments).await {
+                Ok(page) => json!(page),
+                Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
+            },
+            "list_contacts_v2" => match self.list_contacts_v2(&request.arguments).await {
+                Ok(page) => json!(page),
+                Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
+            },
             "send_message" => serde_json::to_value(self.send_message(&request.arguments).await?)?,
             "audit_query" => serde_json::to_value(self.audit_query(&request.arguments).await?)?,
             "ingest_batch" => serde_json::to_value(self.ingest_batch(&request.arguments).await?)?,
@@ -173,6 +187,49 @@ impl McpServer {
         messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
         truncate_limit(&mut messages, args.limit);
         Ok(messages)
+    }
+
+    fn retained_service(&self) -> std::result::Result<RetainedQueryService, IrisError> {
+        let Some(store) = self.ingest.as_ref() else {
+            return Err(RetainedError::StoreUnavailable(
+                "ingest service is not configured".to_owned(),
+            )
+            .into());
+        };
+        Ok(RetainedQueryService::new(store.clone()))
+    }
+
+    async fn list_messages_v2(
+        &self,
+        arguments: &Value,
+    ) -> std::result::Result<RetainedPage<Message>, IrisError> {
+        let args: ListMessagesV2Args = serde_json::from_value(arguments.clone())
+            .map_err(|error| RetainedError::QueryInvalid(error.to_string()))?;
+        self.retained_service()?
+            .list_messages(&args.thread_id, args.limit, args.cursor)
+            .await
+    }
+
+    async fn list_threads_v2(
+        &self,
+        arguments: &Value,
+    ) -> std::result::Result<RetainedPage<Thread>, IrisError> {
+        let args: ListPageArgs = serde_json::from_value(arguments.clone())
+            .map_err(|error| RetainedError::QueryInvalid(error.to_string()))?;
+        self.retained_service()?
+            .list_threads(args.limit, args.cursor)
+            .await
+    }
+
+    async fn list_contacts_v2(
+        &self,
+        arguments: &Value,
+    ) -> std::result::Result<RetainedPage<Contact>, IrisError> {
+        let args: ListPageArgs = serde_json::from_value(arguments.clone())
+            .map_err(|error| RetainedError::QueryInvalid(error.to_string()))?;
+        self.retained_service()?
+            .list_contacts(args.limit, args.cursor)
+            .await
     }
 
     async fn send_message(&self, arguments: &Value) -> anyhow::Result<Message> {
@@ -325,6 +382,19 @@ struct ListArgs {
     cursor: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct ListMessagesV2Args {
+    thread_id: String,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListPageArgs {
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThreadCursor {
     timestamp: chrono::DateTime<chrono::Utc>,
@@ -424,7 +494,7 @@ struct _ProtocolMarker;
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    use iris_core::{AuditAction, AuditEvent, AuditLog};
+    use iris_core::{AuditAction, AuditEvent, AuditLog, IngestMutation};
     use iris_providers::mock::MockProvider;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -558,10 +628,11 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).expect("response JSON"))
             .collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0]["result"]["tools"].as_array().expect("tools").len(),
-            6
-        );
+        let tools = lines[0]["result"]["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 9);
+        assert!(tools.iter().any(|tool| tool["name"] == "list_messages_v2"));
+        assert!(tools.iter().any(|tool| tool["name"] == "list_threads_v2"));
+        assert!(tools.iter().any(|tool| tool["name"] == "list_contacts_v2"));
         assert_eq!(lines[1]["result"]["isError"], false);
     }
 
@@ -781,5 +852,157 @@ mod tests {
                 .all(|required| required != "subject")
         );
         assert_eq!(tools["locations"]["send_message"]["subject"], "body");
+    }
+
+    fn retained_batch() -> IngestBatch {
+        let thread_id = uuid::Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
+        let contact = Contact {
+            id: uuid::Uuid::from_u128(0x57bf99da_9912_556e_9da8_042d8a8eb276),
+            source: "alpha".into(),
+            provider_instance: Some("alpha.primary".into()),
+            source_id: "actor-42".into(),
+            display_name: Some("Actor".into()),
+            avatar_url: None,
+            metadata: json!({}),
+        };
+        IngestBatch {
+            source: "alpha".into(),
+            replay_key: "event-1".into(),
+            mutations: vec![
+                IngestMutation::UpsertContact(contact.clone()),
+                IngestMutation::UpsertThread(Thread {
+                    id: thread_id,
+                    source: "alpha".into(),
+                    provider_instance: Some("alpha.primary".into()),
+                    source_id: "chat-7".into(),
+                    title: Some("chat-7".into()),
+                    participants: vec![],
+                    last_message_at: Utc.timestamp_opt(1_700_000_100, 0).unwrap(),
+                    unread_count: None,
+                    metadata: json!({}),
+                }),
+                IngestMutation::AppendMessage(Message {
+                    id: uuid::Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a),
+                    thread_id,
+                    source: "alpha".into(),
+                    source_id: "m-1".into(),
+                    sender: contact,
+                    kind: iris_core::MessageKind::Text,
+                    body: "same body".into(),
+                    attachments: vec![],
+                    timestamp: Utc.timestamp_opt(1_700_000_100, 0).unwrap(),
+                    is_outbound: false,
+                    metadata: json!({}),
+                }),
+            ],
+            cursor: None,
+            audit: None,
+        }
+    }
+
+    fn tool_payload(response: &Value) -> Value {
+        serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool result text"),
+        )
+        .expect("tool result JSON")
+    }
+
+    fn retained_server(path: &std::path::Path) -> McpServer {
+        McpServer::new(
+            Vec::new(),
+            Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-mcp-retained-audit",
+            )),
+        )
+        .with_ingest(
+            Arc::new(iris_storage::LocalFsIngestStore::new(path)),
+            ["alpha".to_string()],
+            ["alpha".to_string()],
+        )
+    }
+
+    #[tokio::test]
+    async fn retained_v2_tools_read_durable_store_without_providers() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = retained_server(temp.path());
+        let batch = retained_batch();
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ingest_batch",
+                    "arguments": {"batch": serde_json::to_value(&batch).unwrap()},
+                },
+            }))
+            .await;
+        assert_eq!(response["result"]["isError"], false);
+
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_messages_v2",
+                    "arguments": {
+                        "thread_id": "e19600b3-8000-570d-96c2-ee3759283b99",
+                        "limit": 1,
+                    },
+                },
+            }))
+            .await;
+        let first = tool_payload(&response);
+        assert_eq!(first["items"][0]["body"], "same body");
+        assert_eq!(first["snapshot"]["commit_generation"], 1);
+        assert_eq!(first["coverage"]["status"], "partial");
+        assert!(first["next_cursor"].is_null());
+
+        let restarted = retained_server(temp.path());
+        let threads_response = restarted
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "list_threads_v2", "arguments": {}},
+            }))
+            .await;
+        let threads = tool_payload(&threads_response);
+        assert_eq!(
+            threads["items"][0]["id"],
+            "e19600b3-8000-570d-96c2-ee3759283b99"
+        );
+
+        let contacts_response = restarted
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "list_contacts_v2", "arguments": {}},
+            }))
+            .await;
+        let contacts = tool_payload(&contacts_response);
+        assert_eq!(contacts["items"][0]["source_id"], "actor-42");
+
+        let bad_cursor = restarted
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_messages_v2",
+                    "arguments": {
+                        "thread_id": "e19600b3-8000-570d-96c2-ee3759283b99",
+                        "cursor": "zzz",
+                    },
+                },
+            }))
+            .await;
+        assert_eq!(bad_cursor["result"]["isError"], true);
+        let error = tool_payload(&bad_cursor);
+        assert_eq!(error["error"], "retained_cursor_invalid");
     }
 }
