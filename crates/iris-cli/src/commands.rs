@@ -11,6 +11,9 @@ use iris_providers::config::{
 
 use crate::generated;
 
+/// Default bind address for `iris serve`.
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:9876";
+
 /// Serve arguments.
 #[derive(Args)]
 pub struct ServeArgs {
@@ -18,7 +21,7 @@ pub struct ServeArgs {
     #[arg(short, long)]
     pub config: Option<std::path::PathBuf>,
     /// Address to bind.
-    #[arg(short, long, default_value = "127.0.0.1:9876")]
+    #[arg(short, long, default_value = DEFAULT_SERVE_BIND)]
     pub addr: String,
 }
 
@@ -282,7 +285,7 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
 /// `subscribe_events` — the generated `iris watch` surface.
 ///
 /// Streams `GET /v1/events` from `IRIS_SERVER_URL` (default
-/// `http://127.0.0.1:3000`): every `message` JSON is written unchanged as
+/// `http://127.0.0.1:9876`): every `message` JSON is written unchanged as
 /// one stdout line by default, or as a `{cursor, message}` checkpoint envelope
 /// with `--include-cursor`; `error` diagnostics go to stderr, and the
 /// process exits non-zero when the selected stream or all aggregate
@@ -458,6 +461,15 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use iris_core::{AuditAction, AuditEvent};
+
+    #[test]
+    fn watch_default_url_matches_serve_default_bind() {
+        assert_eq!(
+            crate::watch::DEFAULT_SERVER_URL,
+            format!("http://{DEFAULT_SERVE_BIND}"),
+            "iris watch's default URL and iris serve's default bind must stay aligned"
+        );
+    }
 
     #[tokio::test]
     async fn audit_query_returns_filtered_entries_from_the_cli_runtime() {
