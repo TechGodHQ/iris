@@ -1,0 +1,1275 @@
+{
+  "contract": "claude-hooks/v1",
+  "schema_version": 1,
+  "status": "PROPOSED contract examples; not runtime tests. Phase 1 of COD-495 only.",
+  "source_semantics_owner": "crates/iris-providers/src/claude_hooks/ (future implementation; not present in Phase 1)",
+  "identity_rule": {
+    "reference": "openspec/changes/add-ingested-inbox/design.md:214-235 (COD-491, merged)",
+    "namespace_constant": "INGESTED_INBOX_V1_NAMESPACE",
+    "domain": "iris.ingested-inbox/v1",
+    "encoding": "UUIDv5 over a length-prefixed UTF-8 canonical tuple with the record kind after the literal domain (COD-491 design.md:226-235)",
+    "note": "Phase 1 does not fix the namespace UUID value or the concrete length-prefix encoding; both are implementation-owned. Each case records the exact tuple inputs and derivation. A later runtime test computes the UUIDv5 values under the COD-491 namespace. No identity is derived from body text, display names, or guessed sender identities."
+  },
+  "matrix": {
+    "stop_turn_ended": "A Stop occurrence normalizes to event_kind turn_ended; Stop means turn ended, not task success.",
+    "notification_attention": "Notification attention types normalize to event_kind attention_required; non-attention types are ignored; a notification is never an answer.",
+    "stop_hook_active_repeat": "A repeated Stop with stop_hook_active=true is ignored to prevent a continuation-loop duplicate.",
+    "stop_failure_disabled": "StopFailure stays disabled and unsupported until installed-version support is verified; it never fabricates execution_error.",
+    "duplicate_occurrence_retry": "A retry with the same occurrence identity and canonical payload reuses the same message identity and replay record.",
+    "identical_text_distinct_occurrences": "Distinct occurrences with identical text remain distinct messages; body text is never a deduplication key.",
+    "two_installations_share_session": "Two installations may reuse one session ID without identity collision.",
+    "occurrence_id_repeats_across_sessions": "Two sessions in one installation may reuse an occurrence ID without identity collision.",
+    "unsupported_or_missing_metadata": "Unsupported hooks, missing required fields, and unverified events have explicit outcomes; no fabricated success.",
+    "unknown_or_malformed_input": "Malformed JSON and malformed field types are explicitly rejected; the pure mapper never receives a fabricated payload.",
+    "missing_or_empty_optional_fields": "Optional fields such as turn_id and prompt_id are absent from output metadata when not supplied or empty.",
+    "unicode_quoted_multiline_text": "Opted-in body text is preserved exactly, including Unicode, quotes, and multiline content.",
+    "content_consent": "Only opted-in text populates the body; missing consent retains provenance with an empty body and is not selectable by Rite.",
+    "mirrored_outbound_event": "A mirrored owner-originated occurrence is outbound only from an explicit source-authoritative fact."
+  },
+  "cases": [
+    {
+      "name": "stop-turn-ended-basic",
+      "matrix": ["stop_turn_ended", "content_consent"],
+      "description": "A synthetic Stop receipt with consent normalizes to an inbound turn-ended message.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "transcript_path", "cwd", "permission_mode", "hook_event_name", "prompt_id", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-001",
+          "received_at": "2026-12-15T12:00:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": "fixture-project",
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "prompt_id": "fixture-prompt-1",
+          "transcript_path": "/synthetic/transcripts/fixture-session-1.jsonl",
+          "cwd": "/synthetic/projects/fixture-project",
+          "permission_mode": "default",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic turn finished: the fixture build check passed."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "actor_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-actor-alpha"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-001"]
+          }
+        },
+        "message": {
+          "source": "agent_hook",
+          "provider_instance_derivation": "ingest/v1/<base64url(canonical(source, installation_id))>",
+          "source_id_derivation": "opaque v1 canonical tuple for the message record kind (COD-491 design.md:219-223)",
+          "kind": "text",
+          "body": "Synthetic turn finished: the fixture build check passed.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "thread": {
+          "title": "Claude Code session fixture-session-1",
+          "last_message_at": "receipt.received_at",
+          "unread_count": null,
+          "participants": "the projected contact"
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-001",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true,
+          "prompt_id": "fixture-prompt-1",
+          "project_label": "fixture-project"
+        },
+        "ignored_fields": ["transcript_path", "cwd", "permission_mode"]
+      }
+    },
+    {
+      "name": "stop-turn-ended-anonymous-no-optional",
+      "matrix": ["stop_turn_ended", "missing_or_empty_optional_fields"],
+      "description": "A Stop receipt without an installation-global actor or optional IDs normalizes with the embedded anonymous sender and no optional metadata.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-002",
+          "received_at": "2026-12-15T12:05:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic turn finished with no optional identity fields."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-002", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-002"]
+          }
+        },
+        "message": {
+          "source": "agent_hook",
+          "provider_instance_derivation": "ingest/v1/<base64url(canonical(source, installation_id))>",
+          "source_id_derivation": "opaque v1 canonical tuple for the message record kind (COD-491 design.md:219-223)",
+          "kind": "text",
+          "body": "Synthetic turn finished with no optional identity fields.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "thread": {
+          "title": "Claude Code session fixture-session-1",
+          "last_message_at": "receipt.received_at",
+          "unread_count": null,
+          "participants": "the embedded anonymous sender only; not inserted into the contacts index"
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-002",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true,
+          "anonymous_sender": true
+        },
+        "optional_metadata_absent": ["turn_id", "prompt_id", "project_label"]
+      }
+    },
+    {
+      "name": "notification-attention-permission-prompt",
+      "matrix": ["notification_attention", "content_consent"],
+      "description": "A permission-prompt notification normalizes to an attention-required message; it is not an answer.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Notification",
+        "claimed_fields": ["session_id", "hook_event_name", "notification_type", "message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-003",
+          "received_at": "2026-12-15T12:10:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Notification",
+          "notification_type": "permission_prompt",
+          "message": "Synthetic attention: allow the fixture test command."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "attention_required",
+        "hook_kind": "notification",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-003", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-003"]
+          }
+        },
+        "message": {
+          "source": "agent_hook",
+          "provider_instance_derivation": "ingest/v1/<base64url(canonical(source, installation_id))>",
+          "source_id_derivation": "opaque v1 canonical tuple for the message record kind (COD-491 design.md:219-223)",
+          "kind": "text",
+          "body": "Synthetic attention: allow the fixture test command.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "attention_required",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-003",
+          "hook_kind": "notification",
+          "direction": "inbound",
+          "content_opt_in": true,
+          "source_metadata": {
+            "notification_type": "permission_prompt"
+          }
+        },
+        "semantics": "Notification is not an answer; the message is attention required, not a reply."
+      }
+    },
+    {
+      "name": "notification-not-attention-auth-success",
+      "matrix": ["notification_attention"],
+      "description": "A notification type outside the attention set is ignored; it does not become a message.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Notification",
+        "claimed_fields": ["session_id", "hook_event_name", "notification_type", "message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-004",
+          "received_at": "2026-12-15T12:15:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Notification",
+          "notification_type": "auth_success",
+          "message": "Synthetic authentication status notice."
+        }
+      },
+      "expected": {
+        "outcome": "ignored",
+        "reason_code": "notification_type_not_attention",
+        "message": null,
+        "identity": null
+      }
+    },
+    {
+      "name": "stop-hook-active-continuation",
+      "matrix": ["stop_hook_active_repeat"],
+      "description": "A repeated Stop during a hook continuation is ignored to prevent duplicate turn-ended records.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-005",
+          "received_at": "2026-12-15T12:20:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": true,
+          "last_assistant_message": "Synthetic continuation text."
+        }
+      },
+      "expected": {
+        "outcome": "ignored",
+        "reason_code": "stop_hook_active",
+        "message": null,
+        "identity": null
+      }
+    },
+    {
+      "name": "stop-failure-unverified",
+      "matrix": ["stop_failure_disabled", "unsupported_or_missing_metadata"],
+      "description": "StopFailure is known but version-unverified; it is unsupported and never becomes execution_error.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "StopFailure",
+        "claimed_fields": ["session_id", "hook_event_name", "error"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run; StopFailure disabled in v1 until verified"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-006",
+          "received_at": "2026-12-15T12:25:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "StopFailure",
+          "error": "Synthetic failure detail that must not become a message."
+        }
+      },
+      "expected": {
+        "outcome": "unsupported",
+        "reason_code": "stop_failure_unverified",
+        "message": null,
+        "identity": null,
+        "never_becomes": "execution_error"
+      }
+    },
+    {
+      "name": "subagent-stop-unsupported",
+      "matrix": ["unsupported_or_missing_metadata"],
+      "description": "SubagentStop is outside the v1 main-session semantic cases and is unsupported.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "SubagentStop",
+        "claimed_fields": ["session_id", "hook_event_name", "agent_id", "agent_type", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-007",
+          "received_at": "2026-12-15T12:30:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "SubagentStop",
+          "agent_id": "fixture-agent-1",
+          "agent_type": "fixture-agent-type",
+          "last_assistant_message": "Synthetic subagent text."
+        }
+      },
+      "expected": {
+        "outcome": "unsupported",
+        "reason_code": "unsupported_hook_event",
+        "message": null,
+        "identity": null
+      }
+    },
+    {
+      "name": "duplicate-occurrence-retry",
+      "matrix": ["duplicate_occurrence_retry"],
+      "description": "The same occurrence identity and canonical payload retried after a network failure reuses the same message identity and replay record.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-008",
+          "received_at": "2026-12-15T12:35:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic retry-safe turn text."
+        },
+        "retry": {
+          "same_occurrence_id": "fixture-occurrence-008",
+          "same_canonical_payload": true
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "actor_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-actor-alpha"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-008"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic retry-safe turn text.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt, unchanged on retry)",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-008",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        },
+        "replay_behavior": "same tuple and canonical payload returns the same message identity; the ingest store reports AlreadyApplied and writes no new message or commit"
+      }
+    },
+    {
+      "name": "identical-text-distinct-occurrences",
+      "matrix": ["identical_text_distinct_occurrences"],
+      "description": "Two distinct occurrences with identical body text remain distinct messages.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipts": [
+          {
+            "occurrence_id": "fixture-occurrence-009",
+            "received_at": "2026-12-15T12:40:00Z"
+          },
+          {
+            "occurrence_id": "fixture-occurrence-010",
+            "received_at": "2026-12-15T12:41:00Z"
+          }
+        ],
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "same synthetic body"
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "actor_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-actor-alpha"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "messages": [
+            {
+              "kind": "message",
+              "domain": "iris.ingested-inbox/v1",
+              "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+              "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-009"]
+            },
+            {
+              "kind": "message",
+              "domain": "iris.ingested-inbox/v1",
+              "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+              "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-010"]
+            }
+          ]
+        },
+        "message": {
+          "kind": "text",
+          "body": "same synthetic body",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        },
+        "distinctness": "two message identities; body text is never a deduplication key"
+      }
+    },
+    {
+      "name": "installation-alpha-shares-session",
+      "matrix": ["two_installations_share_session"],
+      "description": "Installation alpha maps its record in the shared session namespace.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-011",
+          "received_at": "2026-12-15T12:45:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-shared-session",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic installation alpha text."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "actor_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-actor-alpha"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-shared-session"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-shared-session", "fixture-occurrence-011"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic installation alpha text.",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-shared-session",
+          "occurrence_id": "fixture-occurrence-011",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        }
+      }
+    },
+    {
+      "name": "installation-beta-shares-session",
+      "matrix": ["two_installations_share_session"],
+      "description": "Installation beta reuses the same session ID but has distinct identities.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-012",
+          "received_at": "2026-12-15T12:46:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-beta",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-shared-session",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic installation beta text."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "actor_id"],
+            "values": ["agent_hook", "fixture-installation-beta", "fixture-actor-beta"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-beta", "fixture-shared-session"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-beta", "fixture-shared-session", "fixture-occurrence-012"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic installation beta text.",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-beta",
+          "session_id": "fixture-shared-session",
+          "occurrence_id": "fixture-occurrence-012",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        },
+        "distinct_from": "installation-alpha-shares-session; installation_id is part of every tuple"
+      }
+    },
+    {
+      "name": "occurrence-repeat-session-a",
+      "matrix": ["occurrence_id_repeats_across_sessions"],
+      "description": "Session A uses the repeated occurrence string in one installation.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-repeated-occurrence",
+          "received_at": "2026-12-15T12:50:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-a",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic session A text."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-a", "fixture-repeated-occurrence", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-a"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-a", "fixture-repeated-occurrence"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic session A text.",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-a",
+          "occurrence_id": "fixture-repeated-occurrence",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        }
+      }
+    },
+    {
+      "name": "occurrence-repeat-session-b",
+      "matrix": ["occurrence_id_repeats_across_sessions"],
+      "description": "Session B reuses the same occurrence string; session_id keeps the identities distinct.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-repeated-occurrence",
+          "received_at": "2026-12-15T12:51:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-b",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic session B text."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-b", "fixture-repeated-occurrence", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-b"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-b", "fixture-repeated-occurrence"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic session B text.",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-b",
+          "occurrence_id": "fixture-repeated-occurrence",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        },
+        "distinct_from": "occurrence-repeat-session-a; session_id is part of the message tuple"
+      }
+    },
+    {
+      "name": "unicode-quoted-multiline",
+      "matrix": ["unicode_quoted_multiline_text"],
+      "description": "Opted-in multiline text with Unicode and quotes is preserved exactly.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-013",
+          "received_at": "2026-12-15T12:55:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic line one: \"quoted\" and 'single'.\nLine two: héllo, 世界, 🚀.\nLine three: exact spacing — kept."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-013", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-013"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic line one: \"quoted\" and 'single'.\nLine two: héllo, 世界, 🚀.\nLine three: exact spacing — kept.",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-013",
+          "hook_kind": "stop",
+          "direction": "inbound",
+          "content_opt_in": true
+        },
+        "preservation": "exact code points, quotes, and newlines; no normalization or truncation"
+      }
+    },
+    {
+      "name": "content-opt-out-empty-body",
+      "matrix": ["content_consent"],
+      "description": "Without consent the occurrence keeps provenance but has an empty body and is not selectable by Rite.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Notification",
+        "claimed_fields": ["session_id", "hook_event_name", "notification_type", "message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-014",
+          "received_at": "2026-12-15T13:00:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": false,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Notification",
+          "notification_type": "permission_prompt",
+          "message": "Synthetic text that must not populate the body."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "attention_required",
+        "hook_kind": "notification",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-014", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-014"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "attention_required",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-014",
+          "hook_kind": "notification",
+          "direction": "inbound",
+          "content_opt_in": false,
+          "source_metadata": {
+            "notification_type": "permission_prompt"
+          }
+        },
+        "selectable_by_rite": false
+      }
+    },
+    {
+      "name": "owner-originated-mirror",
+      "matrix": ["mirrored_outbound_event"],
+      "description": "A mirrored owner-originated occurrence carries explicit owner-originated authority and is outbound.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-015",
+          "received_at": "2026-12-15T13:05:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": true,
+          "owner_origination_evidence": "fixture-only source-authoritative mirrored-owner fact; not inferred from sender or body"
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic mirrored owner text."
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "stop",
+        "identity": {
+          "contact": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "actor_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-owner-actor"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-015"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "Synthetic mirrored owner text.",
+          "is_outbound": true,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-015",
+          "hook_kind": "stop",
+          "direction": "owner_originated",
+          "content_opt_in": true
+        },
+        "direction_authority": "explicit source-authoritative owner_originated fact only; never sender, body, authorship, or Stop"
+      }
+    },
+    {
+      "name": "missing-session-id",
+      "matrix": ["unsupported_or_missing_metadata"],
+      "description": "A missing required session_id is rejected; no identity is derived from a missing value.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-016",
+          "received_at": "2026-12-15T13:10:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic text with no session identity."
+        }
+      },
+      "expected": {
+        "outcome": "rejected",
+        "reason_code": "missing_required_field",
+        "message": null,
+        "identity": null
+      }
+    },
+    {
+      "name": "malformed-json-input",
+      "matrix": ["unknown_or_malformed_input"],
+      "description": "Hook stdin that is not valid JSON is rejected at the bridge receipt boundary before the pure mapper.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "input_raw": "{\"session_id\": \"fixture-session-1\", \"hook_event_name\": \"Stop\"",
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        }
+      },
+      "expected": {
+        "outcome": "rejected",
+        "reason_code": "malformed_json",
+        "stage": "bridge-receipt",
+        "message": null,
+        "identity": null
+      }
+    },
+    {
+      "name": "malformed-session-id-type",
+      "matrix": ["unknown_or_malformed_input"],
+      "description": "A present field with the wrong type is rejected; the mapper does not coerce it.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active", "last_assistant_message"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-017",
+          "received_at": "2026-12-15T13:15:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": 42,
+          "hook_event_name": "Stop",
+          "stop_hook_active": false,
+          "last_assistant_message": "Synthetic text with a malformed session field."
+        }
+      },
+      "expected": {
+        "outcome": "rejected",
+        "reason_code": "malformed_field",
+        "field": "session_id",
+        "message": null,
+        "identity": null
+      }
+    },
+    {
+      "name": "unknown-hook-event",
+      "matrix": ["unsupported_or_missing_metadata"],
+      "description": "An unknown hook event is unsupported; it never produces a fabricated message.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "unknown",
+        "claimed_fields": ["session_id", "hook_event_name"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-018",
+          "received_at": "2026-12-15T13:20:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "FixtureUnknownHook",
+          "message": "Synthetic unknown event text."
+        }
+      },
+      "expected": {
+        "outcome": "unsupported",
+        "reason_code": "unsupported_hook_event",
+        "message": null,
+        "identity": null
+      }
+    }
+  ]
+}
