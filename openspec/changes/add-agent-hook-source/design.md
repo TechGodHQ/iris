@@ -99,7 +99,7 @@ HookMappingResult =
   Normalized { contact: Contact, thread: Thread, message: Message }
   | Ignored   { reason: IgnoredReason }
   | Rejected  { reason: RejectedReason, field: Option<String> }
-  | Unsupported { reason: UnsupportedReason, hook_kind: String }
+  | Unsupported { reason: UnsupportedReason, hook_kind: Option<String> }
 ```
 
 The mapper returns exactly one result for one receipt. It never returns a
@@ -131,8 +131,14 @@ A `StopFailure` payload is never mapped to `execution_error`. The only v1
 outcome for `StopFailure` is:
 
 ```text
-Unsupported { reason: stop_failure_unverified, hook_kind: "stop_failure" }
+Unsupported { reason: stop_failure_unverified, hook_kind: Some("stop_failure") }
 ```
+
+`hook_kind` is `Some` only when the unsupported receipt maps to a known
+semantic kind; in v1 that is `stop_failure` for `StopFailure`. For unsupported
+hook events outside the semantic case set (`SubagentStop`, unknown events) it
+is `None`, and the raw `hook_event_name` is never stored as `hook_kind` or
+root metadata. Fixtures record the field explicitly, with `null` for `None`.
 
 The later implementation must replace this with a mapped `execution_error`
 case only after the installed-version matrix verifies the exact event and field
@@ -459,6 +465,15 @@ derivation, not as invented UUID literals: the `INGESTED_INBOX_V1_NAMESPACE`
 value and the length-prefixed encoding are implementation-owned, so Phase 1
 must not fabricate concrete UUIDs or derive any identity from body text.
 
+Expected records mirror the receipt shape: a singular normalized case carries
+one `expected.message` and one `expected.metadata`, while a multi-occurrence
+case (`identical-text-distinct-occurrences`) carries `expected.messages[]`
+with one `{receipt_occurrence_id, message, metadata}` record per receipt,
+because `occurrence_id` and the fixed receipt timestamp are per-message
+values. Every normalized expected record includes `metadata.occurrence_id`
+and `message.timestamp`, and every anonymous-sender case includes
+`metadata.anonymous_sender: true`.
+
 ## Structural validation fallback
 
 The `openspec` CLI is not available in this hosted runner. The following
@@ -555,8 +570,16 @@ for case in cases:
     if outcome == "normalized":
         if not expected.get("identity"):
             errors.append(f"{name} has no expected identity derivation")
-        if not expected.get("metadata", {}).get("schema_version") == 1:
-            errors.append(f"{name} has no schema_version 1 metadata")
+        records = expected.get("messages") or [expected]
+        for record in records:
+            record_meta = record.get("metadata") or {}
+            record_message = record.get("message") or {}
+            if record_meta.get("schema_version") != 1:
+                errors.append(f"{name} has no schema_version 1 metadata")
+            if not record_meta.get("occurrence_id"):
+                errors.append(f"{name} has no per-message occurrence_id metadata")
+            if not record_message.get("timestamp"):
+                errors.append(f"{name} has no per-message timestamp")
     else:
         if not expected.get("reason_code"):
             errors.append(f"{name} has no reason_code")

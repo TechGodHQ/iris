@@ -171,6 +171,10 @@ unverified input:
 - `malformed_field` for a present field with the wrong type or shape;
 - `malformed_json` for unparseable hook stdin, rejected before the pure mapper.
 
+An `Unsupported` result SHALL carry a nullable `hook_kind`: `stop_failure`
+for `StopFailure`, and `null` for hook events outside the semantic case set;
+the raw `hook_event_name` is never stored as `hook_kind`.
+
 `StopFailure` SHALL NOT fabricate `execution_error`. A `Stop` SHALL mean turn
 ended, not task success. Failure SHALL never become success.
 

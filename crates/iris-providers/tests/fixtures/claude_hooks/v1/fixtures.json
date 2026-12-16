@@ -362,6 +362,7 @@
           "hook_kind": "attention_required",
           "direction": "inbound",
           "content_opt_in": true,
+          "anonymous_sender": true,
           "source_metadata": {
             "notification_type": "permission_prompt"
           }
@@ -484,6 +485,7 @@
       "expected": {
         "outcome": "unsupported",
         "reason_code": "stop_failure_unverified",
+        "hook_kind": "stop_failure",
         "message": null,
         "identity": null,
         "never_becomes": "execution_error"
@@ -526,6 +528,7 @@
       "expected": {
         "outcome": "unsupported",
         "reason_code": "unsupported_hook_event",
+        "hook_kind": null,
         "message": null,
         "identity": null
       }
@@ -682,21 +685,48 @@
             }
           ]
         },
-        "message": {
-          "kind": "text",
-          "body": "same synthetic body",
-          "is_outbound": false,
-          "attachments": []
-        },
-        "metadata": {
-          "schema_version": 1,
-          "event_kind": "turn_ended",
-          "installation_id": "fixture-installation-alpha",
-          "session_id": "fixture-session-1",
-          "hook_kind": "turn_ended",
-          "direction": "inbound",
-          "content_opt_in": true
-        },
+        "messages": [
+          {
+            "receipt_occurrence_id": "fixture-occurrence-009",
+            "message": {
+              "kind": "text",
+              "body": "same synthetic body",
+              "timestamp": "receipt.received_at (fixed at first durable receipt)",
+              "is_outbound": false,
+              "attachments": []
+            },
+            "metadata": {
+              "schema_version": 1,
+              "event_kind": "turn_ended",
+              "installation_id": "fixture-installation-alpha",
+              "session_id": "fixture-session-1",
+              "occurrence_id": "fixture-occurrence-009",
+              "hook_kind": "turn_ended",
+              "direction": "inbound",
+              "content_opt_in": true
+            }
+          },
+          {
+            "receipt_occurrence_id": "fixture-occurrence-010",
+            "message": {
+              "kind": "text",
+              "body": "same synthetic body",
+              "timestamp": "receipt.received_at (fixed at first durable receipt)",
+              "is_outbound": false,
+              "attachments": []
+            },
+            "metadata": {
+              "schema_version": 1,
+              "event_kind": "turn_ended",
+              "installation_id": "fixture-installation-alpha",
+              "session_id": "fixture-session-1",
+              "occurrence_id": "fixture-occurrence-010",
+              "hook_kind": "turn_ended",
+              "direction": "inbound",
+              "content_opt_in": true
+            }
+          }
+        ],
         "distinctness": "two message identities; body text is never a deduplication key"
       }
     },
@@ -760,6 +790,7 @@
         "message": {
           "kind": "text",
           "body": "Synthetic installation alpha text.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": false,
           "attachments": []
         },
@@ -835,6 +866,7 @@
         "message": {
           "kind": "text",
           "body": "Synthetic installation beta text.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": false,
           "attachments": []
         },
@@ -912,6 +944,7 @@
         "message": {
           "kind": "text",
           "body": "Synthetic session A text.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": false,
           "attachments": []
         },
@@ -923,7 +956,8 @@
           "occurrence_id": "fixture-repeated-occurrence",
           "hook_kind": "turn_ended",
           "direction": "inbound",
-          "content_opt_in": true
+          "content_opt_in": true,
+          "anonymous_sender": true
         }
       }
     },
@@ -988,6 +1022,7 @@
         "message": {
           "kind": "text",
           "body": "Synthetic session B text.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": false,
           "attachments": []
         },
@@ -999,7 +1034,8 @@
           "occurrence_id": "fixture-repeated-occurrence",
           "hook_kind": "turn_ended",
           "direction": "inbound",
-          "content_opt_in": true
+          "content_opt_in": true,
+          "anonymous_sender": true
         },
         "distinct_from": "occurrence-repeat-session-a; session_id is part of the message tuple"
       }
@@ -1065,6 +1101,7 @@
         "message": {
           "kind": "text",
           "body": "Synthetic line one: \"quoted\" and 'single'.\nLine two: héllo, 世界, 🚀.\nLine three: exact spacing — kept.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": false,
           "attachments": []
         },
@@ -1076,7 +1113,8 @@
           "occurrence_id": "fixture-occurrence-013",
           "hook_kind": "turn_ended",
           "direction": "inbound",
-          "content_opt_in": true
+          "content_opt_in": true,
+          "anonymous_sender": true
         },
         "preservation": "exact code points, quotes, and newlines; no normalization or truncation"
       }
@@ -1142,6 +1180,7 @@
         "message": {
           "kind": "text",
           "body": "",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": false,
           "attachments": []
         },
@@ -1154,6 +1193,7 @@
           "hook_kind": "attention_required",
           "direction": "inbound",
           "content_opt_in": false,
+          "anonymous_sender": true,
           "source_metadata": {
             "notification_type": "permission_prompt"
           }
@@ -1221,6 +1261,7 @@
         "message": {
           "kind": "text",
           "body": "Synthetic mirrored owner text.",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
           "is_outbound": true,
           "attachments": []
         },
@@ -1384,6 +1425,7 @@
       "expected": {
         "outcome": "unsupported",
         "reason_code": "unsupported_hook_event",
+        "hook_kind": null,
         "message": null,
         "identity": null
       }
