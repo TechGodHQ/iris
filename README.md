@@ -20,21 +20,33 @@ Point Iris at your messaging sources. Query all of them through one API — via 
 ## Quick Start
 
 ```bash
-# Build
+# Build the workspace
 cargo build
 
 # List threads
-cargo run -- threads
+cargo run -p iris-cli --bin iris -- list-threads
 
 # List messages in a thread
-cargo run -- messages <thread-id>
+cargo run -p iris-cli --bin iris -- list-messages <thread-id>
 
 # List contacts
-cargo run -- contacts
+cargo run -p iris-cli --bin iris -- list-contacts
 
-# Serve the HTTP API
-cargo run -- serve
+# Serve the HTTP API (binds 127.0.0.1:9876 by default)
+cargo run -p iris-cli --bin iris -- serve
 ```
+
+### MCP server
+
+`iris-mcp` exposes the same generated operations as MCP tools over stdio:
+
+```bash
+cargo run -p iris-mcp
+```
+
+It reads the same configuration and storage variables as the CLI
+(`IRIS_CONFIG`, `IRIS_ENABLED_PROVIDERS`, `IRIS_ATTACHMENT_DIR`,
+`IRIS_AUDIT_DIR`, `IRIS_INGEST_DIR`).
 
 ## TypeScript client
 
@@ -106,15 +118,37 @@ directory, or use `~/.config/iris/config.toml`. The HTTP server also accepts
 `--config <path>`. Environment values override TOML, which overrides defaults.
 
 For file-free configuration, set `IRIS_ENABLED_PROVIDERS` and matching
-`IRIS_<PROVIDER>_<FIELD>` variables. Telegram uses
-`IRIS_TELEGRAM_BOT_TOKEN`. Email accepts `IRIS_EMAIL_IMAP_HOST`,
-`IRIS_EMAIL_IMAP_PORT`, `IRIS_EMAIL_SMTP_HOST`, `IRIS_EMAIL_SMTP_PORT`,
-`IRIS_EMAIL_USERNAME`, `IRIS_EMAIL_PASSWORD`, and optional `IRIS_EMAIL_MAILBOX`,
-`IRIS_EMAIL_FROM`, `IRIS_EMAIL_PAGE_SIZE`, and `IRIS_EMAIL_MAX_MESSAGES`.
-Enabled providers validate required credentials at startup. For upgrade compatibility,
-Telegram also accepts the legacy `TELEGRAM_BOT_TOKEN` only when
-`IRIS_TELEGRAM_BOT_TOKEN` is absent; migrate to the Iris-prefixed name because the
-canonical variable always takes precedence and the legacy fallback is deprecated.
+`IRIS_<PROVIDER>_<FIELD>` variables (see the table below). Enabled providers
+validate required credentials at startup. For upgrade compatibility, Telegram
+also accepts the legacy `TELEGRAM_BOT_TOKEN` only when `IRIS_TELEGRAM_BOT_TOKEN`
+is absent; migrate to the Iris-prefixed name because the canonical variable
+always takes precedence and the legacy fallback is deprecated.
+
+### Environment variables
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `IRIS_CONFIG` | Path to the TOML config file | `./iris.toml`, then `~/.config/iris/config.toml` |
+| `IRIS_ENABLED_PROVIDERS` | Comma-separated provider IDs for file-free configuration | unset |
+| `IRIS_API_TOKEN` | Bearer token for the HTTP API; when unset, authentication is disabled and `serve` refuses public bind addresses | unset |
+| `IRIS_ATTACHMENT_DIR` | Attachment storage root | platform data directory + `iris/attachments` |
+| `IRIS_AUDIT_DIR` | Tamper-evident audit log directory | platform data directory + `iris/audit` |
+| `IRIS_INGEST_DIR` | Ingest spool directory used by `iris ingest-batch` and `iris-mcp` when ingest sources are configured | platform data directory + `iris/ingest` |
+| `IRIS_SERVER_URL` | Server base URL used by `iris watch` | `http://127.0.0.1:3000` |
+| `IRIS_TELEGRAM_BOT_TOKEN` | Telegram Bot API token | unset |
+| `IRIS_EMAIL_IMAP_HOST` | IMAP host | unset |
+| `IRIS_EMAIL_IMAP_PORT` | IMAP port | `993` |
+| `IRIS_EMAIL_SMTP_HOST` | SMTP host | unset |
+| `IRIS_EMAIL_SMTP_PORT` | SMTP port | `587` |
+| `IRIS_EMAIL_USERNAME` | Email username | unset |
+| `IRIS_EMAIL_PASSWORD` | Email password | unset |
+| `IRIS_EMAIL_MAILBOX` | IMAP mailbox | `INBOX` |
+| `IRIS_EMAIL_FROM` | From address for sent mail | `IRIS_EMAIL_USERNAME` |
+| `IRIS_EMAIL_PAGE_SIZE` | Messages per IMAP page | `50` |
+| `IRIS_EMAIL_MAX_MESSAGES` | Maximum messages per fetch | `500` |
+| `IRIS_SMS_SSH_HOST` | SSH host for the SMS bridge | required for SMS |
+| `IRIS_SMS_SSH_COMMAND` | SSH command for the SMS bridge | required for SMS |
+| `IRIS_SMS_SELF_NUMBER` | Owner number identifying your own SMS messages | unset |
 
 ```toml
 [providers.mock]
@@ -318,6 +352,8 @@ replayable event.
 | Crate | Purpose |
 |-------|---------|
 | `iris-core` | Domain model + `MessageProvider` trait (zero I/O deps) |
+| `iris-audit` | Local filesystem hash-chained audit log |
+| `iris-storage` | Local filesystem attachment and ingest storage |
 | `iris-providers` | Provider implementations (Telegram, SMS, Email, ...) |
 | `iris-server` | Axum HTTP server (REST API) |
 | `iris-cli` | Command-line interface (clap) |
