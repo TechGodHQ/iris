@@ -12,7 +12,7 @@ pub enum GeneratedCommand {
     ListThreads(ListThreadsArgs),
     /// List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     ListContacts(ListContactsArgs),
-    /// Send a message to a thread through the owning provider.
+    /// Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it.
     SendMessage(SendMessageArgs),
     /// Query tamper-evident provider audit events.
     AuditQuery(AuditQueryArgs),
@@ -40,7 +40,7 @@ impl GeneratedCommand {
             Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone()}),
             Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
-            Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
+            Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "subject": args.subject.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
             Self::AuditQuery(args) => serde_json::json!({"provider": args.provider.clone(), "action": args.action.clone(), "since": args.since.clone(), "until": args.until.clone(), "source_id": args.source_id.clone(), "limit": args.limit.clone()}),
             Self::IngestBatch(args) => serde_json::json!({"batch": args.batch.clone()}),
             Self::Watch(args) => serde_json::json!({"provider": args.provider.clone(), "thread_id": args.thread_id.clone(), "cursor": args.cursor.clone()}),
@@ -87,6 +87,9 @@ pub struct SendMessageArgs {
     /// Message body to send.
     #[arg(long)]
     pub body: String,
+    /// Optional subject for a new email thread. Used by the email provider only when `thread_id` is a mailbox address; replies to an existing email thread ignore it, and providers without a subject concept ignore it. Omit it to keep the `Iris message` fallback subject.
+    #[arg(long)]
+    pub subject: Option<String>,
     /// Configured provider instance ID to route the send through when ownership is ambiguous. Discover exact IDs via `GET /providers`; an explicit instance is authoritative.
     #[arg(long)]
     pub provider: Option<String>,

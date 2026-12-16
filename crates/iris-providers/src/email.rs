@@ -37,6 +37,7 @@ const UUID_NAMESPACE: Uuid = Uuid::from_u128(0x6e6c_4e12_1a7d_4a3c_8b53_8914_42f
 
 const DEFAULT_PAGE_SIZE: u32 = 50;
 const DEFAULT_MAX_MESSAGES: u32 = 500;
+const DEFAULT_NEW_EMAIL_SUBJECT: &str = "Iris message";
 
 /// Email provider using IMAP for reads and SMTP for outbound messages.
 #[derive(Debug, Clone)]
@@ -528,28 +529,34 @@ impl MessageProvider for EmailProvider {
             iris_core::outbound::resolve_attachments(message, Some(&self.attachments)).await?;
         let attachment_summaries = iris_core::outbound::audit_summaries(&resolved);
 
-        let sent = if let Ok(parsed) = thread_id.parse::<Mailbox>() {
-            self.send_email(
-                parsed.email.as_ref(),
-                "Iris message",
-                message.body.as_str(),
-                uuid_for(format!("thread:{}", parsed.email).as_bytes()),
-                None,
-                &[],
-                &resolved,
-            )
-            .await?
+        let (sent, subject) = if let Ok(parsed) = thread_id.parse::<Mailbox>() {
+            let subject = new_email_subject(message).to_owned();
+            let sent = self
+                .send_email(
+                    parsed.email.as_ref(),
+                    &subject,
+                    message.body.as_str(),
+                    uuid_for(format!("thread:{}", parsed.email).as_bytes()),
+                    None,
+                    &[],
+                    &resolved,
+                )
+                .await?;
+            (sent, subject)
         } else if let Some(reply_context) = self.reply_context(thread_id).await? {
-            self.send_email(
-                &reply_context.recipient,
-                &reply_context.reply_subject(),
-                message.body.as_str(),
-                reply_context.thread_id,
-                reply_context.message_id.as_deref(),
-                &reply_context.references,
-                &resolved,
-            )
-            .await?
+            let subject = reply_context.reply_subject();
+            let sent = self
+                .send_email(
+                    &reply_context.recipient,
+                    &subject,
+                    message.body.as_str(),
+                    reply_context.thread_id,
+                    reply_context.message_id.as_deref(),
+                    &reply_context.references,
+                    &resolved,
+                )
+                .await?;
+            (sent, subject)
         } else {
             return Err(IrisError::NotFound(format!(
                 "email thread not found and value is not an email recipient: {thread_id}"
@@ -558,12 +565,12 @@ impl MessageProvider for EmailProvider {
         self.record(
             AuditAction::Send,
             Some(thread_id.to_owned()),
-            json!({
-                "operation": "send_message",
-                "message_id": sent.source_id,
-                "attachment_count": resolved.len(),
-                "attachments": attachment_summaries,
-            }),
+            send_audit_metadata(
+                &sent.source_id,
+                &subject,
+                resolved.len(),
+                &attachment_summaries,
+            ),
         )
         .await?;
         Ok(sent)
@@ -1069,6 +1076,28 @@ fn sanitize_attachment_filename(filename: Option<&str>, mime_type: &str) -> Stri
         },
     )
 }
+fn new_email_subject(message: &OutboundMessage) -> &str {
+    message
+        .subject
+        .as_deref()
+        .unwrap_or(DEFAULT_NEW_EMAIL_SUBJECT)
+}
+
+fn send_audit_metadata(
+    message_id: &str,
+    subject: &str,
+    attachment_count: usize,
+    attachment_summaries: &[serde_json::Value],
+) -> serde_json::Value {
+    json!({
+        "operation": "send_message",
+        "message_id": message_id,
+        "subject": subject,
+        "attachment_count": attachment_count,
+        "attachments": attachment_summaries,
+    })
+}
+
 fn outbound_message(
     from: &str,
     recipient: &str,
@@ -1391,6 +1420,71 @@ mod tests {
     }
 
     #[test]
+    fn new_email_subject_prefers_caller_subject() {
+        let message = OutboundMessage {
+            body: "alert".to_owned(),
+            subject: Some("Nightly fleet digest failed".to_owned()),
+            attachments: Vec::new(),
+        };
+        assert_eq!(new_email_subject(&message), "Nightly fleet digest failed");
+    }
+
+    #[test]
+    fn new_email_subject_falls_back_to_iris_message() {
+        let message = OutboundMessage::text("alert");
+        assert_eq!(new_email_subject(&message), DEFAULT_NEW_EMAIL_SUBJECT);
+        assert_eq!(new_email_subject(&message), "Iris message");
+    }
+
+    #[test]
+    fn reply_path_keeps_re_prefix_and_ignores_caller_subject() {
+        let context = EmailReplyContext {
+            recipient: "bob@example.com".to_owned(),
+            subject: Some("Status".to_owned()),
+            thread_id: Uuid::new_v4(),
+            message_id: Some("target@example.com".to_owned()),
+            references: Vec::new(),
+        };
+        let message = OutboundMessage {
+            body: "updated".to_owned(),
+            subject: Some("A different subject".to_owned()),
+            attachments: Vec::new(),
+        };
+        // The reply branch derives its subject from the stored thread; the
+        // caller's new-email subject is deliberately not consulted.
+        let reply_subject = context.reply_subject();
+        assert_eq!(reply_subject, "Re: Status");
+        assert_ne!(message.subject.as_deref(), Some(reply_subject.as_str()));
+    }
+
+    #[test]
+    fn send_audit_metadata_records_subject() {
+        let summaries = vec![json!({
+            "mime_type": "text/plain",
+            "filename": "notes.txt",
+            "bytes": 3,
+        })];
+        let payload = send_audit_metadata("smtp:1", "Nightly fleet digest failed", 1, &summaries);
+        assert_eq!(payload["operation"], "send_message");
+        assert_eq!(payload["message_id"], "smtp:1");
+        assert_eq!(payload["subject"], "Nightly fleet digest failed");
+        assert_eq!(payload["attachment_count"], 1);
+        assert_eq!(payload["attachments"], json!(summaries));
+    }
+
+    #[test]
+    fn outbound_message_records_subject_in_metadata() {
+        let message = outbound_message(
+            "sender@example.com",
+            "dest@example.com",
+            "Nightly fleet digest failed",
+            "alert body",
+            Uuid::new_v4(),
+        );
+        assert_eq!(message.metadata["subject"], "Nightly fleet digest failed");
+    }
+
+    #[test]
     fn format_msgid_wraps_and_normalizes() {
         assert_eq!(format_msgid("orig@example.com"), "<orig@example.com>");
         assert_eq!(
@@ -1709,6 +1803,7 @@ mod tests {
         let provider = test_provider();
         let message = OutboundMessage {
             body: "see attached".to_owned(),
+            subject: Some("Files for review".to_owned()),
             attachments: vec![iris_core::outbound::OutboundAttachment::Bytes {
                 mime_type: "text/plain".to_owned(),
                 filename: Some("notes.txt".to_owned()),
