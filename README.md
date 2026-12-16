@@ -135,6 +135,7 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_AUDIT_DIR` | Tamper-evident audit log directory | platform data directory + `iris/audit` |
 | `IRIS_INGEST_DIR` | Ingest spool directory used by `iris ingest-batch` and `iris-mcp` when ingest sources are configured | platform data directory + `iris/ingest` |
 | `IRIS_SERVER_URL` | Server base URL used by `iris watch` | `http://127.0.0.1:3000` |
+| `IRIS_MOCK_MODE` | Mock provider mode label; the built-in mock returns canned data regardless, and the example below sets `development` | unset |
 | `IRIS_TELEGRAM_BOT_TOKEN` | Telegram Bot API token | unset |
 | `IRIS_EMAIL_IMAP_HOST` | IMAP host | unset |
 | `IRIS_EMAIL_IMAP_PORT` | IMAP port | `993` |
@@ -147,7 +148,7 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_EMAIL_PAGE_SIZE` | Messages per IMAP page | `50` |
 | `IRIS_EMAIL_MAX_MESSAGES` | Maximum messages per fetch | `500` |
 | `IRIS_SMS_SSH_HOST` | SSH host for the SMS bridge | required for SMS |
-| `IRIS_SMS_SSH_COMMAND` | SSH command for the SMS bridge | required for SMS |
+| `IRIS_SMS_SSH_COMMAND` | SSH command for the SMS bridge | `ssh` |
 | `IRIS_SMS_SELF_NUMBER` | Owner number identifying your own SMS messages | unset |
 
 ```toml
