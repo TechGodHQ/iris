@@ -7,8 +7,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 ///
 /// Blank entries are ignored, so an empty or whitespace-only value yields an
 /// empty allowlist. Each entry must be an absolute `http`/`https` origin with
-/// no path, query, fragment or userinfo; the wildcard `*` is rejected because
-/// this contract is an exact allowlist and never enables credentials mode.
+/// no path, query, fragment or userinfo, and any explicit port must be a
+/// decimal number from 0 to 65535; the wildcard `*` is rejected because this
+/// contract is an exact allowlist and never enables credentials mode.
 ///
 /// Accepted entries are canonicalized to the serialization a browser sends in
 /// `Origin`: scheme and host are lowercased, a trailing `/` is dropped, and a
@@ -71,10 +72,20 @@ fn canonical_origin(origin: &str) -> Result<HeaderValue, String> {
         ));
     }
     let host = host.to_ascii_lowercase();
-    let port = match uri.port_u16() {
-        Some(80) if scheme == "http" => None,
-        Some(443) if scheme == "https" => None,
-        port => port,
+    let port = match explicit_port_text(authority.as_str()) {
+        None => None,
+        Some(port_text) => {
+            let port: u16 = port_text.parse().map_err(|_| {
+                format!(
+                    "IRIS_CORS_ALLOWED_ORIGINS contains an invalid port in `{origin}`; ports must be a decimal number from 0 to 65535"
+                )
+            })?;
+            match port {
+                80 if scheme == "http" => None,
+                443 if scheme == "https" => None,
+                port => Some(port),
+            }
+        }
     };
     let canonical = port.map_or_else(
         || format!("{scheme}://{host}"),
@@ -83,6 +94,24 @@ fn canonical_origin(origin: &str) -> Result<HeaderValue, String> {
     HeaderValue::from_str(&canonical).map_err(|error| {
         format!("IRIS_CORS_ALLOWED_ORIGINS contains an invalid origin `{origin}`: {error}")
     })
+}
+
+/// Extract the raw port text when the authority carries an explicit port
+/// delimiter, including an empty or out-of-range port.
+///
+/// `Uri::port_u16()` (via `Authority::port()`) maps an explicit port that
+/// fails `u16` parsing to `None`, indistinguishable from an absent port, so
+/// fail-closed callers must inspect the authority text before accepting an
+/// entry.
+fn explicit_port_text(authority: &str) -> Option<&str> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        // Bracketed IPv6 literal: only text after the closing bracket can be
+        // a port separator, so colons inside the literal are ignored.
+        let (_, after_host) = bracketed.split_once(']')?;
+        after_host.strip_prefix(':')
+    } else {
+        authority.split_once(':').map(|(_, port)| port)
+    }
 }
 
 /// Build the exact-origin CORS layer.
@@ -172,6 +201,28 @@ mod tests {
                 HeaderValue::from_static("http://app.example.com:8080"),
             ]
         );
+    }
+
+    #[test]
+    fn preserves_ipv6_non_default_ports() {
+        let origins = parse_allowed_origins("http://[::1]:8080").expect("ipv6 origin with port");
+        assert_eq!(origins, vec![HeaderValue::from_static("http://[::1]:8080")]);
+    }
+
+    #[test]
+    fn rejects_invalid_or_empty_ports() {
+        // `Uri::port_u16` returns `None` for both an absent port and an
+        // explicit port that fails `u16` parsing; these entries must fail
+        // closed instead of silently allowlisting the default-port origin.
+        for origin in [
+            "https://app.example.com:65536",
+            "https://app.example.com:99999",
+            "http://[::1]:99999",
+            "https://app.example.com:",
+        ] {
+            let error = parse_allowed_origins(origin).unwrap_err();
+            assert!(error.contains("invalid port"), "{origin}: {error}");
+        }
     }
 
     #[test]
