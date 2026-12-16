@@ -34,11 +34,15 @@ impl LocalFsIngestStore {
         Self { root: root.into() }
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn state_path(&self) -> PathBuf {
         self.root.join("ingest-state.json")
     }
 
-    fn lock_path(&self) -> PathBuf {
+    pub(crate) fn lock_path(&self) -> PathBuf {
         self.root.join("ingest-state.lock")
     }
 
@@ -85,6 +89,7 @@ impl LocalFsIngestStore {
                 });
             }
 
+            let mut touched_threads = std::collections::BTreeSet::new();
             for mutation in batch.mutations {
                 match mutation {
                     IngestMutation::UpsertContact(contact) => {
@@ -100,9 +105,26 @@ impl LocalFsIngestStore {
                             .or_default()
                             .insert(source_id, true);
                     }
-                    IngestMutation::AppendMessage(message) => state.messages.push(message),
+                    IngestMutation::AppendMessage(message) => {
+                        touched_threads.insert(message.thread_id);
+                        state.messages.push(message);
+                    }
                 }
             }
+            for thread_id in touched_threads {
+                let newest = state
+                    .messages
+                    .iter()
+                    .filter(|message| message.thread_id == thread_id)
+                    .map(|message| message.timestamp)
+                    .max();
+                if let (Some(newest), Some(thread)) = (newest, state.threads.get_mut(&thread_id))
+                    && newest > thread.last_message_at
+                {
+                    thread.last_message_at = newest;
+                }
+            }
+            state.generation = state.generation.saturating_add(1);
             if let Some(cursor) = batch.cursor {
                 state.cursors.insert(cursor.source, cursor.value);
             }
@@ -135,13 +157,15 @@ impl IngestStore for LocalFsIngestStore {
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct IngestState {
+pub struct IngestState {
     #[serde(default)]
-    contacts: BTreeMap<Uuid, Contact>,
+    pub generation: u64,
     #[serde(default)]
-    threads: BTreeMap<Uuid, Thread>,
+    pub contacts: BTreeMap<Uuid, Contact>,
     #[serde(default)]
-    messages: Vec<Message>,
+    pub threads: BTreeMap<Uuid, Thread>,
+    #[serde(default)]
+    pub messages: Vec<Message>,
     #[serde(default)]
     archived_threads: BTreeMap<String, BTreeMap<String, bool>>,
     #[serde(default)]
@@ -158,7 +182,7 @@ struct ReplayRecord {
     committed_at: DateTime<Utc>,
 }
 
-fn read_state(path: &Path) -> Result<IngestState> {
+pub fn read_state(path: &Path) -> Result<IngestState> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|error| IrisError::Storage(format!("decode ingest state: {error}"))),

@@ -53,6 +53,14 @@ pub enum IrisError {
     /// Storage error (file I/O, disk full, etc.).
     #[error("storage error: {0}")]
     Storage(String),
+
+    /// A retained thread is absent from the durable thread-owner index.
+    #[error("retained thread not found: {0}")]
+    RetainedThreadNotFound(String),
+
+    /// A structured retained-history error.
+    #[error(transparent)]
+    Retained(#[from] crate::retained::RetainedError),
 }
 
 /// Convenience Result alias.

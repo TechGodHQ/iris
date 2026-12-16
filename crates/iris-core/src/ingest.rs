@@ -9,14 +9,13 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
-use crate::{AuditEvent, Contact, Message, Result, Thread};
+use crate::{AuditEvent, Contact, IngestedInboxReader, Message, Result, Thread};
 
 /// One normalized write performed by an ingest batch.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestMutation {
     /// Insert or replace a contact by its stable Iris ID.
     UpsertContact(Contact),
@@ -26,6 +25,57 @@ pub enum IngestMutation {
     ArchiveThread { source: String, source_id: String },
     /// Append a normalized message. Replays are controlled by the batch key.
     AppendMessage(Message),
+}
+
+/// Wire representation for [`IngestMutation`].
+///
+/// A message carries its own `kind` field, so an internally tagged newtype
+/// variant would overwrite the mutation tag during serialization. Messages are
+/// therefore carried in an explicit `message` field; the other mutations keep
+/// the flattened `kind` representation.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum IngestMutationWire {
+    UpsertContact(Contact),
+    UpsertThread(Thread),
+    ArchiveThread { source: String, source_id: String },
+    AppendMessage { message: Message },
+}
+
+impl Serialize for IngestMutation {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let wire = match self {
+            Self::UpsertContact(contact) => IngestMutationWire::UpsertContact(contact.clone()),
+            Self::UpsertThread(thread) => IngestMutationWire::UpsertThread(thread.clone()),
+            Self::ArchiveThread { source, source_id } => IngestMutationWire::ArchiveThread {
+                source: source.clone(),
+                source_id: source_id.clone(),
+            },
+            Self::AppendMessage(message) => IngestMutationWire::AppendMessage {
+                message: message.clone(),
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for IngestMutation {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(match IngestMutationWire::deserialize(deserializer)? {
+            IngestMutationWire::UpsertContact(contact) => Self::UpsertContact(contact),
+            IngestMutationWire::UpsertThread(thread) => Self::UpsertThread(thread),
+            IngestMutationWire::ArchiveThread { source, source_id } => {
+                Self::ArchiveThread { source, source_id }
+            }
+            IngestMutationWire::AppendMessage { message } => Self::AppendMessage(message),
+        })
+    }
 }
 
 /// A source cursor committed only when the complete batch commits.
@@ -98,7 +148,7 @@ pub enum IngestOutcome {
 // redundant-attribute lint that rust 1.99's clippy raises on async traits.
 #[allow(clippy::double_must_use)]
 #[async_trait]
-pub trait IngestStore: std::fmt::Debug + Send + Sync {
+pub trait IngestStore: IngestedInboxReader {
     /// Apply the batch, replay record, cursor, and audit event atomically.
     ///
     /// An error guarantees that none of the batch's mutations, cursor, replay
@@ -158,6 +208,43 @@ mod tests {
         assert_eq!(
             first.canonical_hash().unwrap(),
             second.canonical_hash().unwrap()
+        );
+    }
+
+    #[test]
+    fn append_message_wire_roundtrip_keeps_mutation_and_message_kinds_distinct() {
+        use chrono::TimeZone;
+        use uuid::Uuid;
+
+        let contact = crate::Contact {
+            id: Uuid::from_u128(1),
+            source: "synthetic".into(),
+            provider_instance: None,
+            source_id: "actor".into(),
+            display_name: None,
+            avatar_url: None,
+            metadata: serde_json::json!({}),
+        };
+        let message = crate::Message {
+            id: Uuid::from_u128(2),
+            thread_id: Uuid::from_u128(3),
+            source: "synthetic".into(),
+            source_id: "m-1".into(),
+            sender: contact,
+            kind: crate::MessageKind::Text,
+            body: "body".into(),
+            attachments: vec![],
+            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            is_outbound: false,
+            metadata: serde_json::json!({}),
+        };
+        let mutation = IngestMutation::AppendMessage(message);
+        let value = serde_json::to_value(&mutation).unwrap();
+        assert_eq!(value["kind"], "append_message");
+        assert_eq!(value["message"]["kind"], "text");
+        assert_eq!(
+            serde_json::from_value::<IngestMutation>(value).unwrap(),
+            mutation
         );
     }
 

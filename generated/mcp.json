@@ -15,12 +15,25 @@
       "cursor": "query",
       "limit": "query"
     },
+    "list_contacts_v2": {
+      "cursor": "query",
+      "limit": "query"
+    },
     "list_messages": {
       "before": "query",
       "limit": "query",
       "thread_id": "path"
     },
+    "list_messages_v2": {
+      "cursor": "query",
+      "limit": "query",
+      "thread_id": "path"
+    },
     "list_threads": {
+      "cursor": "query",
+      "limit": "query"
+    },
+    "list_threads_v2": {
       "cursor": "query",
       "limit": "query"
     },
@@ -96,6 +109,69 @@
         "type": "object"
       },
       "name": "list_contacts"
+    },
+    {
+      "description": "List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque durable cursor returned by the previous page; omit to open a new snapshot.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum number of retained messages to return (1-200; default 50).",
+            "type": "integer"
+          },
+          "thread_id": {
+            "description": "Exact canonical retained thread ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      "name": "list_messages_v2"
+    },
+    {
+      "description": "List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque durable cursor returned by the previous page; omit to open a new snapshot.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum number of retained threads to return (1-200; default 50).",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_threads_v2"
+    },
+    {
+      "description": "List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque durable cursor returned by the previous page; omit to open a new snapshot.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum number of retained contacts to return (1-200; default 50).",
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_contacts_v2"
     },
     {
       "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.",

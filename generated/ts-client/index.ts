@@ -78,6 +78,34 @@ export interface ListContactsParams {
 /** Result type declared as `Vec<Contact>`. */
 export type ListContactsResult = Array<Contact>;
 
+/** List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider. */
+export interface ListMessagesV2Params {
+  thread_id: string;
+  limit?: number;
+  cursor?: string;
+}
+
+/** Result type declared as `RetainedPage<Message>`. */
+export type ListMessagesV2Result = unknown;
+
+/** List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider. */
+export interface ListThreadsV2Params {
+  limit?: number;
+  cursor?: string;
+}
+
+/** Result type declared as `RetainedPage<Thread>`. */
+export type ListThreadsV2Result = unknown;
+
+/** List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider. */
+export interface ListContactsV2Params {
+  limit?: number;
+  cursor?: string;
+}
+
+/** Result type declared as `RetainedPage<Contact>`. */
+export type ListContactsV2Result = unknown;
+
 /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
 export interface SendMessageParams {
   thread_id: string;
@@ -155,6 +183,48 @@ export class IrisClient {
   /** List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it. */
   async listContacts(params: ListContactsParams = {}): Promise<ListContactsResult> {
     const url = this.makeUrl("/contacts");
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
+    }
+    if (params.cursor !== undefined) {
+      url.searchParams.set("cursor", String(params.cursor));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider. */
+  async listMessagesV2(params: ListMessagesV2Params): Promise<ListMessagesV2Result> {
+    const url = this.makeUrl("/v2/messages/" + encodeURIComponent(String(params.thread_id)));
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
+    }
+    if (params.cursor !== undefined) {
+      url.searchParams.set("cursor", String(params.cursor));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider. */
+  async listThreadsV2(params: ListThreadsV2Params = {}): Promise<ListThreadsV2Result> {
+    const url = this.makeUrl("/v2/threads");
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
+    }
+    if (params.cursor !== undefined) {
+      url.searchParams.set("cursor", String(params.cursor));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider. */
+  async listContactsV2(params: ListContactsV2Params = {}): Promise<ListContactsV2Result> {
+    const url = this.makeUrl("/v2/contacts");
     if (params.limit !== undefined) {
       url.searchParams.set("limit", String(params.limit));
     }
