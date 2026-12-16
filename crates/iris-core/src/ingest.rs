@@ -141,6 +141,22 @@ pub enum IngestOutcome {
     AlreadyApplied { committed_at: DateTime<Utc> },
     /// The replay key exists but belongs to a different canonical batch hash.
     ReplayConflict,
+    /// The batch only re-delivered already-stored immutable message payloads.
+    ///
+    /// The writer still records replay evidence, but no durable value changes:
+    /// `last_message_at`, the commit generation and any live publication stay
+    /// at their original values.
+    AlreadyPresent,
+    /// A new occurrence or mutation would change an archived thread.
+    ///
+    /// Nothing in the batch was written. The producer must surface this typed
+    /// result instead of silently reviving the thread.
+    ArchivedThread,
+    /// A message identity is already stored with a different immutable payload.
+    ///
+    /// The transaction failed without mutation; the caller must not retry the
+    /// same identity with divergent content.
+    MessageConflict,
 }
 
 /// Durable all-or-nothing normalized-object ingestion.
@@ -154,7 +170,12 @@ pub trait IngestStore: IngestedInboxReader {
     /// An error guarantees that none of the batch's mutations, cursor, replay
     /// record, or audit event became visible. A matching replay is successful
     /// and returns [`IngestOutcome::AlreadyApplied`]; a differing replay is a
-    /// conflict and performs no writes.
+    /// conflict and performs no writes. A batch whose only effective content is
+    /// already-stored immutable messages returns [`IngestOutcome::AlreadyPresent`]
+    /// without advancing the commit generation. A new message occurrence for an
+    /// archived thread returns [`IngestOutcome::ArchivedThread`] before any
+    /// write, and a stored message identity with a different payload returns
+    /// [`IngestOutcome::MessageConflict`] before any write.
     async fn apply_batch(&self, batch: IngestBatch) -> Result<IngestOutcome>;
 }
 

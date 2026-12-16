@@ -327,6 +327,15 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
         IngestOutcome::ReplayConflict => {
             anyhow::bail!("replay key conflicts with an existing batch")
         }
+        IngestOutcome::AlreadyPresent => {
+            serde_json::json!({"outcome": "already_present"})
+        }
+        IngestOutcome::ArchivedThread => {
+            anyhow::bail!("batch would change an archived thread")
+        }
+        IngestOutcome::MessageConflict => {
+            anyhow::bail!("message identity conflicts with an existing stored payload")
+        }
     };
     println!("{}", serde_json::to_string(&outcome)?);
     Ok(())
