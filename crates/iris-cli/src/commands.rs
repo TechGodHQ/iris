@@ -175,6 +175,7 @@ async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     let attachments = cli_attachments(args.attachments.as_deref(), args.attach_mime.as_deref())?;
     let outbound = OutboundMessage {
         body: args.body.clone(),
+        subject: args.subject.clone(),
         attachments,
     };
     let matching_providers: Vec<_> = args.provider.as_deref().map_or_else(
@@ -516,6 +517,8 @@ mod tests {
             "send-message",
             "--body",
             "see attachments",
+            "--subject",
+            "Nightly fleet digest failed",
             "--attach",
             "/tmp/a.png",
             "--attach",
@@ -528,6 +531,7 @@ mod tests {
         let crate::generated::GeneratedCommand::SendMessage(args) = cli.command else {
             panic!("expected send-message subcommand");
         };
+        assert_eq!(args.subject.as_deref(), Some("Nightly fleet digest failed"));
         assert_eq!(
             args.attachments,
             Some(vec![
@@ -538,6 +542,10 @@ mod tests {
         assert_eq!(args.attach_mime, Some(vec!["image/png".to_string()]));
         // parameters_json maps CLI shape back to the wire shape
         let params = crate::generated::GeneratedCommand::SendMessage(args).parameters_json();
+        assert_eq!(
+            params["subject"],
+            serde_json::json!("Nightly fleet digest failed")
+        );
         assert_eq!(
             params["attachments"],
             serde_json::json!([

@@ -1664,6 +1664,7 @@ mod tests {
                 "-100",
                 &OutboundMessage {
                     body: "see this diagram".to_owned(),
+                    subject: None,
                     attachments: vec![OutboundAttachment::Bytes {
                         mime_type: "image/png".to_owned(),
                         filename: Some("diagram.png".to_owned()),
@@ -1721,6 +1722,7 @@ mod tests {
                     "-100",
                     &OutboundMessage {
                         body: "file".to_owned(),
+                        subject: None,
                         attachments: vec![OutboundAttachment::Bytes {
                             mime_type: mime.to_owned(),
                             filename: Some("file.bin".to_owned()),
@@ -1786,6 +1788,7 @@ mod tests {
 
         let message = OutboundMessage {
             body: "two files".to_owned(),
+            subject: None,
             attachments: vec![
                 OutboundAttachment::Bytes {
                     mime_type: "image/png".to_owned(),
@@ -1865,6 +1868,7 @@ mod tests {
 
         let message = OutboundMessage {
             body: "attempt".to_owned(),
+            subject: None,
             attachments: vec![
                 OutboundAttachment::Bytes {
                     mime_type: "image/png".to_owned(),
@@ -1951,6 +1955,7 @@ mod tests {
 
         let message = OutboundMessage {
             body: "forward this".to_owned(),
+            subject: None,
             attachments: vec![OutboundAttachment::Stored(Uuid::new_v4())],
         };
         // UUID thread id would force resolve_chat_id into getUpdates —
@@ -1995,6 +2000,7 @@ mod tests {
 
         let message = OutboundMessage {
             body: "attempt".to_owned(),
+            subject: None,
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "image/png".to_owned(),
                 filename: Some("first.png".to_owned()),
@@ -2035,6 +2041,7 @@ mod tests {
 
         let message = OutboundMessage {
             body: "audit me".to_owned(),
+            subject: None,
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "image/png".to_owned(),
                 filename: Some("a.png".to_owned()),

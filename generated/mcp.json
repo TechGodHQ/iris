@@ -28,6 +28,7 @@
       "attachments": "body",
       "body": "body",
       "provider": "body",
+      "subject": "body",
       "thread_id": "path"
     }
   },
@@ -96,7 +97,7 @@
       "name": "list_contacts"
     },
     {
-      "description": "Send a message to a thread through the owning provider.",
+      "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -145,6 +146,10 @@
           },
           "provider": {
             "description": "Configured provider instance ID to route the send through when ownership is ambiguous. Discover exact IDs via `GET /providers`; an explicit instance is authoritative.",
+            "type": "string"
+          },
+          "subject": {
+            "description": "Optional subject for a new email thread. Used by the email provider only when `thread_id` is a mailbox address; replies to an existing email thread ignore it, and providers without a subject concept ignore it. Omit it to keep the `Iris message` fallback subject.",
             "type": "string"
           },
           "thread_id": {

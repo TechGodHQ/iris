@@ -42,6 +42,9 @@ pub struct RecordedSend {
     pub thread_id: String,
     /// The message body text.
     pub body: String,
+    /// Optional subject supplied by the caller; the mock has no subject
+    /// concept of its own but records it for surface pass-through tests.
+    pub subject: Option<String>,
     /// Resolved attachments in dispatch order.
     pub attachments: Vec<ResolvedAttachment>,
 }
@@ -259,6 +262,7 @@ impl MessageProvider for MockProvider {
             .push(RecordedSend {
                 thread_id: thread_id.to_owned(),
                 body: message.body.clone(),
+                subject: message.subject.clone(),
                 attachments: resolved,
             });
         self.record(
@@ -403,6 +407,7 @@ mod tests {
                 "thread-7",
                 &OutboundMessage {
                     body: "see files".to_owned(),
+                    subject: None,
                     attachments: vec![
                         OutboundAttachment::Bytes {
                             mime_type: "image/png".to_owned(),
@@ -452,6 +457,7 @@ mod tests {
                 "thread-1",
                 &OutboundMessage {
                     body: String::new(),
+                    subject: None,
                     attachments: vec![OutboundAttachment::Stored(Uuid::new_v4())],
                 },
             )
@@ -477,6 +483,7 @@ mod tests {
                 "thread-2",
                 &OutboundMessage {
                     body: "inline only".to_owned(),
+                    subject: None,
                     attachments: vec![OutboundAttachment::Bytes {
                         mime_type: "image/png".to_owned(),
                         filename: Some("inline.png".to_owned()),

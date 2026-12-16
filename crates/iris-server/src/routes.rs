@@ -46,6 +46,9 @@ struct AuditQuery {
 #[derive(Debug, Deserialize)]
 pub struct SendMessageRequest {
     pub body: String,
+    /// Optional subject for a new email thread; ignored by providers without a
+    /// subject concept and by replies to an existing email thread.
+    pub subject: Option<String>,
     pub provider: Option<String>,
     /// Optional attachments as the closed inline/stored union; decoded by
     /// [`iris_core::decode_attachments`] before dispatch.
@@ -445,6 +448,7 @@ async fn send_message(
     let provider_id = request.provider;
     let outbound = OutboundMessage {
         body: request.body,
+        subject: request.subject,
         attachments,
     };
     let provider = match provider_id.as_deref() {
@@ -1669,6 +1673,45 @@ mod tests {
 
         assert_eq!(message.source, "email");
         assert_eq!(message.body, "hello");
+    }
+
+    #[tokio::test]
+    async fn send_message_route_passes_subject_to_provider() {
+        let thread_id = Uuid::new_v4();
+        let fake = Arc::new(
+            FakeProvider::new("email", "Email").with_threads(vec![thread(thread_id, "email", 16)]),
+        );
+        let state = AppState {
+            providers: vec![fake.clone() as Arc<dyn MessageProvider>],
+            thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachments: Arc::new(NullStore),
+            audit: Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-server-test-audit",
+            )),
+            ingest: None,
+            ingest_sources: std::collections::BTreeSet::new(),
+            ingest_secrets: std::collections::BTreeMap::new(),
+            sse: crate::sse::SseSettings::default(),
+            replay_broker: crate::replay_broker::ReplayBroker::new(),
+            api_token: None,
+        };
+        let app = router(state);
+        let request = Request::post(format!("/messages/{thread_id}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"body":"fleet digest failed","subject":"Nightly fleet digest failed"}"#,
+            ))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let sends = fake.recorded_outbound();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            sends[0].1.subject.as_deref(),
+            Some("Nightly fleet digest failed")
+        );
     }
 
     #[tokio::test]

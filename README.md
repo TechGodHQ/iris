@@ -196,6 +196,17 @@ source thread IDs collide, supply the discovered ID in the generated
 
 An explicit instance is authoritative.
 
+### Starting a new email thread
+
+For the email provider, a mailbox address can be used as the `thread_id` of
+`send_message` to start a new email instead of replying in an existing thread.
+Percent-encode the address in the HTTP path (`%40` for `@`): for example
+`POST /messages/alerts%40example.com`. Supply the optional `subject` body
+field to set the new email's subject; without it, the subject is `Iris
+message`. When `thread_id` names an existing email thread, Iris replies as
+before (`Re: ...`) and ignores `subject`. Other providers ignore `subject`
+because they have no subject concept.
+
 For the history and send-receipt boundary that applies to the current provider
 implementations, see [Message history and send receipts](#message-history-and-send-receipts).
 
@@ -230,8 +241,8 @@ timeout, transport error, or 5xx response leaves the provider state unknown;
 neither `list_messages` nor `audit_query` can recover that outcome.
 
 The provider's send audit is a system-level trace available through Iris's
-`audit_query` surface. It includes only content-free metadata such as the
-operation, source/thread identifier, provider message identifier, and
+`audit_query` surface. It includes only non-body metadata such as the
+operation, source/thread identifier, provider message identifier, subject, and
 attachment shape/counts. The audit is written only after Iris receives and
 normalizes a provider response. If a success record exists—even if the caller
 missed the response—it corroborates that Iris processed that response, not an
