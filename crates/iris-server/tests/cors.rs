@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{Method, Request, StatusCode, header};
 use iris_core::{
     AttachmentStore, AuditEntry, AuditFilter, AuditLog, Contact, IrisError, Message,
     MessageProvider, MessageStream, OutboundMessage, ProviderCapability, ProviderMetadata,
@@ -134,6 +134,8 @@ fn app_with_cors(
     api_token: Option<&str>,
     origins: &[&str],
 ) -> axum::Router {
+    let allowed_origins =
+        iris_server::parse_allowed_origins(&origins.join(",")).expect("test origins parse");
     create_app_with_ingest_sse_api_token_and_cors(
         providers,
         Arc::new(NullStore),
@@ -145,10 +147,7 @@ fn app_with_cors(
             heartbeat_interval: Duration::from_millis(50),
         },
         api_token.map(str::to_string),
-        origins
-            .iter()
-            .map(|origin| HeaderValue::from_str(origin).expect("test origin"))
-            .collect(),
+        allowed_origins,
     )
 }
 
@@ -272,6 +271,33 @@ async fn disallowed_origin_gets_no_allow_origin_header() {
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none(),
         "a disallowed origin must not be echoed"
+    );
+}
+
+#[tokio::test]
+async fn canonicalized_configuration_entry_matches_browser_origin() {
+    // Non-canonical but equivalent spellings must be normalized to the exact
+    // serialization a browser sends, or tower-http's byte-exact comparison
+    // silently never matches.
+    let app = app_with_cors(Vec::new(), None, &["https://APP.example.com:443/"]);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header(header::ORIGIN, "https://app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .expect("allow-origin header for the canonicalized entry"),
+        "https://app.example.com"
     );
 }
 
