@@ -813,7 +813,7 @@ mod tests {
                 .retained_page(query(RetainedOperation::Threads, 50, None))
                 .await,
         );
-        assert!(threads.items.is_empty());
+        assert!(matches!(threads.items.as_slice(), []));
         assert_eq!(threads.coverage.status, CoverageStatus::NotAcquired);
         assert_eq!(
             threads.coverage.reason.as_deref(),
