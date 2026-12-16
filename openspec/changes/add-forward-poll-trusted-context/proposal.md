@@ -1,0 +1,90 @@
+# Proposal: Forward Poll Trusted Context
+
+## Problem
+
+The frozen forward-polling contract (`openspec/changes/add-forward-poll-cursors`,
+merged design) requires every continuation cursor to be bound to an authenticated
+principal and to the configured provider instance, and it requires a wrong-bound
+continuation to be rejected **before any provider I/O**. The repository does not
+carry either mechanism today:
+
+- HTTP authentication is one optional deployment-wide static bearer comparison with
+  no operation principal (`crates/iris-server/src/app.rs:35`,
+  `crates/iris-server/src/routes.rs:100-124`).
+- Thread ownership is a best-effort process-local cache that falls back to provider
+  listing I/O on a miss (`crates/iris-server/src/app.rs:19`,
+  `crates/iris-server/src/routes.rs:544-572`).
+- Local MCP resolves thread ownership by provider I/O
+  (`crates/iris-mcp/src/lib.rs:247-258`).
+- The direct CLI has no per-operation principal and fans reads out over every
+  configured provider (`crates/iris-cli/src/commands.rs:144-163`).
+- The string `principal` appears nowhere in `crates/` or `api/` at the verified
+  baseline; there is no trusted owner index anywhere.
+
+Consequently COD-463 cannot pass its gate: its frozen change depends on two
+implementation-defining decisions that no adopted repository artifact pins. This
+ticket is the bounded, docs-only lane that pins them.
+
+## Proposal
+
+Adopt one successor OpenSpec change,
+`openspec/changes/add-forward-poll-trusted-context/`, that specifies:
+
+1. **Principal binding.** Every forward-poll continuation is bound to one stable
+   `PrincipalId` resolved from the authenticated credential on each of the three
+   surfaces (HTTP, direct CLI, local MCP). The principal is never inferred from a
+   constant, a transport channel, a credential digest, an OS user, or a request
+   parameter.
+2. **Cursor associated data.** The cursor AEAD associated data binds the contract
+   version, operation, resolved principal, configured provider instance (plus its
+   incarnation), and the canonical query binding, so a cursor minted under one
+   identity or instance cannot be replayed under another.
+3. **Trusted owner index.** A generic, provider-free, local thread-to-instance
+   owner index with explicit provenance, creation/update/removal lifecycle, cold
+   start, restart, shared-process, incomplete-acquisition and ambiguity rules, all
+   fail-closed. Continuation validation never performs provider I/O, including on a
+   cache miss.
+4. **Explicit rejection mapping.** Each rejection (missing/unknown/revoked
+   principal, attenuated grant, wrong-bound cursor, unknown thread, ambiguous or
+   incomplete owner state) has a named, secret-free error mapping.
+5. **Grant enumeration.** The reader principal holds exactly five enumerated read
+   operations; static `list_providers` discovery is not one of them because it
+   needs no provider call.
+
+The change is documentation only. It adds no crate, generated surface, dependency,
+configuration, credential, migration, release, deployment or consumer repin.
+
+## Scope
+
+In scope: the four OpenSpec artifacts under
+`openspec/changes/add-forward-poll-trusted-context/` and the recorded structural
+acceptance evidence.
+
+Out of scope: runtime code, cursor key provisioning or rotation mechanics, token
+format/issuance/revocation (owned by COD-493), authorization-server selection
+(owned by COD-462), provider sync cadence, durable server-side consumer
+checkpoints, a live deployment, a release, a repin, and any change to the frozen
+`openspec/changes/add-forward-poll-cursors/` artifacts.
+
+## Motivation
+
+COD-463 carries a settled promotion ruling and an execution approval but cannot be
+implemented honestly: inventing a principal source or an ownership lookup inside
+that implementation would decide identity and I/O-order questions in code that no
+reviewed contract has answered. Pinning them in a reviewed specification first
+keeps the later implementation bounded, reviewable and testable against a frozen
+matrix.
+
+## Impact
+
+- **Consumer:** COD-463 consumes this change and stays Backlog until it is merged
+  and reviewed.
+- **Related, not superseded:** COD-462 owns the HTTP wire/authorization contract
+  (`openspec/changes/add-http-oauth/`, merged as docs); COD-493 owns scoped-token
+  lifecycle and authorization composition. This change references both and
+  restates neither.
+- **Frozen artifacts:** `openspec/changes/add-forward-poll-cursors/*` is referenced
+  only; it is not edited.
+- **Repository doctrine:** no provider name appears in any core-surface
+  requirement; operations stay noun-named; core stays pure; generated surfaces stay
+  Hydra-generated.
