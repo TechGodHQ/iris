@@ -64,7 +64,7 @@ COD-491 embedded anonymous-sender contact and SHALL mark
 
 #### Scenario: Equal text in distinct occurrences stays distinct
 
-- **GIVEN** two receipts carry the identical body `same synthetic body` but occurrence IDs `fixture-occurrence-001` and `fixture-occurrence-002`
+- **GIVEN** two receipts carry the identical body `same synthetic body` but occurrence IDs `fixture-occurrence-009` and `fixture-occurrence-010`
 - **WHEN** both are normalized
 - **THEN** they have distinct message identities
 - **AND** equal body text is never used as a deduplication key
