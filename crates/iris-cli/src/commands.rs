@@ -398,6 +398,21 @@ pub fn list_providers() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Read and validate the exact-origin browser allowlist for `iris serve`.
+///
+/// Unset means no CORS layer (today's behavior). A set value is a
+/// comma-separated list of exact origins; `*`, invalid header values and
+/// non-unicode values are startup errors rather than silent fallbacks.
+fn cors_allowed_origins_from_env() -> anyhow::Result<Vec<axum::http::HeaderValue>> {
+    match std::env::var("IRIS_CORS_ALLOWED_ORIGINS") {
+        Ok(raw) => iris_server::parse_allowed_origins(&raw).map_err(anyhow::Error::msg),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(error) => Err(anyhow::anyhow!(
+            "IRIS_CORS_ALLOWED_ORIGINS is not valid unicode: {error}"
+        )),
+    }
+}
+
 /// Reject public listening addresses when no HTTP bearer token is configured.
 ///
 /// This intentionally names no overlay network: loopback, RFC1918, carrier-grade
@@ -429,6 +444,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let api_token = std::env::var("IRIS_API_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty());
+    let cors_allowed_origins = cors_allowed_origins_from_env()?;
     validate_unauthenticated_bind(&args.addr, api_token.is_some())?;
     if api_token.is_none() {
         tracing::warn!(
@@ -447,7 +463,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         None => load_default_config()?,
     };
     let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config);
-    let app = iris_server::create_app_with_ingest_sse_and_api_token(
+    let app = iris_server::create_app_with_ingest_sse_api_token_and_cors(
         providers.clone(),
         store,
         audit,
@@ -456,6 +472,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         ingest_secrets,
         iris_server::sse::SseSettings::default(),
         api_token,
+        cors_allowed_origins,
     );
 
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
