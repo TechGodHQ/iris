@@ -143,7 +143,7 @@ credentials; availability and integrity of the same data.
 | TH-14 | Encryption changes replay/cursor semantics | Replay hashes and canonical batch identity remain computed over plaintext semantic content before sealing; commit ordering is unchanged. |
 | TH-15 | Audit chain cannot be verified after encryption | Chain hashes remain over canonical plaintext entries; verification decrypts first and fails closed if a key is unavailable. |
 | TH-16 | Encryption failure triggers plaintext fallback | No plaintext fallback in required mode; unavailability returns a storage error and leaves the previous committed state intact. |
-| TH-17 | Nonce reuse or key confusion across objects | Per-object random data keys wrapped by a key-encryption key; AAD binds store kind and object identity; envelope carries algorithm/key ids. |
+| TH-17 | Nonce reuse or key confusion across objects | Per-object random data keys wrapped by a key-encryption key with a separate wrap nonce/tag per object; AAD binds store kind and role-qualified object identity; the envelope carries algorithm/key ids and independent wrap and content nonces and tags. |
 | TH-18 | Key loss is mistaken for corruption and retries destroy data | Distinct `KeyUnavailable`/`KeyMismatch`/`DecryptFailed` errors; reads and writes stop; no overwrite, delete, or re-key on failure. |
 
 ### Explicit limits
@@ -163,8 +163,8 @@ those leakages rather than claiming they are hidden.
 | Store | Exact location and fields | Initial coverage | Notes |
 | --- | --- | --- | --- |
 | Normalized history snapshot | `$IRIS_INGEST_DIR/ingest-state.json`: `contacts`, `threads`, `messages`, `archived_threads`, `cursors`, `replays`, `audit` | Covered: entire serialized snapshot, including replay/cursor/audit records | `ingest-state.json.tmp` must be a ciphertext envelope; `ingest-state.lock` contains no content |
-| Attachment content | `$IRIS_ATTACHMENT_DIR/<2-hex-shard>/<uuid>` raw bytes | Covered: raw bytes | Shard/id path remains visible |
-| Attachment metadata | `$IRIS_ATTACHMENT_DIR/<2-hex-shard>/<uuid>.meta.json` (`mime_type`, `filename`, `size`, `stored_at`) | Covered: all sidecar fields; size may also remain inferable from the envelope length | Filename is content-bearing and must not remain plaintext in the covered mode |
+| Attachment content | `$IRIS_ATTACHMENT_DIR/<2-hex-shard>/<uuid>` raw bytes | Covered: raw bytes under AAD role `attachment/<uuid>/content` | Shard/id path remains visible |
+| Attachment metadata | `$IRIS_ATTACHMENT_DIR/<2-hex-shard>/<uuid>.meta.json` (`mime_type`, `filename`, `size`, `stored_at`) | Covered: all sidecar fields under AAD role `attachment/<uuid>/meta`; size may also remain inferable from the envelope length | Filename is content-bearing and must not remain plaintext in the covered mode; the distinct role prevents swapping this envelope with the content envelope |
 | Audit log | `$IRIS_AUDIT_DIR/<YYYY-MM-DD>/<uuid>.jsonl` (`action`, `provider`, `source_id`, `timestamp`, `metadata`) | Covered: full entry line; `self_hash`/`prev_hash` remain over canonical plaintext and are stored inside the envelope | Daily path and entry count remain visible; verification requires the key |
 | Audit temp/lock | `$IRIS_AUDIT_DIR/<date>/.<uuid>.tmp`, `.iris-audit.lock` | Temp is covered (ciphertext only); lock is empty metadata | `verify_chain` must never read a temp file |
 | Retained SSE replay | `crates/iris-server/src/replay_broker.rs` `VecDeque` in process memory | Excluded: no at-rest copy on this revision | If a durable retained-history store lands (for example the open retained-history slice), it must be added to this inventory before claiming coverage |
@@ -260,14 +260,34 @@ data control and deployment-managed encryption as defense in depth:
 Every interface below is a contract to be reviewed before implementation;
 none exists at this revision.
 
-- `Envelope` (iris-core, no I/O): versioned byte layout:
-  `magic "IRISENC" | version u8 | algorithm u8 | key_id_len u8 | key_id |
-  nonce | wrapped_dek | ciphertext | tag`. It carries no plaintext and no
-  KEK. `key_id` identifies the KEK; `wrapped_dek` is the per-object data
-  key sealed by the KEK; AAD binds a domain string, store kind, and
-  object identity (for example `ingest/snapshot`, `attachment/<uuid>`,
-  `audit/<entry-id>`), so ciphertext cannot be moved between objects or
-  stores.
+- `Envelope` (iris-core, no I/O): versioned, byte-parseable layout:
+  `magic "IRISENC" (7 bytes) | version u8 | algorithm u8 | key_id_len u8 |
+  key_id (key_id_len bytes) | wrap_nonce (24 bytes) |
+  wrapped_dek_len u16 | wrapped_dek (wrapped_dek_len bytes) |
+  content_nonce (24 bytes) | content_len u64 | ciphertext
+  (content_len bytes) | content_tag (16 bytes)`. All integers are
+  big-endian. The per-object 32-byte DEK is sealed under the KEK with
+  XChaCha20-Poly1305 using its own random `wrap_nonce`; `wrapped_dek` is
+  that DEK ciphertext followed by its own 16-byte tag
+  (`wrapped_dek_len = 48`; any other length is a format error). The
+  content is sealed with the DEK under its own independent random
+  `content_nonce` and trailing `content_tag`; the two operations never
+  share a nonce or tag. The wrap AAD binds the ASCII domain
+  `iris-wrap-v1`, `version`, `algorithm`, and `key_id`; the content AAD
+  binds the ASCII domain `iris-content-v1`, the store kind, and the
+  role-qualified object identity (below). The envelope carries no
+  plaintext and no KEK, and decoding rejects truncation, trailing bytes,
+  unknown versions or algorithms, and non-canonical lengths.
+- Object identity for AAD is role-qualified whenever two envelopes can
+  share the same logical id. Attachment content uses
+  `attachment/<uuid>/content`; its metadata sidecar uses
+  `attachment/<uuid>/meta`; swapping those two envelopes therefore fails
+  AAD verification instead of opening as the wrong object. The ingest
+  snapshot, including its pre-commit `.tmp` envelope, uses
+  `ingest/snapshot`; an audit entry, including its pre-commit temp file,
+  uses `audit/<entry-id>`. Temp files inherit the identity of the object
+  they become, and locks are not envelopes. No pair shares an envelope
+  identity without an explicit role component.
 - `ContentCipher` (iris-core trait; implementation in `iris-crypto`):
   `seal(key_ref, aad, plaintext) -> Envelope` and
   `open(key_ref, aad, envelope) -> Plaintext`. Synchronous pure-crypto
@@ -352,10 +372,14 @@ none exists at this revision.
 - **Owner:** the deployment operator (Shiv) owns the KEK, recovery
   copies, and rotation authority. Iris receives use-only access for the
   lifetime of the process. No key escrow or backdoor exists by default.
-- **Envelope:** per-object random DEK wrapped by the active KEK; the
-  envelope records `key_id` and algorithm. A new DEK is generated for
-  each snapshot write and each attachment object. AAD prevents
-  cross-object substitution.
+- **Envelope:** per-object random DEK wrapped by the active KEK with
+  XChaCha20-Poly1305 under its own `wrap_nonce` and tag; the envelope
+  records `key_id` and algorithm, and the content is sealed under a
+  separate independent `content_nonce` and tag. A new DEK, wrap nonce,
+  and content nonce are generated for each snapshot write and each
+  attachment object. Role-qualified AAD (`attachment/<uuid>/content`
+  versus `attachment/<uuid>/meta`, plus the single roles in the Envelope
+  contract) prevents cross-object and content/sidecar substitution.
 - **Rotation:** add a new `key_id`, keep old keys readable, write new
   objects under the new key, and re-wrap/re-encrypt old objects with
   verification. Rotation is online only if both keys are available to

@@ -42,11 +42,14 @@ deterministic test.
 - [ ] T4 — **Owner: future implementation ticket (new iris-crypto
   crate); predecessor: T3.** Implement the AEAD adapter over
   `chacha20poly1305` (XChaCha20-Poly1305; `aes-gcm` only if R7 selects
-  it), per-object DEK generation, KEK wrapping, AAD binding to store and
-  object identity, and envelope encode/decode. Use only established
+  it), per-object DEK generation, KEK wrapping with its own random
+  `wrap_nonce`/tag, independent content `content_nonce`/tag, AAD binding
+  to store kind and role-qualified object identity, and the exact
+  parseable envelope framing from `design.md`. Use only established
   library APIs; no custom primitives. **Test:** known-answer vectors,
   unique nonces/data keys, tamper/truncation rejection, wrong-key and
-  algorithm-id mismatch, and envelope round-trip.
+  algorithm-id mismatch, envelope round-trip, and content/metadata
+  envelope-swap rejection for an attachment id.
 
 - [ ] T5 — **Owner: future implementation ticket (iris-crypto);
   predecessor: T3/T4.** Implement `KeyProvider` backends selected by R2

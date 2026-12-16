@@ -4,7 +4,8 @@ Status: PROPOSED specification gate for COD-543. If approved, these
 requirements bound a future, separately reviewed implementation. No
 runtime behavior, dependency, key, migration, or deployment is changed or
 claimed by this change. Matrix case identifiers `SE-01` through `SE-18`
-map to the synthetic acceptance matrix in `design.md`.
+map one-to-one to the synthetic acceptance matrix in `design.md`;
+scenarios not tied to a matrix case are explicitly marked `(non-matrix)`.
 
 ## ADDED Requirements
 
@@ -41,7 +42,7 @@ be marked covered or excluded. The inventory SHALL state the initial
 coverage boundary and SHALL NOT promise complete protection from
 encrypting only part of the data root.
 
-#### Scenario: SE-18 every durable store is classified
+#### Scenario: Every durable store is classified (non-matrix)
 
 - **GIVEN** the repository at the reviewed revision
 - **WHEN** the inventory is compared with the durable write paths
@@ -58,10 +59,14 @@ encrypting only part of the data root.
 Covered stores SHALL be sealed with an AEAD construction from an
 established library (XChaCha20-Poly1305 by default; AES-256-GCM only if
 a recorded decision selects it). A versioned envelope SHALL carry the
-algorithm id, key id, nonce, wrapped data key, ciphertext, and tag, with
-no plaintext and no key-encryption key embedded. The implementation
-SHALL NOT define a custom cryptographic primitive, key schedule, or
-unauthenticated mode.
+algorithm id, key id, an independent random nonce and authentication tag
+for the DEK wrap, and an independent random nonce and authentication tag
+for the content seal, plus the wrapped data key, content length, and
+ciphertext. It SHALL contain no plaintext and no key-encryption key. The
+framing SHALL define every field length and SHALL reject truncation,
+trailing bytes, unknown versions or algorithms, and non-canonical
+lengths. The implementation SHALL NOT define a custom cryptographic
+primitive, key schedule, or unauthenticated mode.
 
 #### Scenario: SE-05 tampering is rejected
 
@@ -78,7 +83,7 @@ unauthenticated mode.
 - **THEN** opening it fails with an explicit decrypt/format error
 - **AND** no partial object is returned and no state is overwritten
 
-#### Scenario: Unknown envelope versions fail closed
+#### Scenario: Unknown envelope versions fail closed (non-matrix)
 
 - **GIVEN** a stored envelope whose version or algorithm id is not
   supported by the running implementation
@@ -89,12 +94,14 @@ unauthenticated mode.
 ### Requirement: Attachment objects and audit entries are sealed independently
 
 Attachment content bytes and their metadata sidecar SHALL each be sealed
-in an envelope bound to the attachment identity. Audit entries SHALL be
-sealed per JSONL line, with `prev_hash` and `self_hash` still computed
-over the canonical plaintext entry. A commit SHALL return a resolvable
-attachment reference only after both attachment files are durably
-committed, and an interrupted pair SHALL be reported as incomplete
-rather than silently served.
+in an envelope bound to a distinct role of the attachment identity
+(`attachment/<uuid>/content` and `attachment/<uuid>/meta`), so the two
+envelopes cannot be swapped between the content path and the metadata
+path. Audit entries SHALL be sealed per JSONL line, with `prev_hash` and
+`self_hash` still computed over the canonical plaintext entry. A commit
+SHALL return a resolvable attachment reference only after both
+attachment files are durably committed, and an interrupted pair SHALL be
+reported as incomplete rather than silently served.
 
 #### Scenario: SE-03 attachment round-trip across restart
 
@@ -174,7 +181,7 @@ bytes, ciphertext, message bodies, or attachment filenames.
   ciphertext
 - **AND** the same holds for startup and migration diagnostics
 
-#### Scenario: Keys are not committed with data
+#### Scenario: Keys are not committed with data (non-matrix)
 
 - **GIVEN** a repository checkout and a data directory
 - **WHEN** a reviewer inspects configuration and envelopes
@@ -296,7 +303,7 @@ case SHALL record its command, exit code, and actual output. Missing,
 skipped, or unavailable cases SHALL be reported as unverified and SHALL
 block rollout; they SHALL NOT be replaced by a fabricated pass.
 
-#### Scenario: SE-17 secret-safe evidence
+#### Scenario: Secret-safe evidence (non-matrix)
 
 - **GIVEN** the acceptance matrix is executed
 - **WHEN** logs and captured outputs are reviewed
@@ -316,7 +323,7 @@ encryption, select a key policy, generate or store keys, migrate data,
 change dependencies, deploy, or authorize a release. A runtime
 follow-up SHALL require its own reviewed contract and acceptance.
 
-#### Scenario: No runtime completion claim
+#### Scenario: No runtime completion claim (non-matrix)
 
 - **GIVEN** this specification-only change is reviewed and merged
 - **WHEN** its status and follow-up tasks are read
@@ -325,7 +332,7 @@ follow-up SHALL require its own reviewed contract and acceptance.
 - **AND** every implementation slice remains gated by the reserved
   decisions and a separate authorization
 
-#### Scenario: Dependencies are not silently introduced
+#### Scenario: Dependencies are not silently introduced (non-matrix)
 
 - **GIVEN** the reviewed diff
 - **WHEN** a reviewer inspects `Cargo.toml`, `Cargo.lock`, and generated
