@@ -21,7 +21,7 @@
     "occurrence_id_repeats_across_sessions": "Two sessions in one installation may reuse an occurrence ID without identity collision.",
     "unsupported_or_missing_metadata": "Unsupported hooks, missing required fields, and unverified events have explicit outcomes; no fabricated success.",
     "unknown_or_malformed_input": "Malformed JSON and malformed field types are explicitly rejected; the pure mapper never receives a fabricated payload.",
-    "missing_or_empty_optional_fields": "Optional fields such as turn_id and prompt_id are absent from output metadata when not supplied or empty.",
+    "missing_or_empty_optional_fields": "Optional fields such as turn_id and prompt_id are absent from output metadata when not supplied or empty; a missing or blank eligible text container normalizes with an empty body and is never a required-field rejection.",
     "unicode_quoted_multiline_text": "Opted-in body text is preserved exactly, including Unicode, quotes, and multiline content.",
     "content_consent": "Only opted-in text populates the body; missing consent retains provenance with an empty body and is not selectable by Rite.",
     "mirrored_outbound_event": "A mirrored owner-originated occurrence is outbound only from an explicit source-authoritative fact."
@@ -47,9 +47,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": "fixture-actor-alpha",
           "content_opt_in": true,
           "project_label": "fixture-project",
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -65,7 +67,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": {
             "kind": "contact",
@@ -108,7 +110,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-001",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true,
           "prompt_id": "fixture-prompt-1",
@@ -137,9 +139,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -151,7 +155,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": null,
           "anonymous_sender": {
@@ -195,12 +199,90 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-002",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true,
           "anonymous_sender": true
         },
         "optional_metadata_absent": ["turn_id", "prompt_id", "project_label"]
+      }
+    },
+    {
+      "name": "stop-turn-ended-missing-eligible-text",
+      "matrix": ["missing_or_empty_optional_fields"],
+      "description": "A Stop receipt with consent but no last_assistant_message normalizes with an empty body; the eligible text container is optional in v1.",
+      "provenance": {
+        "reference": "https://code.claude.com/docs/en/hooks",
+        "claimed_hook": "Stop",
+        "claimed_fields": ["session_id", "hook_event_name", "stop_hook_active"],
+        "observed_version": null,
+        "evidence_status": "unverified",
+        "installed_version_test": "not-run (Phase 1 specification only)"
+      },
+      "input": {
+        "receipt": {
+          "occurrence_id": "fixture-occurrence-019",
+          "received_at": "2026-12-15T13:25:00Z"
+        },
+        "config": {
+          "source": "agent_hook",
+          "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
+          "content_opt_in": true,
+          "project_label": null,
+          "owner_originated": false,
+          "owner_origination_evidence": null
+        },
+        "payload": {
+          "session_id": "fixture-session-1",
+          "hook_event_name": "Stop",
+          "stop_hook_active": false
+        }
+      },
+      "expected": {
+        "outcome": "normalized",
+        "event_kind": "turn_ended",
+        "hook_kind": "turn_ended",
+        "identity": {
+          "contact": null,
+          "anonymous_sender": {
+            "kind": "contact",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id", "literal:anonymous-sender"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-019", "anonymous-sender"]
+          },
+          "thread": {
+            "kind": "thread",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1"]
+          },
+          "message": {
+            "kind": "message",
+            "domain": "iris.ingested-inbox/v1",
+            "tuple": ["source", "installation_id", "session_id", "occurrence_id"],
+            "values": ["agent_hook", "fixture-installation-alpha", "fixture-session-1", "fixture-occurrence-019"]
+          }
+        },
+        "message": {
+          "kind": "text",
+          "body": "",
+          "timestamp": "receipt.received_at (fixed at first durable receipt)",
+          "is_outbound": false,
+          "attachments": []
+        },
+        "metadata": {
+          "schema_version": 1,
+          "event_kind": "turn_ended",
+          "installation_id": "fixture-installation-alpha",
+          "session_id": "fixture-session-1",
+          "occurrence_id": "fixture-occurrence-019",
+          "hook_kind": "turn_ended",
+          "direction": "inbound",
+          "content_opt_in": true,
+          "anonymous_sender": true
+        },
+        "missing_text_rule": "an absent or blank eligible text container normalizes with body = ''; it is not a missing_required_field rejection"
       }
     },
     {
@@ -223,9 +305,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -237,7 +321,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "attention_required",
-        "hook_kind": "notification",
+        "hook_kind": "attention_required",
         "identity": {
           "contact": null,
           "anonymous_sender": {
@@ -275,7 +359,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-003",
-          "hook_kind": "notification",
+          "hook_kind": "attention_required",
           "direction": "inbound",
           "content_opt_in": true,
           "source_metadata": {
@@ -305,9 +389,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -343,9 +429,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -381,9 +469,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -419,9 +509,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -458,9 +550,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": "fixture-actor-alpha",
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -476,7 +570,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": {
             "kind": "contact",
@@ -510,7 +604,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-008",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         },
@@ -543,9 +637,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": "fixture-actor-alpha",
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -557,7 +653,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": {
             "kind": "contact",
@@ -597,7 +693,7 @@
           "event_kind": "turn_ended",
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         },
@@ -624,9 +720,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": "fixture-actor-alpha",
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-shared-session",
@@ -638,7 +736,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": {
             "kind": "contact",
@@ -671,7 +769,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-shared-session",
           "occurrence_id": "fixture-occurrence-011",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         }
@@ -697,9 +795,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-beta",
+          "actor_id": "fixture-actor-beta",
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-shared-session",
@@ -711,7 +811,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": {
             "kind": "contact",
@@ -744,7 +844,7 @@
           "installation_id": "fixture-installation-beta",
           "session_id": "fixture-shared-session",
           "occurrence_id": "fixture-occurrence-012",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         },
@@ -771,9 +871,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-a",
@@ -785,7 +887,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": null,
           "anonymous_sender": {
@@ -819,7 +921,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-a",
           "occurrence_id": "fixture-repeated-occurrence",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         }
@@ -845,9 +947,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-b",
@@ -859,7 +963,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": null,
           "anonymous_sender": {
@@ -893,7 +997,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-b",
           "occurrence_id": "fixture-repeated-occurrence",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         },
@@ -920,9 +1024,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -934,7 +1040,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": null,
           "anonymous_sender": {
@@ -968,7 +1074,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-013",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "inbound",
           "content_opt_in": true
         },
@@ -995,9 +1101,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": false,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",
@@ -1009,7 +1117,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "attention_required",
-        "hook_kind": "notification",
+        "hook_kind": "attention_required",
         "identity": {
           "contact": null,
           "anonymous_sender": {
@@ -1043,7 +1151,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-014",
-          "hook_kind": "notification",
+          "hook_kind": "attention_required",
           "direction": "inbound",
           "content_opt_in": false,
           "source_metadata": {
@@ -1073,6 +1181,7 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": "fixture-owner-actor",
           "content_opt_in": true,
           "project_label": null,
           "owner_originated": true,
@@ -1088,7 +1197,7 @@
       "expected": {
         "outcome": "normalized",
         "event_kind": "turn_ended",
-        "hook_kind": "stop",
+        "hook_kind": "turn_ended",
         "identity": {
           "contact": {
             "kind": "contact",
@@ -1121,7 +1230,7 @@
           "installation_id": "fixture-installation-alpha",
           "session_id": "fixture-session-1",
           "occurrence_id": "fixture-occurrence-015",
-          "hook_kind": "stop",
+          "hook_kind": "turn_ended",
           "direction": "owner_originated",
           "content_opt_in": true
         },
@@ -1148,9 +1257,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "hook_event_name": "Stop",
@@ -1182,9 +1293,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         }
       },
       "expected": {
@@ -1215,9 +1328,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": 42,
@@ -1254,9 +1369,11 @@
         "config": {
           "source": "agent_hook",
           "installation_id": "fixture-installation-alpha",
+          "actor_id": null,
           "content_opt_in": true,
           "project_label": null,
-          "owner_originated": false
+          "owner_originated": false,
+          "owner_origination_evidence": null
         },
         "payload": {
           "session_id": "fixture-session-1",

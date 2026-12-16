@@ -7,7 +7,8 @@
 The future Claude Code hook source SHALL map a parsed hook receipt through a
 pure library in `crates/iris-providers/src/claude_hooks/`. The mapper SHALL
 accept a `HookReceiptEnvelope` carrying the configured source namespace,
-installation identity, content-consent flag, optional project label, explicit
+installation identity, the installation-global actor identity when the source
+provides one, content-consent flag, optional project label, explicit
 owner-originated fact, the occurrence identity and receipt timestamp fixed at
 first durable receipt, and the parsed hook payload. It SHALL return exactly one
 of a normalized contact/thread/message projection, an ignored result, a
@@ -23,7 +24,7 @@ transport in Phase 1.
 
 - **GIVEN** a synthetic `Stop` receipt with `session_id` `fixture-session-1`, occurrence `fixture-occurrence-001`, and `content_opt_in = true`
 - **WHEN** the pure mapper evaluates the receipt
-- **THEN** it returns a normalized message with `event_kind = turn_ended`, `hook_kind = stop`, `kind = text`, and `is_outbound = false`
+- **THEN** it returns a normalized message with `event_kind = turn_ended`, `hook_kind = turn_ended`, `kind = text`, and `is_outbound = false`
 - **AND** the body is the supplied `last_assistant_message`
 - **AND** `transcript_path`, `cwd`, and `permission_mode` are not read, copied, or persisted
 
@@ -31,7 +32,7 @@ transport in Phase 1.
 
 - **GIVEN** a synthetic `Notification` receipt with `notification_type = permission_prompt`, occurrence `fixture-occurrence-003`, and `content_opt_in = true`
 - **WHEN** the pure mapper evaluates the receipt
-- **THEN** it returns a normalized message with `event_kind = attention_required` and `hook_kind = notification`
+- **THEN** it returns a normalized message with `event_kind = attention_required` and `hook_kind = attention_required`
 - **AND** `is_outbound = false`
 - **AND** the notification is not treated as an assistant answer
 
@@ -46,11 +47,13 @@ tuples under the fixed `INGESTED_INBOX_V1_NAMESPACE` and the literal domain
 - message `(source, installation_id, session_id, occurrence_id)`.
 
 Identity encoding SHALL use the length-prefixed canonical tuple and record
-kind. The mapper SHALL NOT derive identity from body text, a display name, a
-session-local participant ID, or a guessed sender identity. When no
-installation-global actor identity exists, the message SHALL use the COD-491
-embedded anonymous-sender contact and SHALL mark `metadata.anonymous_sender` as
-`true`.
+kind. The contact `actor_id` SHALL be the configured installation-global
+`HookSourceConfig.actor_id`; the mapper SHALL NOT derive, invent, or locally
+canonicalize one. The mapper SHALL NOT derive identity from body text, a
+display name, a session-local participant ID, or a guessed sender identity.
+When no installation-global actor identity exists, the message SHALL use the
+COD-491 embedded anonymous-sender contact and SHALL mark
+`metadata.anonymous_sender` as `true`.
 
 #### Scenario: Two installations reuse one session ID
 
@@ -72,6 +75,14 @@ embedded anonymous-sender contact and SHALL mark `metadata.anonymous_sender` as
 - **WHEN** the ingest boundary applies the retry
 - **THEN** the message identity is unchanged
 - **AND** the ingest store reports the existing replay record instead of minting another message
+
+#### Scenario: Absent actor identity uses the embedded anonymous sender
+
+- **GIVEN** a receipt whose `HookSourceConfig.actor_id` is absent
+- **WHEN** the mapper normalizes the receipt
+- **THEN** the message carries the COD-491 embedded anonymous-sender contact
+- **AND** no contact upsert or reusable participant identity is created
+- **AND** `metadata.anonymous_sender` is `true`
 
 ### Requirement: Direction is explicit and never inferred
 
@@ -100,10 +111,15 @@ body text, sender identity, or a destination name SHALL NOT infer direction.
 
 Only explicitly opted-in assistant reply or notification text SHALL populate
 the message body. With `content_opt_in = true`, a `Stop` uses
-`last_assistant_message` and a `Notification` uses `message`. With
+`last_assistant_message` and a `Notification` uses `message`. The eligible text
+container is optional; a missing or blank container SHALL normalize with an
+empty body and SHALL NOT be rejected as a missing required field. With
 `content_opt_in = false`, the occurrence SHALL be normalized with an empty body
 and `metadata.content_opt_in = false`, and Rite SHALL NOT select it because
-selection requires consent.
+selection requires consent. For a `permission_prompt` notification, only the
+notification's own opted-in `message` alert text may populate the body; raw
+permission-prompt details, dialog content, and tool-approval payloads SHALL NOT
+be read, copied, or retained.
 
 The mapper SHALL NOT read, copy, or persist transcripts, tool payloads, raw
 `cwd`, private messages, attachments, credentials, destination URLs, or handler
@@ -115,6 +131,13 @@ configuration. A project label SHALL appear only from explicit configuration.
 - **WHEN** the mapper normalizes it
 - **THEN** the body preserves the exact text, including Unicode, quotes, and line breaks
 - **AND** no other source field is copied into the body
+
+#### Scenario: Missing eligible text normalizes with an empty body
+
+- **GIVEN** a `Stop` receipt with `content_opt_in = true` and no `last_assistant_message`
+- **WHEN** the mapper normalizes the receipt
+- **THEN** the body is the empty string
+- **AND** the receipt is not rejected for a missing text container
 
 #### Scenario: Missing consent retains provenance without content
 
@@ -142,7 +165,9 @@ unverified input:
   configured attention set;
 - `unsupported_hook_event` for an unsupported or unknown hook event;
 - `stop_failure_unverified` for `StopFailure` in v1;
-- `missing_required_field` for a missing or blank required field;
+- `missing_required_field` for a missing or blank required identity field
+  (`session_id`, `hook_event_name`, or a required configured identity); the
+  eligible text containers are optional in v1 and never trigger this rejection;
 - `malformed_field` for a present field with the wrong type or shape;
 - `malformed_json` for unparseable hook stdin, rejected before the pure mapper.
 

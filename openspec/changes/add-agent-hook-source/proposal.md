@@ -60,10 +60,12 @@ examples, with these decisions:
    the fixed `INGESTED_INBOX_V1_NAMESPACE` domain
    `iris.ingested-inbox/v1`: contact `(source, installation_id, actor_id)`,
    thread `(source, installation_id, session_id)`, message
-   `(source, installation_id, session_id, occurrence_id)`. The literal
-   namespace value and tuple encoding remain implementation-owned; Phase 1
-   fixtures record tuple inputs and derivation rules, never body hashes and
-   never invented UUIDs.
+   `(source, installation_id, session_id, occurrence_id)`. The contact
+   `actor_id` is an explicit configured installation-global source input; when
+   it is absent, the COD-491 embedded anonymous sender is used and no contact
+   is upserted. The literal namespace value and tuple encoding remain
+   implementation-owned; Phase 1 fixtures record tuple inputs and derivation
+   rules, never body hashes and never invented UUIDs.
 4. **Direction.** Received agent occurrences are inbound
    (`Message.is_outbound = false`, `metadata.direction = inbound`). A mirrored
    owner-originated occurrence is outbound only from an explicit
@@ -72,10 +74,14 @@ examples, with these decisions:
    infer direction.
 5. **Content.** Only explicitly opted-in assistant reply or notification text
    may populate the message body. `transcript_path`, tool payloads, raw
-   `cwd`, credentials, and private messages are never read or copied. A
-   non-consented occurrence is normalized with an empty body and
-   `metadata.content_opt_in = false`; it remains ineligible for Rite
-   notification selection, which requires `content_opt_in = true`.
+   `cwd`, credentials, and private messages are never read or copied. An
+   opted-in `permission_prompt` notification may populate the body only from
+   its own `message` alert text; raw permission-prompt details and
+   tool-approval payloads are excluded. A non-consented occurrence is
+   normalized with an empty body and `metadata.content_opt_in = false`; it
+   remains ineligible for Rite notification selection, which requires
+   `content_opt_in = true`. The eligible text container is optional: absent or
+   blank text normalizes with an empty body rather than a rejection.
 6. **Version evidence.** The official hook reference is recorded as an
    evidence plan with every claimed event and field marked `unverified` until
    an installed-version test is performed. `Stop` and `Notification` are the
@@ -85,7 +91,11 @@ examples, with these decisions:
    code (`stop_hook_active`, `notification_type_not_attention`,
    `unsupported_hook_event`, `missing_required_field`, `malformed_field`,
    `malformed_json`, and the version-gated `stop_failure_unverified`), so a
-   later implementation cannot silently drop or fabricate an event.
+   later implementation cannot silently drop or fabricate an event. Normalized
+   metadata uses the frozen Rite paired-fixture values: `hook_kind` carries the
+   same semantic kind as `event_kind` (`turn_ended`, `attention_required`,
+   `execution_error`), and `stop_failure` appears only on the unsupported
+   outcome.
 
 ## What Phase 1 adds
 

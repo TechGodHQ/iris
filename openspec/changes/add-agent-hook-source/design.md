@@ -62,9 +62,11 @@ HookReceiptEnvelope {
   config: HookSourceConfig {
     source: String,                 // configured ingest namespace, never a provider type
     installation_id: String,        // stable installed-bridge identity
+    actor_id: Option<String>,       // installation-global source actor identity, when one exists
     content_opt_in: bool,           // explicit operator consent for reply/alert text
     project_label: Option<String>,  // explicit configuration only; never derived from cwd
     owner_originated: bool,         // explicit source-authoritative direction fact
+    owner_origination_evidence: Option<String>, // source-authoritative provenance for owner_originated
   },
   receipt: HookReceipt {
     occurrence_id: String,          // fixed once at first durable receipt; opaque to the mapper
@@ -73,6 +75,17 @@ HookReceiptEnvelope {
   payload: serde_json::Value,       // parsed hook stdin; schema is version-gated
 }
 ```
+
+`actor_id` is the COD-491 installation-global actor identity supplied by the
+source mapping (`openspec/changes/add-ingested-inbox/design.md:176-193`). It
+must already be installation-global; the mapper must not canonicalize a
+session-local participant ID itself. When `actor_id` is `None`, the mapper
+emits the COD-491 embedded anonymous sender instead of a contact upsert, as
+specified below. `owner_origination_evidence` records the source-authoritative
+fact identifier (or an equivalent short provenance string) for a mirrored
+occurrence; it is non-null only when `owner_originated` is `true` and is
+provenance, never the direction decision itself; fixture configs carry the key
+explicitly, with `null` when unused.
 
 `occurrence_id` and `received_at` are assigned by the bridge/spool receipt
 boundary before normalization and persisted with the receipt record. They are
@@ -109,9 +122,9 @@ support is verified; it maps only to `Unsupported`.
 | `prompt_id` | Optional; copied to `metadata.prompt_id` only when supplied and nonblank. |
 | `turn_id` | Optional; accepted only when the source supplies it; copied to `metadata.turn_id` when present and nonblank. |
 | `stop_hook_active` | `Stop` only. When `true`, the receipt is ignored with `stop_hook_active` to prevent a continuation-loop duplicate. |
-| `last_assistant_message` | `Stop` only. The only `Stop` text eligible for the body, and only with `content_opt_in = true`. |
+| `last_assistant_message` | `Stop` only. The only `Stop` text eligible for the body, and only with `content_opt_in = true`. Optional: absent or blank normalizes with `body = ""`. |
 | `notification_type` | `Notification` only. Selects attention-required or not-attention semantics. |
-| `message` | `Notification` only. The only notification text eligible for the body, and only with `content_opt_in = true`. |
+| `message` | `Notification` only. The only notification text eligible for the body, and only with `content_opt_in = true`. Optional: absent or blank normalizes with `body = ""`. |
 | `background_tasks`, `session_crons`, `agent_id`, `agent_type`, `agent_transcript_path`, `error`, `details` | Not used in v1. Unknown or unsupported fields are not copied into the body or root metadata. |
 
 A `StopFailure` payload is never mapped to `execution_error`. The only v1
@@ -137,7 +150,7 @@ set. No `StopFailure` fixture in Phase 1 asserts a normalized result.
 | `source_id` | Opaque v1 canonical tuple for the message record kind (COD-491 design.md:219-223). Not a human-readable concatenation. |
 | `sender` | The contact projected below, or the embedded anonymous sender when no installation-global actor identity exists. |
 | `kind` | Always `text` in v1. Semantic notification kind is carried in metadata, never inferred from `kind`. |
-| `body` | Exactly the opted-in `last_assistant_message` (Stop) or `message` (Notification) text. Empty string when `content_opt_in = false` or no eligible text was supplied. No transcript, tool payload, raw `cwd`, destination, credential, or permission-prompt content. |
+| `body` | Exactly the opted-in `last_assistant_message` (Stop) or `message` (Notification) text. Empty string when `content_opt_in = false`, when the eligible text container is absent or blank, or when no eligible text was supplied. No transcript, tool payload, raw `cwd`, destination, credential, or raw permission-prompt/tool-approval details. For a `permission_prompt` notification, the source's own opted-in notification `message` alert text is permitted; that alert is notification text, not the raw permission prompt. |
 | `attachments` | Empty in v1. No attachment acquisition or dereference. |
 | `timestamp` | The fixed `receipt.received_at`. The hook payload is not a trusted provider timestamp in v1. |
 | `is_outbound` | `false` for every received occurrence; `true` only from the explicit `owner_originated` source fact. |
@@ -150,7 +163,7 @@ Required `metadata` fields for every normalized message:
 - `installation_id`: the configured installation identity
 - `session_id`: the source session identity
 - `occurrence_id`: the fixed receipt occurrence identity
-- `hook_kind`: `stop` or `notification` in v1 (`stop_failure` never normalized)
+- `hook_kind`: the semantic kind from the frozen Rite paired fixtures — `turn_ended` or `attention_required` in v1 normalized results; `execution_error` once a verified execution-error source exists; `stop_failure` appears only on the unsupported outcome and is never normalized.
 - `direction`: `inbound` or `owner_originated`
 - `content_opt_in`: the configuration boolean
 
@@ -165,6 +178,20 @@ Optional metadata:
 
 Metadata is a selector and provenance record, not an authorization boundary.
 
+### Rite paired-fixture reconciliation
+
+The frozen COD-498 Rite fixtures
+(`tests/fixtures/inbox-notifications/v1/fixtures.json`) record `hook_kind`
+with semantic values (`turn_ended`, `attention_required`, `execution_error`,
+`stop_failure`), not raw Claude Code hook names. This specification consumes
+that contract unchanged, so every normalized v1 record sets `hook_kind` to the
+same semantic value as `event_kind`; the two fields agree by construction.
+The raw hook event name (`Stop`, `Notification`, `StopFailure`) selects the
+semantic case and is not stored in `hook_kind` or root metadata.
+`stop_failure` appears only on the unsupported outcome, never in normalized
+metadata. Producer (Iris) and consumer (Rite) fixtures therefore use the same
+literal field-value contract.
+
 ### Thread and contact
 
 The thread carries the canonical thread identity, `source`, the deterministic
@@ -175,10 +202,11 @@ participant, `last_message_at` equal to the accepted message timestamp (with
 the COD-491 message-ID tie-break), and no unread count.
 
 The contact carries the canonical contact identity `(source,
-installation_id, actor_id)`. `actor_id` must be an installation-global actor
-identity supplied by the source mapping; a display name, body-derived value, or
-session-local participant ID is not an actor ID. When the source cannot supply
-one, the message uses the COD-491 embedded anonymous sender: a contact whose
+installation_id, actor_id)`. `actor_id` is the configured
+`HookSourceConfig.actor_id`, an installation-global actor identity supplied by
+the source mapping; a display name, body-derived value, or session-local
+participant ID is not an actor ID. When `HookSourceConfig.actor_id` is absent
+(`None`), the message uses the COD-491 embedded anonymous sender: a contact whose
 ID is UUIDv5 over `source`, `installation_id`, `session_id`, `occurrence_id`,
 and the literal `anonymous-sender`; the contact is not inserted into the
 contacts index or a reusable participant set, and `metadata.anonymous_sender`
@@ -233,6 +261,11 @@ Notification semantics are deliberately narrow:
   `agent_needs_input`, `elicitation_dialog`, `elicitation_url_dialog`, and
   `elicitation_response`; other notification types are ignored with
   `notification_type_not_attention`.
+- A `permission_prompt` notification is attention-required, but its only
+  eligible body text is the notification's own opted-in `message` alert text.
+  Raw permission-prompt details, dialog content, or tool-approval payloads are
+  never read, copied, or retained; the merged Rite contract's default excludes
+  the raw prompt, not the source's own alert text.
 - An attention notification never sets `is_outbound` and never becomes an
   `execution_error`.
 - A `Stop` means turn ended, not task success. The mapper records
@@ -251,7 +284,15 @@ Only explicitly opted-in reply/alert text may populate the body:
   with `body = ""` and `metadata.content_opt_in = false`; Rite will not select
   it because selection requires consent.
 - Missing or blank eligible text: normalized with `body = ""`, not fabricated
-  from a transcript or tool output.
+  from a transcript or tool output and not rejected. The eligible text
+  containers (`last_assistant_message`, `message`) are optional in v1; they are
+  never required fields.
+- `permission_prompt` alert text: only the notification's own opted-in
+  `message` alert is eligible. Raw permission-prompt details, dialog content,
+  and tool-approval payloads are never read, copied, or retained. This is the
+  explicit reconciliation with the merged Rite contract's "no permission
+  prompt by default" rule: the raw prompt is excluded; the source's own
+  opted-in alert text is not.
 
 The mapper must not read, copy, or retain:
 
@@ -278,7 +319,7 @@ session title.
 | `notification_type_not_attention` | Ignored | `Notification` type is outside the configured attention set. |
 | `unsupported_hook_event` | Unsupported | Hook event is not a v1 semantic case (including `SubagentStop`, `PreToolUse`, and unknown events). |
 | `stop_failure_unverified` | Unsupported | `StopFailure` is known but version support is unverified; never fabricate `execution_error`. |
-| `missing_required_field` | Rejected | A required field (`session_id`, `hook_event_name`, or the eligible text container when required by the case) is absent or blank. |
+| `missing_required_field` | Rejected | A required identity field (`session_id`, `hook_event_name`, or a required configured identity such as `source`/`installation_id`) is absent or blank. The eligible text containers are optional in v1 and never trigger this rejection. |
 | `malformed_field` | Rejected | A present field has the wrong type or invalid shape. |
 | `malformed_json` | Rejected | The bridge cannot parse the hook stdin as JSON; rejection happens before the pure mapper. |
 
@@ -406,7 +447,7 @@ declared matrix tags and their cases are:
 | `occurrence_id_repeats_across_sessions` | `occurrence-repeat-session-a`, `occurrence-repeat-session-b` |
 | `unsupported_or_missing_metadata` | `stop-failure-unverified`, `subagent-stop-unsupported`, `missing-session-id`, `unknown-hook-event` |
 | `unknown_or_malformed_input` | `malformed-json-input`, `malformed-session-id-type` |
-| `missing_or_empty_optional_fields` | `stop-turn-ended-anonymous-no-optional` |
+| `missing_or_empty_optional_fields` | `stop-turn-ended-anonymous-no-optional`, `stop-turn-ended-missing-eligible-text` |
 | `unicode_quoted_multiline_text` | `unicode-quoted-multiline` |
 | `content_consent` | `stop-turn-ended-basic`, `notification-attention-permission-prompt`, `content-opt-out-empty-body` |
 | `mirrored_outbound_event` | `owner-originated-mirror` |
