@@ -175,6 +175,9 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_SMS_SSH_HOST` | SSH host for the SMS bridge | required for SMS |
 | `IRIS_SMS_SSH_COMMAND` | SSH command for the SMS bridge | `ssh` |
 | `IRIS_SMS_SELF_NUMBER` | Owner number identifying your own SMS messages | unset |
+| `IRIS_INSTAGRAM_ACCESS_TOKEN` | Instagram Graph API long-lived access token | required for Instagram |
+| `IRIS_INSTAGRAM_IG_USER_ID` | Instagram professional account id used in Graph paths | `me` |
+| `IRIS_INSTAGRAM_BASE_URL` | Graph API base URL (version pin or test proxy) | `https://graph.facebook.com/v23.0` |
 
 ```toml
 [providers.mock]
@@ -195,12 +198,35 @@ enabled = true
 # Prefer the canonical Iris-prefixed variable. Legacy `TELEGRAM_BOT_TOKEN`
 # remains a deprecated fallback only when this variable is absent.
 bot_token = { env = "IRIS_TELEGRAM_BOT_TOKEN" }
+
+[providers.instagram]
+enabled = true
+
+[providers.instagram.credentials]
+# Single long-lived Instagram Graph API token; no OAuth flow is used.
+access_token = { env = "IRIS_INSTAGRAM_ACCESS_TOKEN" }
+# Optional Instagram professional account id. Defaults to the token's `me`.
+ig_user_id = { env = "IRIS_INSTAGRAM_IG_USER_ID" }
 ```
 
 The Telegram provider uses the Bot API. It can list and normalize messages that
 are visible to the bot through `getUpdates`, group/private chats as Iris threads,
 Telegram users as Iris contacts, and outbound text messages through `sendMessage`.
 Use the Telegram chat id (`thread.source_id`) when sending a message.
+
+The Instagram provider is token-configured and uses the Meta Graph API: one
+long-lived access token, no OAuth flow, and the token is sent as the Graph
+`access_token` query parameter. It lists conversations as Iris threads,
+conversation messages as normalized Iris messages, and conversation participants
+as Iris contacts, and it sends outbound text direct messages. Use the Instagram
+conversation id (`thread.source_id`) when sending a message. Media attachments
+are surfaced with their Graph URLs without downloading or persisting bytes, and
+story replies are represented as text messages carrying the original `reply_to`
+payload in `metadata`. Graph rate-limit responses surface as ordinary provider
+errors; there is no retry loop, background send queue, or unbounded backfill.
+Only mocked-HTTP tests are included in this slice: live Meta DM send/receive
+validation was not performed and remains follow-up work once the Meta app and
+token exist.
 
 Provider declarations are keyed by provider id. Disabled providers are skipped:
 
