@@ -153,8 +153,7 @@ async fn consume_subscription(
             let mut ids = payload
                 .get("data")
                 .and_then(Value::as_object)
-                .map(workspace_ids_in)
-                .unwrap_or_default();
+                .map_or_else(Default::default, workspace_ids_in);
             // Reordering can renumber any peer. Do not diff against the last
             // global source read: an unrelated event may already have refreshed
             // that cache without reconciling every workspace into Iris.
@@ -796,7 +795,7 @@ fn enrich_workspace_snapshots(
         if let Some(label) = snapshot.get("label").and_then(Value::as_str) {
             current_labels.insert(id.clone(), Value::String(label.to_owned()));
         }
-        current_snapshots.insert(id, snapshot.clone());
+        current_snapshots.insert(id, snapshot);
     }
 
     if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
