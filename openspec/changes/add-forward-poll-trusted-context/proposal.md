@@ -21,7 +21,7 @@ carry either mechanism today:
 - The string `principal` appears nowhere in `crates/` or `api/` at the verified
   baseline; there is no trusted owner index anywhere.
 
-Consequently COD-463 cannot pass its gate: its frozen change depends on two
+Consequently COD-463 cannot pass its gate: its frozen change depends on three
 implementation-defining decisions that no adopted repository artifact pins. This
 ticket is the bounded, docs-only lane that pins them.
 
@@ -48,8 +48,9 @@ Adopt one successor OpenSpec change,
    principal, attenuated grant, wrong-bound cursor, unknown thread, ambiguous or
    incomplete owner state) has a named, secret-free error mapping.
 5. **Grant enumeration.** The reader principal holds exactly five enumerated read
-   operations; static `list_providers` discovery is not one of them because it
-   needs no provider call.
+   operations: `list_providers`, `list_threads`, `list_messages`, `poll_threads`,
+   and `poll_messages`; every other operation is rejected. `list_providers` is
+   static discovery of in-process configured metadata and performs no provider call.
 
 The change is documentation only. It adds no crate, generated surface, dependency,
 configuration, credential, migration, release, deployment or consumer repin.
