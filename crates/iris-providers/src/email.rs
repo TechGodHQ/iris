@@ -946,7 +946,7 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
     };
     let source_id = parsed
         .message_id()
-        .map_or_else(|| format!("uuid-v5:{}", uuid_for(raw)), ToOwned::to_owned);
+        .map_or_else(|| fallback_source_id(raw), ToOwned::to_owned);
     let parsed_attachments: Vec<ParsedAttachment> = parsed
         .attachments()
         .enumerate()
@@ -989,7 +989,7 @@ fn parse_lossy_email(raw: &[u8]) -> EmailEnvelope {
             .get("message-id")
             .and_then(|values| values.first())
             .cloned()
-            .unwrap_or_else(|| format!("uuid-v5:{}", uuid_for(raw))),
+            .unwrap_or_else(|| fallback_source_id(raw)),
         subject: first_header(&headers, "subject"),
         from: parse_address_list(
             first_header(&headers, "from")
@@ -1009,6 +1009,33 @@ fn parse_lossy_email(raw: &[u8]) -> EmailEnvelope {
         }),
         in_reply_to: first_header(&headers, "in-reply-to"),
     }
+}
+
+/// The bytes that identify a message when it has no `Message-ID` header.
+///
+/// Only the header block is returned: the message is that header block up to
+/// the first empty line, with trailing line endings removed. `BODY.PEEK[HEADER]`
+/// listings and `BODY.PEEK[]` reads both begin with the identical header block,
+/// so hashing it — instead of whichever section happened to be fetched — gives
+/// a message the same fallback identity in both paths. Body and MIME section
+/// bytes never contribute.
+fn fallback_identity_input(raw: &[u8]) -> &[u8] {
+    let header = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .or_else(|| raw.windows(2).position(|window| window == b"\n\n"))
+        .map_or(raw, |index| &raw[..index]);
+    // A header-only response may or may not carry the terminating empty line;
+    // trimming line endings makes those two shapes hash identically.
+    let mut end = header.len();
+    while end > 0 && (header[end - 1] == b'\r' || header[end - 1] == b'\n') {
+        end -= 1;
+    }
+    &header[..end]
+}
+
+fn fallback_source_id(raw: &[u8]) -> String {
+    format!("uuid-v5:{}", uuid_for(fallback_identity_input(raw)))
 }
 
 fn addresses(addresses: &ParsedAddress<'_>) -> Vec<EmailAddress> {
@@ -2201,5 +2228,134 @@ mod tests {
             !commands.contains("BODY[]"),
             "read path must never request BODY[] (only BODY.PEEK[]): {commands}"
         );
+    }
+
+    #[test]
+    fn header_only_listing_includes_message_without_message_id() {
+        let header = b"Subject: orphan listing\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let mut script = mailbox_prelude(b"* SEARCH 7\r\n");
+        fetch_literal(&mut script, 1, 7, "BODY[HEADER]", header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+
+        let (mut session, written) = scripted_session(script);
+        let result = EmailProvider::fetch_messages_from_session(
+            &mut session,
+            "INBOX",
+            &FetchOptions {
+                headers_only: true,
+                ..Default::default()
+            },
+            50,
+            500,
+        )
+        .expect("header-only listing succeeds");
+
+        assert_eq!(result.messages.len(), 1);
+        let email = &result.messages[0];
+        assert_eq!(email.subject.as_deref(), Some("orphan listing"));
+        assert!(
+            email.source_id.starts_with("uuid-v5:"),
+            "a message without Message-ID must use the fallback identity: {}",
+            email.source_id
+        );
+        let thread = email.to_thread();
+        assert_eq!(thread.id, email.thread_id());
+        // With no References/In-Reply-To the thread key is the fallback id.
+        assert_eq!(thread.source_id, email.source_id);
+        assert_eq!(thread.participants.len(), 2);
+
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("a4 UID FETCH 7 BODY.PEEK[HEADER]\r\n"),
+            "header-only listing must fetch BODY.PEEK[HEADER]: {commands}"
+        );
+    }
+
+    #[test]
+    fn listing_and_thread_read_share_ids_for_message_without_message_id() {
+        let header = b"Subject: orphan thread\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let full = b"Subject: orphan thread\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\nbody differs from headers\r\n";
+
+        let mut listing_script = mailbox_prelude(b"* SEARCH 7\r\n");
+        fetch_literal(&mut listing_script, 1, 7, "BODY[HEADER]", header);
+        listing_script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        let (mut listing_session, _written) = scripted_session(listing_script);
+        let listing = EmailProvider::fetch_messages_from_session(
+            &mut listing_session,
+            "INBOX",
+            &FetchOptions {
+                headers_only: true,
+                ..Default::default()
+            },
+            50,
+            500,
+        )
+        .expect("header-only listing succeeds");
+        assert_eq!(listing.messages.len(), 1);
+        let listed = &listing.messages[0];
+        let listed_message = listed.to_message();
+        let thread_id = listed.thread_id().to_string();
+
+        let mut thread_script = mailbox_prelude(b"* SEARCH 7\r\n");
+        fetch_literal(&mut thread_script, 1, 7, "BODY[HEADER]", header);
+        thread_script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut thread_script, 1, 7, "BODY[]", full);
+        thread_script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        let (mut thread_session, written) = scripted_session(thread_script);
+        let read = EmailProvider::fetch_thread_from_session(
+            &mut thread_session,
+            "INBOX",
+            &thread_id,
+            50,
+            500,
+        )
+        .expect("thread read succeeds");
+
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].source_id, listed.source_id);
+        assert_eq!(read[0].to_message().id, listed_message.id);
+        assert_eq!(read[0].thread_id(), listed.thread_id());
+        assert_eq!(read[0].body, "body differs from headers\r\n");
+
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("a5 UID FETCH 7 BODY.PEEK[]\r\n"),
+            "thread read must download the matching body with BODY.PEEK[]: {commands}"
+        );
+    }
+
+    #[test]
+    fn fallback_identity_is_independent_of_fetched_section() {
+        let header = b"Subject: section independence\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let full = b"Subject: section independence\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\nsection-specific body bytes\r\n";
+
+        let fetch_one = |section: &str, raw: &[u8], headers_only: bool| {
+            let mut script = mailbox_prelude(b"* SEARCH 9\r\n");
+            fetch_literal(&mut script, 1, 9, section, raw);
+            script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+            let (mut session, _written) = scripted_session(script);
+            let result = EmailProvider::fetch_messages_from_session(
+                &mut session,
+                "INBOX",
+                &FetchOptions {
+                    headers_only,
+                    ..Default::default()
+                },
+                50,
+                500,
+            )
+            .expect("read succeeds");
+            assert_eq!(result.messages.len(), 1);
+            result.messages.into_iter().next().unwrap()
+        };
+
+        let from_header = fetch_one("BODY[HEADER]", header, true);
+        let from_body = fetch_one("BODY[]", full, false);
+
+        assert_eq!(from_header.body, "");
+        assert_eq!(from_body.body, "section-specific body bytes\r\n");
+        assert_eq!(from_header.source_id, from_body.source_id);
+        assert_eq!(from_header.to_message().id, from_body.to_message().id);
+        assert_eq!(from_header.thread_id(), from_body.thread_id());
     }
 }
