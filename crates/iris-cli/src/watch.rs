@@ -19,6 +19,19 @@ pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:9876";
 /// Environment variable overriding the server base URL.
 pub const SERVER_URL_ENV: &str = "IRIS_SERVER_URL";
 
+/// Environment variable carrying the server bearer token for authenticated
+/// requests.
+pub const API_TOKEN_ENV: &str = "IRIS_API_TOKEN";
+
+/// Resolve the server API token from an environment value.
+///
+/// Empty or whitespace-only values count as unset, matching `iris serve`.
+#[must_use]
+pub fn api_token_from_env(env: Option<&str>) -> Option<String> {
+    env.filter(|token| !token.trim().is_empty())
+        .map(str::to_owned)
+}
+
 /// Exit code reported when the watch stream terminates in error.
 pub const WATCH_EXIT_ERROR: u8 = 1;
 
@@ -33,10 +46,11 @@ pub const WATCH_EXIT_ERROR: u8 = 1;
 /// exit policy).
 pub async fn watch(args: WatchArgs) -> anyhow::Result<()> {
     let url = server_url_from_env(std::env::var(SERVER_URL_ENV).ok().as_deref());
+    let api_token = api_token_from_env(std::env::var(API_TOKEN_ENV).ok().as_deref());
     let client = reqwest::Client::builder().build()?;
     let stdout = tokio::io::stdout();
     let stderr = tokio::io::stderr();
-    let code = watch_with_io(&args, &url, &client, stdout, stderr).await?;
+    let code = watch_with_io(&args, &url, api_token.as_deref(), &client, stdout, stderr).await?;
     if code == std::process::ExitCode::SUCCESS {
         Ok(())
     } else {
@@ -218,6 +232,9 @@ impl SseParser {
 
 /// Streaming watch core against explicit IO — the testable seam.
 ///
+/// When `api_token` is present it is sent as `Authorization: Bearer` on the
+/// request; the token itself is never written to `err`.
+///
 /// Writes every `message` JSON line to `out` (or a cursor envelope when
 /// requested), `error` diagnostics to `err`, and returns the exit code:
 /// success on clean end, non-zero when the exit policy fires (a filtered
@@ -230,6 +247,7 @@ impl SseParser {
 pub async fn watch_with_io<W, E>(
     args: &WatchArgs,
     url_base: &str,
+    api_token: Option<&str>,
     client: &reqwest::Client,
     mut out: W,
     mut err: E,
@@ -248,12 +266,25 @@ where
     if let Some(cursor) = &args.cursor {
         request = request.query(&[("cursor", cursor)]);
     }
+    if let Some(token) = api_token {
+        request = request.bearer_auth(token);
+    }
 
     let response = request.send().await?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        write_line(&mut err, &format!("watch: HTTP {status}: {body}")).await?;
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            write_line(
+                &mut err,
+                &format!(
+                    "watch: HTTP 401 Unauthorized: {body} (set IRIS_API_TOKEN to the server's API token)"
+                ),
+            )
+            .await?;
+        } else {
+            write_line(&mut err, &format!("watch: HTTP {status}: {body}")).await?;
+        }
         return Ok(std::process::ExitCode::from(WATCH_EXIT_ERROR));
     }
 
@@ -598,6 +629,18 @@ mod tests {
         );
     }
 
+    /// The API token env value matches `iris serve`: blank counts as unset.
+    #[test]
+    fn api_token_from_env_treats_blank_as_unset() {
+        assert_eq!(api_token_from_env(None), None);
+        assert_eq!(api_token_from_env(Some("")), None);
+        assert_eq!(api_token_from_env(Some("   ")), None);
+        assert_eq!(
+            api_token_from_env(Some("server-token")),
+            Some("server-token".to_string())
+        );
+    }
+
     /// Watch against a live in-process server: happy path (messages →
     /// JSONL stdout, clean end → exit 0).
     #[tokio::test]
@@ -614,6 +657,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -644,6 +688,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -831,6 +876,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -860,6 +906,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -889,6 +936,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -916,6 +964,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -947,6 +996,7 @@ mod tests {
         let code = watch_with_io(
             &args,
             &format!("http://{addr}"),
+            None,
             &reqwest::Client::new(),
             &mut out,
             &mut err,
@@ -957,6 +1007,173 @@ mod tests {
         let stdout = String::from_utf8(out).expect("utf8");
         assert!(!stdout.contains("wrong thread"), "stdout: {stdout}");
         assert!(stdout.contains("\"body\":\"e2e body\""), "stdout: {stdout}");
+    }
+
+    /// The bearer token is attached to the events request when configured.
+    #[tokio::test]
+    async fn watch_sends_bearer_token_when_configured() {
+        let (addr, captured) = spawn_header_capture_server().await;
+        let args = WatchArgs {
+            provider: None,
+            thread_id: None,
+            cursor: None,
+            include_cursor: false,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = watch_with_io(
+            &args,
+            &format!("http://{addr}"),
+            Some("server-token"),
+            &reqwest::Client::new(),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        assert_eq!(
+            captured.lock().expect("capture mutex").as_deref(),
+            Some("Bearer server-token"),
+            "the configured token must be sent as an Authorization bearer"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out).contains("server-token"),
+            "the token must never be printed"
+        );
+        assert!(
+            !String::from_utf8_lossy(&err).contains("server-token"),
+            "the token must never be logged"
+        );
+    }
+
+    /// No Authorization header is sent when no token is configured.
+    #[tokio::test]
+    async fn watch_omits_authorization_header_when_unconfigured() {
+        let (addr, captured) = spawn_header_capture_server().await;
+        let args = WatchArgs {
+            provider: None,
+            thread_id: None,
+            cursor: None,
+            include_cursor: false,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = watch_with_io(
+            &args,
+            &format!("http://{addr}"),
+            None,
+            &reqwest::Client::new(),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        assert!(
+            captured.lock().expect("capture mutex").is_none(),
+            "no Authorization header may be sent without a configured token"
+        );
+    }
+
+    /// A 401 from a token-protected server produces a clear diagnostic that
+    /// names `IRIS_API_TOKEN` and leaks no token value.
+    #[tokio::test]
+    async fn watch_401_names_the_api_token_env() {
+        let (addr, _flag) =
+            spawn_test_server_with_api_token(Ending::Clean, Some("server-token")).await;
+        let args = WatchArgs {
+            provider: None,
+            thread_id: None,
+            cursor: None,
+            include_cursor: false,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = watch_with_io(
+            &args,
+            &format!("http://{addr}"),
+            None,
+            &reqwest::Client::new(),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        assert_ne!(code, std::process::ExitCode::SUCCESS);
+        let stderr = String::from_utf8(err).expect("utf8");
+        assert!(stderr.contains("401"), "stderr: {stderr}");
+        assert!(stderr.contains("IRIS_API_TOKEN"), "stderr: {stderr}");
+        assert!(
+            !stderr.contains("server-token"),
+            "the server token must not be leaked: {stderr}"
+        );
+    }
+
+    /// The watch client authenticates end to end against a token-protected
+    /// public server router.
+    #[tokio::test]
+    async fn watch_authenticates_against_token_protected_server() {
+        let (addr, _flag) =
+            spawn_test_server_with_api_token(Ending::Clean, Some("server-token")).await;
+        let args = WatchArgs {
+            provider: None,
+            thread_id: None,
+            cursor: None,
+            include_cursor: false,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = watch_with_io(
+            &args,
+            &format!("http://{addr}"),
+            Some("server-token"),
+            &reqwest::Client::new(),
+            &mut out,
+            &mut err,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        let stdout = String::from_utf8(out).expect("utf8");
+        assert!(stdout.contains("\"body\":\"e2e body\""), "stdout: {stdout}");
+        assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    }
+
+    /// Spawn a minimal SSE endpoint that records the request's Authorization
+    /// header and ends the stream immediately.
+    async fn spawn_header_capture_server() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    ) {
+        let captured: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let app = axum::Router::new().route(
+            "/v1/events",
+            axum::routing::get({
+                let captured = captured.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let captured = captured.clone();
+                    async move {
+                        let authorization = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned);
+                        *captured.lock().expect("capture mutex") = authorization;
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            "",
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (addr, captured)
     }
 
     // -------------------------------------------------------------------
@@ -977,9 +1194,20 @@ mod tests {
 
     /// Spawn an in-process server whose `/v1/events` emits a wrong-thread
     /// message, a right-thread message, then the chosen ending.
-    #[allow(clippy::too_many_lines)]
     async fn spawn_test_server(
         ending: Ending,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        spawn_test_server_with_api_token(ending, None).await
+    }
+
+    /// Spawn the same scripted server with an optional HTTP bearer token.
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_test_server_with_api_token(
+        ending: Ending,
+        api_token: Option<&str>,
     ) -> (
         std::net::SocketAddr,
         std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1164,11 +1392,15 @@ mod tests {
         if ending == Ending::ErrorThenMessage {
             providers.push(std::sync::Arc::new(survivor));
         }
-        let app = iris_server::create_app_with_sse(
+        let app = iris_server::create_app_with_ingest_sse_and_api_token(
             providers,
             std::sync::Arc::new(NullStore),
             std::sync::Arc::new(NullAudit),
+            None,
+            std::iter::empty::<String>(),
+            std::collections::BTreeMap::new(),
             iris_server::SseSettings::default(),
+            api_token.map(str::to_owned),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
