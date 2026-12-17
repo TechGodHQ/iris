@@ -352,7 +352,16 @@ impl EmailProvider {
                     fetch.body()
                 };
                 if let Some(raw) = raw {
-                    messages.push(parse_email(raw));
+                    let mut email = parse_email(raw);
+                    if options.headers_only {
+                        // A header block has no parts to read: mail-parser
+                        // reports a multipart or non-text Content-Type as one
+                        // empty attachment, which would otherwise be stored
+                        // and audited on every listing.
+                        email.attachments.clear();
+                        email.raw_attachments.clear();
+                    }
+                    messages.push(email);
                     message_uids.push(fetch.uid.unwrap_or_default());
                 }
             }
@@ -2066,6 +2075,32 @@ mod tests {
         );
         assert!(!commands.contains("SELECT "), "never SELECT: {commands}");
         assert!(!commands.contains("BODY[]"), "never BODY[]: {commands}");
+    }
+
+    #[test]
+    fn header_only_read_reports_no_attachments_for_multipart_headers() {
+        let header = b"Message-ID: <multi@example.com>\r\nSubject: report\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"zzz\"\r\n\r\n";
+        let mut script = mailbox_prelude(b"* SEARCH 7\r\n");
+        fetch_literal(&mut script, 1, 7, "BODY[HEADER]", header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+
+        let (mut session, _written) = scripted_session(script);
+        let result = EmailProvider::fetch_messages_from_session(
+            &mut session,
+            "INBOX",
+            &FetchOptions {
+                limit: Some(1),
+                headers_only: true,
+                ..Default::default()
+            },
+            DEFAULT_PAGE_SIZE,
+            DEFAULT_MAX_MESSAGES,
+        )
+        .expect("header-only read succeeds");
+
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.messages[0].attachments.len(), 0);
+        assert_eq!(result.messages[0].raw_attachments.len(), 0);
     }
 
     #[test]
