@@ -5,6 +5,7 @@
 //! from the core API definition by iris-codegen.
 
 pub mod app;
+pub mod mcp;
 pub mod routes;
 pub mod sse;
 

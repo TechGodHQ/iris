@@ -48,6 +48,22 @@ It reads the same configuration and storage variables as the CLI
 (`IRIS_CONFIG`, `IRIS_ENABLED_PROVIDERS`, `IRIS_ATTACHMENT_DIR`,
 `IRIS_AUDIT_DIR`, `IRIS_INGEST_DIR`).
 
+`iris serve` also serves the same generated tools over MCP Streamable HTTP at
+`POST /mcp` on the REST listener. The mount sits behind the same
+`IRIS_API_TOKEN` bearer check as the rest of the HTTP API and rejects requests
+that present an `Origin` header. Clients send `MCP-Protocol-Version: 2026-07-28`,
+`Mcp-Method`, and (for `tools/call`) `Mcp-Name`:
+
+```bash
+curl -X POST http://127.0.0.1:9876/mcp \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
 ## TypeScript client
 
 Iris also ships a generated, zero-runtime-dependency TypeScript fetch client
