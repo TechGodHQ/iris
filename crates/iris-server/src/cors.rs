@@ -1,5 +1,6 @@
 //! CORS allowlist parsing and layer construction for the public HTTP surface.
 
+use std::fmt::Write as _;
 use std::net::Ipv6Addr;
 
 use axum::http::{HeaderValue, Method, Uri, header};
@@ -15,7 +16,9 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 ///
 /// Accepted entries are canonicalized to the serialization a browser sends in
 /// `Origin`: scheme and host are lowercased, a trailing `/` is dropped, IPv6
-/// literals are compressed, and a default port (`:80` for `http`, `:443` for
+/// literals are serialized with the WHATWG URL algorithm (lowercase hex
+/// groups, including IPv4-mapped forms such as `::ffff:c000:201` rather than
+/// a dotted IPv4 suffix), and a default port (`:80` for `http`, `:443` for
 /// `https`) is omitted, so tower-http's byte-exact comparison always sees the
 /// browser form.
 ///
@@ -82,7 +85,7 @@ fn canonical_origin(origin: &str) -> Result<HeaderValue, String> {
         let address: Ipv6Addr = literal.parse().map_err(|_| {
             format!("IRIS_CORS_ALLOWED_ORIGINS contains an invalid IPv6 host in `{origin}`")
         })?;
-        format!("[{address}]")
+        format!("[{}]", serialize_ipv6(address))
     } else {
         host
     };
@@ -112,6 +115,60 @@ fn canonical_origin(origin: &str) -> Result<HeaderValue, String> {
     HeaderValue::from_str(&canonical).map_err(|error| {
         format!("IRIS_CORS_ALLOWED_ORIGINS contains an invalid origin `{origin}`: {error}")
     })
+}
+
+/// Serialize an IPv6 host per the WHATWG URL IPv6 serialization algorithm.
+///
+/// `Ipv6Addr`'s `Display` implementation special-cases IPv4-mapped addresses
+/// and renders them with a dotted IPv4 suffix (`::ffff:192.0.2.1`), but a
+/// browser's `Origin` header carries the WHATWG form (`::ffff:c000:201`), so
+/// using `Display` here would make configured IPv4-mapped origins unmatchable.
+/// This serializer emits lowercase hexadecimal groups, compresses the first
+/// longest run of two or more zero groups to `::`, and never uses the dotted
+/// IPv4 form.
+fn serialize_ipv6(address: Ipv6Addr) -> String {
+    let pieces = address.segments();
+    let mut compress = None;
+    let mut compress_len = 1;
+    let mut index = 0;
+    while index < pieces.len() {
+        if pieces[index] == 0 {
+            let mut run_len = 1;
+            while index + run_len < pieces.len() && pieces[index + run_len] == 0 {
+                run_len += 1;
+            }
+            if run_len > compress_len {
+                compress = Some(index);
+                compress_len = run_len;
+            }
+            index += run_len;
+        } else {
+            index += 1;
+        }
+    }
+
+    let mut output = String::new();
+    let mut ignore0 = false;
+    for (index, &piece) in pieces.iter().enumerate() {
+        if ignore0 && piece == 0 {
+            continue;
+        }
+        ignore0 = false;
+        if compress == Some(index) {
+            if index == 0 {
+                output.push_str("::");
+            } else {
+                output.push(':');
+            }
+            ignore0 = true;
+            continue;
+        }
+        write!(output, "{piece:x}").expect("writing to a String cannot fail");
+        if index != pieces.len() - 1 {
+            output.push(':');
+        }
+    }
+    output
 }
 
 /// Extract the raw port text when the authority carries an explicit port
@@ -238,6 +295,24 @@ mod tests {
             vec![
                 HeaderValue::from_static("http://[::1]:8080"),
                 HeaderValue::from_static("https://[2001:db8::1]"),
+            ]
+        );
+    }
+
+    #[test]
+    fn canonicalizes_ipv4_mapped_ipv6_literals_to_whatwg_hex_form() {
+        // `Ipv6Addr`'s Display renders an IPv4-mapped address with a dotted
+        // IPv4 suffix, but browsers serialize the `Origin` host in lowercase
+        // hex groups. Both accepted spellings must canonicalize to the
+        // browser form so the exact-origin comparison can match.
+        let origins =
+            parse_allowed_origins("http://[::ffff:192.0.2.1]:8080, http://[::ffff:c000:201]:8080")
+                .expect("ipv4-mapped ipv6 origins");
+        assert_eq!(
+            origins,
+            vec![
+                HeaderValue::from_static("http://[::ffff:c000:201]:8080"),
+                HeaderValue::from_static("http://[::ffff:c000:201]:8080"),
             ]
         );
     }
