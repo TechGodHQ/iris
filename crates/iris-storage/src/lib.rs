@@ -17,6 +17,7 @@
 use std::path::PathBuf;
 
 mod ingest;
+mod retained;
 
 pub use ingest::LocalFsIngestStore;
 

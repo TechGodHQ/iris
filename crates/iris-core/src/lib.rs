@@ -11,6 +11,7 @@ pub mod model;
 pub mod outbound;
 pub mod provider;
 pub mod realtime;
+pub mod retained;
 pub mod storage;
 pub mod wire;
 
@@ -23,6 +24,13 @@ pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata};
 pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
     RealtimeEventKind, RealtimeState, RealtimeStatus,
+};
+pub use retained::{
+    AttachmentContentStatus, CoverageStatus, CoverageSummary, DEFAULT_RETAINED_ACCESS_SCOPE,
+    DEFAULT_RETAINED_PAGE_LIMIT, IngestedInboxReader, MAX_RETAINED_PAGE_LIMIT,
+    RETAINED_HISTORY_SCHEMA_VERSION, RETAINED_ORDERING_VERSION, RetainedError, RetainedOperation,
+    RetainedPage, RetainedQuery, RetainedQueryResult, SnapshotMetadata, attachment_content_status,
+    compare_contacts, compare_messages, compare_threads, message_bounds,
 };
 pub use storage::{AttachmentContent, AttachmentRef, AttachmentStore};
 pub use wire::{

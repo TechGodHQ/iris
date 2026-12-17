@@ -18,8 +18,9 @@ use axum::{
 };
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundMessage, ProviderCapability, Thread,
+    MessageProvider, OutboundMessage, ProviderCapability, RetainedError, Thread,
 };
+use iris_providers::RetainedQueryService;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -352,6 +353,9 @@ pub(crate) async fn execute_generated_operation(
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
         },
+        "list_messages_v2" => list_messages_v2(state, input).await,
+        "list_threads_v2" => list_threads_v2(state, input).await,
+        "list_contacts_v2" => list_contacts_v2(state, input).await,
         "send_message" => match send_message(state, input).await {
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
@@ -445,6 +449,118 @@ async fn list_messages(
     Ok(Json(messages))
 }
 
+async fn list_messages_v2(state: &AppState, input: generated::GeneratedOperationInput) -> Response {
+    let Some(thread_id) = input.path.get("thread_id").cloned() else {
+        return retained_error_response(&IrisError::Retained(RetainedError::QueryInvalid(
+            "missing path parameter: thread_id".to_owned(),
+        )));
+    };
+    let (limit, cursor) = match retained_query_params(&input) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let service = match retained_service(state) {
+        Ok(service) => service,
+        Err(response) => return *response,
+    };
+    match service.list_messages(&thread_id, limit, cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => retained_error_response(&error),
+    }
+}
+
+async fn list_threads_v2(state: &AppState, input: generated::GeneratedOperationInput) -> Response {
+    let (limit, cursor) = match retained_query_params(&input) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let service = match retained_service(state) {
+        Ok(service) => service,
+        Err(response) => return *response,
+    };
+    match service.list_threads(limit, cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => retained_error_response(&error),
+    }
+}
+
+async fn list_contacts_v2(state: &AppState, input: generated::GeneratedOperationInput) -> Response {
+    let (limit, cursor) = match retained_query_params(&input) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let service = match retained_service(state) {
+        Ok(service) => service,
+        Err(response) => return *response,
+    };
+    match service.list_contacts(limit, cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => retained_error_response(&error),
+    }
+}
+
+fn retained_query_params(
+    input: &generated::GeneratedOperationInput,
+) -> Result<(Option<u32>, Option<String>), Box<Response>> {
+    let limit = input
+        .query
+        .get("limit")
+        .map(|value| {
+            value.parse::<u32>().map_err(|_| {
+                Box::new(retained_error_response(&IrisError::Retained(
+                    RetainedError::QueryInvalid(
+                        "limit must be an integer between 1 and 200".to_owned(),
+                    ),
+                )))
+            })
+        })
+        .transpose()?;
+    let cursor = input.query.get("cursor").cloned();
+    Ok((limit, cursor))
+}
+
+fn retained_service(state: &AppState) -> Result<RetainedQueryService, Box<Response>> {
+    let Some(store) = state.ingest.as_ref() else {
+        return Err(Box::new(retained_error_response(&IrisError::Retained(
+            RetainedError::StoreUnavailable("ingest service is not configured".to_owned()),
+        ))));
+    };
+    Ok(RetainedQueryService::new(store.clone()))
+}
+
+fn retained_error_response(error: &IrisError) -> Response {
+    let (status, body) = match error {
+        IrisError::Retained(RetainedError::CursorInvalid(message)) => (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "retained_cursor_invalid", "message": message}),
+        ),
+        IrisError::Retained(RetainedError::CursorExpired) => (
+            StatusCode::CONFLICT,
+            serde_json::json!({"error": "retained_cursor_expired"}),
+        ),
+        IrisError::Retained(RetainedError::StoreUnavailable(message)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "retained_store_unavailable", "message": message}),
+        ),
+        IrisError::Retained(RetainedError::QueryInvalid(message)) => (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "retained_query_invalid", "message": message}),
+        ),
+        IrisError::RetainedThreadNotFound(thread_id) => (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "retained_thread_not_found", "thread_id": thread_id}),
+        ),
+        other => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": "retained_store_unavailable",
+                "message": other.to_string(),
+            }),
+        ),
+    };
+    (status, Json(body)).into_response()
+}
+
 async fn send_message(
     state: &AppState,
     input: generated::GeneratedOperationInput,
@@ -501,6 +617,25 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
             StatusCode::CONFLICT,
             Json(ErrorResponse {
                 error: "replay key conflicts with an existing batch".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(IngestOutcome::AlreadyPresent) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"outcome": "already_present"})),
+        )
+            .into_response(),
+        Ok(IngestOutcome::ArchivedThread) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "batch would change an archived thread".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(IngestOutcome::MessageConflict) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "message identity conflicts with an existing stored payload".to_string(),
             }),
         )
             .into_response(),
@@ -744,8 +879,10 @@ fn parse_thread_cursor(
 
 fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<ErrorResponse>) {
     let status = match error {
-        IrisError::ProviderNotFound(_) | IrisError::NotFound(_) => StatusCode::NOT_FOUND,
-        IrisError::UnsupportedCapability { .. } => StatusCode::BAD_REQUEST,
+        IrisError::ProviderNotFound(_)
+        | IrisError::NotFound(_)
+        | IrisError::RetainedThreadNotFound(_) => StatusCode::NOT_FOUND,
+        IrisError::UnsupportedCapability { .. } | IrisError::Retained(_) => StatusCode::BAD_REQUEST,
         IrisError::RealtimeUnavailable { .. } | IrisError::SlowConsumer => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
@@ -833,8 +970,8 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use iris_core::{
         AttachmentContent, AttachmentRef, AttachmentStore, AuditAction, AuditEvent, AuditLog,
-        IngestBatch, IngestCursor, IngestOutcome, IngestStore, IrisError, MessageKind,
-        ProviderMetadata, RealtimeState, RealtimeStatus,
+        IngestBatch, IngestCursor, IngestMutation, IngestOutcome, IngestStore, IrisError,
+        MessageKind, ProviderMetadata, RealtimeState, RealtimeStatus,
     };
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
@@ -1273,13 +1410,87 @@ mod tests {
     }
 
     fn ingest_state(store: Arc<dyn IngestStore>, secret: &str) -> AppState {
-        let mut state = state(Vec::new());
+        ingest_state_with_providers(Vec::new(), store, secret)
+    }
+
+    fn ingest_state_with_providers(
+        providers: Vec<FakeProvider>,
+        store: Arc<dyn IngestStore>,
+        secret: &str,
+    ) -> AppState {
+        let mut state = state(providers);
         state.ingest = Some(store);
         state.ingest_sources.insert("alpha".to_owned());
         state
             .ingest_secrets
             .insert("alpha".to_owned(), Arc::from(secret));
         state
+    }
+
+    fn retained_thread(id: Uuid, seconds: i64) -> Thread {
+        Thread {
+            id,
+            source: "alpha".into(),
+            provider_instance: Some("alpha.primary".into()),
+            source_id: format!("chat-{id}"),
+            title: Some(format!("chat-{id}")),
+            participants: Vec::new(),
+            last_message_at: Utc.timestamp_opt(seconds, 0).unwrap(),
+            unread_count: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn retained_contact(id: Uuid, source_id: &str) -> Contact {
+        Contact {
+            id,
+            source: "alpha".into(),
+            provider_instance: Some("alpha.primary".into()),
+            source_id: source_id.into(),
+            display_name: Some(source_id.into()),
+            avatar_url: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn retained_message(id: Uuid, thread_id: Uuid, body: &str, seconds: i64) -> Message {
+        Message {
+            id,
+            thread_id,
+            source: "alpha".into(),
+            source_id: id.to_string(),
+            sender: retained_contact(
+                Uuid::from_u128(0x57bf99da_9912_556e_9da8_042d8a8eb276),
+                "actor-42",
+            ),
+            kind: MessageKind::Text,
+            body: body.into(),
+            attachments: Vec::new(),
+            timestamp: Utc.timestamp_opt(seconds, 0).unwrap(),
+            is_outbound: false,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn retained_batch(replay_key: &str, mutations: Vec<IngestMutation>) -> IngestBatch {
+        IngestBatch {
+            source: "alpha".into(),
+            replay_key: replay_key.into(),
+            mutations,
+            cursor: None,
+            audit: None,
+        }
+    }
+
+    async fn retained_call(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        if status.is_client_error() || status.is_server_error() {
+            eprintln!("retained_call error: {status} {value}");
+        }
+        (status, value)
     }
 
     #[tokio::test]
@@ -2189,5 +2400,314 @@ mod tests {
         assert!(!value.contains('\r') && !value.contains('\n'));
         assert!(value.contains("evil"));
         assert!(value.contains("file"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn retained_v2_http_pages_are_provider_free_and_mutation_stable() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> =
+            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let thread_id = Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
+        let thread_b = Uuid::from_u128(0xcc5e8d2c_008e_5db0_80df_1defa7bb61b0);
+        let message_one = Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a);
+        let message_two = Uuid::from_u128(0x8821a977_06d5_55dc_aa44_a7688c515f4f);
+        let message_three = Uuid::from_u128(0xcf39a3b4_9863_5df8_aa28_820a91a51f78);
+        let contact_id = Uuid::from_u128(0x57bf99da_9912_556e_9da8_042d8a8eb276);
+        let app = router(ingest_state_with_providers(
+            vec![
+                FakeProvider::new("alpha", "Alpha")
+                    .failing("list_threads")
+                    .failing("list_messages"),
+            ],
+            store.clone(),
+            "secret",
+        ));
+
+        let seed = retained_batch(
+            "event-1",
+            vec![
+                IngestMutation::UpsertContact(retained_contact(contact_id, "actor-42")),
+                IngestMutation::UpsertThread(retained_thread(thread_id, 10)),
+                IngestMutation::AppendMessage(retained_message(
+                    message_one,
+                    thread_id,
+                    "same body",
+                    10,
+                )),
+                IngestMutation::AppendMessage(retained_message(
+                    message_two,
+                    thread_id,
+                    "second",
+                    20,
+                )),
+                IngestMutation::AppendMessage(retained_message(
+                    message_three,
+                    thread_id,
+                    "third",
+                    30,
+                )),
+                IngestMutation::UpsertThread(retained_thread(thread_b, 40)),
+            ],
+        );
+        let (status, _) = retained_call(
+            app.clone(),
+            Request::post("/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, first) = retained_call(
+            app.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["items"].as_array().unwrap().len(), 2);
+        assert_eq!(first["items"][0]["id"], message_one.to_string());
+        assert_eq!(first["snapshot"]["commit_generation"], 1);
+        assert_eq!(first["coverage"]["status"], "partial");
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+        let next = retained_batch(
+            "event-2",
+            vec![IngestMutation::AppendMessage(retained_message(
+                Uuid::from_u128(0x11111111_2222_3333_4444_555555555555),
+                thread_id,
+                "fourth",
+                40,
+            ))],
+        );
+        let (status, _) = retained_call(
+            app.clone(),
+            Request::post("/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(serde_json::to_vec(&next).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, second) = retained_call(
+            app.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=2&cursor={cursor}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(second["items"][0]["id"], message_three.to_string());
+        assert_eq!(second["snapshot"]["commit_generation"], 1);
+        assert_eq!(second["next_cursor"], serde_json::Value::Null);
+
+        let (status, fresh) = retained_call(
+            app.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=10"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fresh["items"].as_array().unwrap().len(), 4);
+        assert_eq!(fresh["snapshot"]["commit_generation"], 2);
+
+        let (status, threads) = retained_call(
+            app.clone(),
+            Request::get("/v2/threads").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(threads["items"].as_array().unwrap().len(), 2);
+        assert_eq!(threads["items"][0]["id"], thread_id.to_string());
+
+        let (status, contacts) = retained_call(
+            app,
+            Request::get("/v2/contacts").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(contacts["items"].as_array().unwrap().len(), 1);
+        assert_eq!(contacts["items"][0]["id"], contact_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn retained_v1_operations_remain_provider_only_arrays() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> =
+            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let thread_id = Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
+        let seed = retained_batch(
+            "event-1",
+            vec![
+                IngestMutation::UpsertThread(retained_thread(thread_id, 10)),
+                IngestMutation::AppendMessage(retained_message(
+                    Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a),
+                    thread_id,
+                    "retained body",
+                    10,
+                )),
+            ],
+        );
+        store.apply_batch(seed).await.unwrap();
+        let app = router(ingest_state_with_providers(
+            vec![
+                FakeProvider::new("alpha", "Alpha")
+                    .with_threads(vec![retained_thread(thread_id, 10)])
+                    .with_messages(vec![retained_message(
+                        Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee),
+                        thread_id,
+                        "provider body",
+                        10,
+                    )]),
+            ],
+            store,
+            "secret",
+        ));
+        let (status, v1) = retained_call(
+            app,
+            Request::get(format!("/messages/{thread_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v1.is_array(), "v1 must keep its provider array contract");
+        assert_eq!(v1[0]["body"], "provider body");
+    }
+
+    #[tokio::test]
+    async fn retained_v2_errors_and_coverage_are_structured() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> =
+            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let app = router(ingest_state(store, "secret"));
+        let (status, empty) = retained_call(
+            app.clone(),
+            Request::get("/v2/threads").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["coverage"]["status"], "not_acquired");
+        assert_eq!(empty["coverage"]["reason"], "not_yet_synchronized");
+
+        let (status, missing) = retained_call(
+            app.clone(),
+            Request::get("/v2/messages/00000000-0000-0000-0000-000000000001")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["error"], "retained_thread_not_found");
+
+        let (status, invalid_limit) = retained_call(
+            app.clone(),
+            Request::get("/v2/threads?limit=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit["error"], "retained_query_invalid");
+
+        let (status, invalid_cursor) = retained_call(
+            app,
+            Request::get("/v2/threads?cursor=zzz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_cursor["error"], "retained_cursor_invalid");
+
+        let mut no_store = ingest_state(
+            Arc::new(iris_storage::LocalFsIngestStore::new(
+                temp.path().join("nope"),
+            )),
+            "secret",
+        );
+        no_store.ingest = None;
+        let (status, unavailable) = retained_call(
+            router(no_store),
+            Request::get("/v2/threads").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable["error"], "retained_store_unavailable");
+    }
+
+    #[tokio::test]
+    async fn retained_v2_restart_resumes_and_expired_cursor_is_409() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
+        let message_one = Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a);
+        let message_two = Uuid::from_u128(0x8821a977_06d5_55dc_aa44_a7688c515f4f);
+        let store: Arc<dyn IngestStore> =
+            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let app = router(ingest_state(store, "secret"));
+        let seed = retained_batch(
+            "event-1",
+            vec![
+                IngestMutation::UpsertThread(retained_thread(thread_id, 10)),
+                IngestMutation::AppendMessage(retained_message(message_one, thread_id, "one", 10)),
+                IngestMutation::AppendMessage(retained_message(message_two, thread_id, "two", 20)),
+            ],
+        );
+        let (status, _) = retained_call(
+            app.clone(),
+            Request::post("/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, first) = retained_call(
+            app,
+            Request::get(format!("/v2/messages/{thread_id}?limit=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+        let restarted_store: Arc<dyn IngestStore> =
+            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let restarted = router(ingest_state(restarted_store, "secret"));
+        let (status, second) = retained_call(
+            restarted.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=1&cursor={cursor}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["items"][0]["id"], message_two.to_string());
+
+        let snapshots_path = temp.path().join("retained-snapshots.json");
+        let mut snapshots: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshots_path).unwrap()).unwrap();
+        snapshots["records"][&cursor]["expires_at"] = serde_json::json!("2000-01-01T00:00:00Z");
+        std::fs::write(&snapshots_path, serde_json::to_vec(&snapshots).unwrap()).unwrap();
+
+        let (status, expired) = retained_call(
+            restarted,
+            Request::get(format!("/v2/messages/{thread_id}?limit=1&cursor={cursor}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(expired["error"], "retained_cursor_expired");
     }
 }
