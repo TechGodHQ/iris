@@ -141,9 +141,27 @@ impl EmailProvider {
             tokio::task::spawn_blocking(move || config.fetch_messages_blocking(&options))
                 .await
                 .map_err(|error| IrisError::Transport(error.to_string()))??;
-        // The blocking IMAP session has closed; persist attachment bytes via
-        // the async store and rewrite pseudo-URLs to stable Iris URLs.
-        for email in &mut result.messages {
+        self.store_fetched_attachments(&mut result.messages).await?;
+        Ok(result)
+    }
+
+    /// Fetch whole messages for one thread: scan the recent window by header
+    /// only, then download full bodies just for the messages in the thread.
+    async fn fetch_thread_messages(&self, thread_id: &str) -> Result<Vec<EmailEnvelope>> {
+        let config = self.clone();
+        let thread_id = thread_id.to_owned();
+        let mut messages =
+            tokio::task::spawn_blocking(move || config.fetch_thread_blocking(&thread_id))
+                .await
+                .map_err(|error| IrisError::Transport(error.to_string()))??;
+        self.store_fetched_attachments(&mut messages).await?;
+        Ok(messages)
+    }
+
+    /// The blocking IMAP session has closed; persist attachment bytes via
+    /// the async store and rewrite pseudo-URLs to stable Iris URLs.
+    async fn store_fetched_attachments(&self, messages: &mut [EmailEnvelope]) -> Result<()> {
+        for email in messages {
             email.store_attachments(&self.attachments).await?;
             for attachment in &email.attachments {
                 self.record(
@@ -159,7 +177,82 @@ impl EmailProvider {
                 .await?;
             }
         }
-        Ok(result)
+        Ok(())
+    }
+
+    fn fetch_thread_blocking(&self, thread_id: &str) -> Result<Vec<EmailEnvelope>> {
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let client = imap::connect(
+            (self.imap_host.as_str(), self.imap_port),
+            self.imap_host.as_str(),
+            &tls,
+        )
+        .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let mut session = client
+            .login(&self.username, &self.password)
+            .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result = Self::fetch_thread_from_session(
+            &mut session,
+            &self.mailbox,
+            thread_id,
+            self.page_size,
+            self.max_messages,
+        );
+        let _ = session.logout();
+        result
+    }
+
+    /// Read one thread's whole messages without downloading the rest of the
+    /// window: headers for the recent `max_messages`, then `BODY.PEEK[]` only
+    /// for the UIDs whose headers belong to `thread_id`. Read-only like
+    /// [`Self::fetch_messages_from_session`].
+    fn fetch_thread_from_session<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        mailbox: &str,
+        thread_id: &str,
+        page_size: u32,
+        max_messages: u32,
+    ) -> Result<Vec<EmailEnvelope>> {
+        let headers = Self::fetch_messages_from_session(
+            session,
+            mailbox,
+            &FetchOptions {
+                limit: Some(max_messages),
+                headers_only: true,
+                ..Default::default()
+            },
+            page_size,
+            max_messages,
+        )?;
+        let wanted: Vec<u32> = headers
+            .messages
+            .iter()
+            .zip(headers.message_uids.iter())
+            .filter(|(email, uid)| **uid != 0 && email.matches_thread(thread_id))
+            .map(|(_, uid)| *uid)
+            .collect();
+        let mut messages = Vec::with_capacity(wanted.len());
+        for chunk in wanted.chunks(page_size.max(1) as usize) {
+            let sequence = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(sequence, "BODY.PEEK[]")
+                .map_err(|error| IrisError::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: error.to_string(),
+                })?;
+            for fetch in &fetches {
+                if let Some(body) = fetch.body() {
+                    messages.push(parse_email(body));
+                }
+            }
+        }
+        Ok(messages)
     }
 
     fn fetch_messages_blocking(&self, options: &FetchOptions) -> Result<FetchResult> {
@@ -219,6 +312,7 @@ impl EmailProvider {
         if uids.is_empty() {
             return Ok(FetchResult {
                 messages: Vec::new(),
+                message_uids: Vec::new(),
                 uid_validity,
                 last_uid: None,
             });
@@ -232,27 +326,41 @@ impl EmailProvider {
         // overwhelm the server or consume excessive memory.
         let page_size = page_size as usize;
         let mut messages = Vec::with_capacity(uids.len());
+        let mut message_uids = Vec::with_capacity(uids.len());
         for chunk in uids.chunks(page_size) {
             let sequence = chunk
                 .iter()
                 .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let fetches = session
-                .uid_fetch(sequence, "BODY.PEEK[]")
-                .map_err(|error| IrisError::Provider {
-                    provider: PROVIDER_ID.into(),
-                    message: error.to_string(),
-                })?;
+            let section = if options.headers_only {
+                "BODY.PEEK[HEADER]"
+            } else {
+                "BODY.PEEK[]"
+            };
+            let fetches =
+                session
+                    .uid_fetch(sequence, section)
+                    .map_err(|error| IrisError::Provider {
+                        provider: PROVIDER_ID.into(),
+                        message: error.to_string(),
+                    })?;
             for fetch in &fetches {
-                if let Some(body) = fetch.body() {
-                    messages.push(parse_email(body));
+                let raw = if options.headers_only {
+                    fetch.header()
+                } else {
+                    fetch.body()
+                };
+                if let Some(raw) = raw {
+                    messages.push(parse_email(raw));
+                    message_uids.push(fetch.uid.unwrap_or_default());
                 }
             }
         }
 
         Ok(FetchResult {
             messages,
+            message_uids,
             uid_validity,
             last_uid: Some(last_uid),
         })
@@ -407,6 +515,10 @@ struct FetchOptions {
     pub since_uid: Option<u32>,
     /// Maximum number of messages to return, applied after the UID filter.
     pub limit: Option<u32>,
+    /// Fetch only the header section (`BODY.PEEK[HEADER]`). Enough for
+    /// thread and contact listings, and far cheaper than whole messages
+    /// with attachments.
+    pub headers_only: bool,
 }
 
 /// The result of a fetch, including mailbox metadata needed for incremental sync.
@@ -414,6 +526,8 @@ struct FetchOptions {
 struct FetchResult {
     /// Parsed email envelopes, ordered oldest-first.
     pub messages: Vec<EmailEnvelope>,
+    /// The UID of each entry in `messages`, index-aligned.
+    pub message_uids: Vec<u32>,
     /// The UIDVALIDITY of the mailbox at the time of the fetch. If this
     /// changes between syncs, all cached UIDs are invalidated.
     pub uid_validity: Option<u32>,
@@ -457,6 +571,7 @@ impl MessageProvider for EmailProvider {
         let result = self
             .fetch_messages(FetchOptions {
                 limit,
+                headers_only: true,
                 ..Default::default()
             })
             .await?;
@@ -492,20 +607,12 @@ impl MessageProvider for EmailProvider {
         before: Option<DateTime<Utc>>,
         limit: Option<u32>,
     ) -> Result<Vec<Message>> {
-        // Fetch a bounded recent window for thread filtering. Unlike
-        // list_threads/list_contacts which can use the caller's limit directly,
-        // list_messages needs to search through messages to find thread matches,
-        // so we fetch up to max_messages and filter locally.
-        let result = self
-            .fetch_messages(FetchOptions {
-                limit: Some(self.max_messages),
-                ..Default::default()
-            })
-            .await?;
-        let mut messages: Vec<_> = result
-            .messages
+        // Scan a bounded recent window (up to max_messages) by header to find
+        // the thread's messages, then download whole bodies for those only.
+        let mut messages: Vec<_> = self
+            .fetch_thread_messages(thread_id)
+            .await?
             .into_iter()
-            .filter(|email| email.matches_thread(thread_id))
             .map(|email| email.to_message_from(&self.configured_from_address()))
             .filter(|message| before.is_none_or(|cursor| message.timestamp < cursor))
             .collect();
@@ -524,6 +631,7 @@ impl MessageProvider for EmailProvider {
         let result = self
             .fetch_messages(FetchOptions {
                 limit,
+                headers_only: true,
                 ..Default::default()
             })
             .await?;
@@ -1604,6 +1712,7 @@ mod tests {
         let opts = FetchOptions {
             since_uid: Some(4),
             limit: Some(2),
+            ..Default::default()
         };
         let selected = select_uids(uids, &opts, 500);
         assert_eq!(selected, vec![9, 10]);
@@ -1889,6 +1998,113 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    fn scripted_session(
+        script: Vec<u8>,
+    ) -> (imap::Session<ScriptedImapStream>, Arc<Mutex<Vec<u8>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut client = imap::Client::new(ScriptedImapStream::new(script, written.clone()));
+        client.read_greeting().expect("greeting");
+        let session = client
+            .login("alice@example.com", "secret")
+            .expect("login against the scripted session");
+        (session, written)
+    }
+
+    fn mailbox_prelude(search: &[u8]) -> Vec<u8> {
+        let mut script = Vec::new();
+        script.extend_from_slice(b"* OK mock IMAP ready\r\n");
+        script.extend_from_slice(b"a1 OK LOGIN completed\r\n");
+        script.extend_from_slice(b"* 2 EXISTS\r\n* OK [UIDVALIDITY 42] UIDs valid\r\n");
+        script.extend_from_slice(b"a2 OK EXAMINE completed\r\n");
+        script.extend_from_slice(search);
+        script.extend_from_slice(b"a3 OK SEARCH completed\r\n");
+        script
+    }
+
+    fn fetch_literal(script: &mut Vec<u8>, seq: u32, uid: u32, section: &str, raw: &[u8]) {
+        script.extend_from_slice(
+            format!("* {seq} FETCH (UID {uid} {section} {{{}}}\r\n", raw.len()).as_bytes(),
+        );
+        script.extend_from_slice(raw);
+        script.extend_from_slice(b")\r\n");
+    }
+
+    #[test]
+    fn header_only_read_fetches_body_peek_header_and_parses_threads() {
+        let header = b"Message-ID: <head@example.com>\r\nSubject: header only\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let mut script = mailbox_prelude(b"* SEARCH 7\r\n");
+        fetch_literal(&mut script, 1, 7, "BODY[HEADER]", header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+
+        let (mut session, written) = scripted_session(script);
+        let result = EmailProvider::fetch_messages_from_session(
+            &mut session,
+            "INBOX",
+            &FetchOptions {
+                headers_only: true,
+                ..Default::default()
+            },
+            50,
+            500,
+        )
+        .expect("header-only read succeeds");
+
+        assert_eq!(result.messages.len(), 1);
+        assert_eq!(result.message_uids, vec![7]);
+        assert_eq!(result.messages[0].subject.as_deref(), Some("header only"));
+        assert_eq!(result.messages[0].attachments.len(), 0);
+        let thread = result.messages[0].to_thread();
+        assert_eq!(thread.title.as_deref(), Some("header only"));
+        assert_eq!(thread.participants.len(), 2);
+
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("a4 UID FETCH 7 BODY.PEEK[HEADER]\r\n"),
+            "header-only read must fetch BODY.PEEK[HEADER]: {commands}"
+        );
+        assert!(!commands.contains("SELECT "), "never SELECT: {commands}");
+        assert!(!commands.contains("BODY[]"), "never BODY[]: {commands}");
+    }
+
+    #[test]
+    fn thread_read_downloads_whole_bodies_only_for_the_thread() {
+        let wanted = b"Message-ID: <a@example.com>\r\nSubject: wanted\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let other = b"Message-ID: <b@example.com>\r\nSubject: other\r\nFrom: Carol <carol@example.com>\r\nDate: Tue, 14 Jul 2026 13:00:00 +0000\r\n\r\n";
+        let full = b"Message-ID: <a@example.com>\r\nSubject: wanted\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\nthe body\r\n";
+        let mut script = mailbox_prelude(b"* SEARCH 3 9\r\n");
+        fetch_literal(&mut script, 1, 3, "BODY[HEADER]", wanted);
+        fetch_literal(&mut script, 2, 9, "BODY[HEADER]", other);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 3, "BODY[]", full);
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+
+        let (mut session, written) = scripted_session(script);
+        let messages = EmailProvider::fetch_thread_from_session(
+            &mut session,
+            "INBOX",
+            "a@example.com",
+            50,
+            500,
+        )
+        .expect("thread read succeeds");
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].subject.as_deref(), Some("wanted"));
+        assert_eq!(messages[0].body, "the body\r\n");
+
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("a4 UID FETCH 3,9 BODY.PEEK[HEADER]\r\n"),
+            "thread read must scan headers first: {commands}"
+        );
+        assert!(
+            commands.contains("a5 UID FETCH 3 BODY.PEEK[]\r\n"),
+            "thread read must download only the matching UID: {commands}"
+        );
+        assert!(!commands.contains("SELECT "), "never SELECT: {commands}");
+        assert!(!commands.contains("BODY[]"), "never BODY[]: {commands}");
     }
 
     #[test]
