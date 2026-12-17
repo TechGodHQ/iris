@@ -379,12 +379,13 @@ async fn list_threads(
 ) -> Result<Json<Vec<Thread>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query(&input)?;
     let cursor = parse_optional_timestamp_cursor(q.cursor.as_deref())?;
+    let limit = if cursor.is_some() { None } else { q.limit };
     let mut all_threads = Vec::new();
-    for provider in &state.providers {
-        let threads = provider
-            .list_threads(if cursor.is_some() { None } else { q.limit })
-            .await
-            .map_err(|error| provider_error(provider.id(), &error))?;
+    for (provider, threads) in query_all_providers(state, move |provider| async move {
+        provider.list_threads(limit).await
+    })
+    .await?
+    {
         cache_thread_owners(state, provider.id(), &threads);
         all_threads.extend(threads);
     }
@@ -407,11 +408,11 @@ async fn list_contacts(
 ) -> Result<Json<Vec<Contact>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query(&input)?;
     let mut all_contacts = Vec::new();
-    for provider in &state.providers {
-        let contacts = provider
-            .list_contacts(None)
-            .await
-            .map_err(|error| provider_error(provider.id(), &error))?;
+    for (_, contacts) in query_all_providers(state, |provider| async move {
+        provider.list_contacts(None).await
+    })
+    .await?
+    {
         all_contacts.extend(contacts);
     }
     all_contacts.sort_by(|a, b| {
@@ -576,6 +577,52 @@ async fn provider_for_thread(
             error: format!("thread not found: {thread_id}"),
         }),
     ))
+}
+
+/// Run one read against every provider at the same time and return the
+/// results in provider order.
+///
+/// Each provider's read runs as its own task, so a slow mailbox no longer
+/// holds up the others: with many email instances the request takes about as
+/// long as the slowest provider instead of the sum of all of them. Results
+/// keep provider order and the first failing provider (in that order) still
+/// decides the error, so responses match the earlier one-by-one loop.
+async fn query_all_providers<T, F, Fut>(
+    state: &AppState,
+    read: F,
+) -> Result<Vec<(Arc<dyn MessageProvider>, Vec<T>)>, (StatusCode, Json<ErrorResponse>)>
+where
+    T: Send + 'static,
+    F: Fn(Arc<dyn MessageProvider>) -> Fut,
+    Fut: std::future::Future<Output = iris_core::Result<Vec<T>>> + Send + 'static,
+{
+    let tasks: Vec<_> = state
+        .providers
+        .iter()
+        .map(|provider| {
+            let provider = Arc::clone(provider);
+            (Arc::clone(&provider), tokio::spawn(read(provider)))
+        })
+        .collect();
+    let mut results = Vec::with_capacity(tasks.len());
+    let mut first_error = None;
+    for (provider, task) in tasks {
+        let outcome = task.await.unwrap_or_else(|error| {
+            Err(IrisError::Provider {
+                provider: provider.id().to_string(),
+                message: format!("provider task failed: {error}"),
+            })
+        });
+        match outcome {
+            Ok(items) => results.push((provider, items)),
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(provider_error(provider.id(), &error));
+                }
+            }
+        }
+    }
+    first_error.map_or_else(|| Ok(results), Err)
 }
 
 fn cache_thread_owners(state: &AppState, provider_id: &str, threads: &[Thread]) {
@@ -924,6 +971,9 @@ mod tests {
         fail_operation: Option<&'static str>,
         realtime_status: RealtimeStatus,
         outbound: std::sync::Mutex<Vec<(String, iris_core::OutboundMessage)>>,
+        /// When set, list reads wait here until every provider sharing the
+        /// barrier has started, which only finishes if reads run at once.
+        barrier: Option<Arc<tokio::sync::Barrier>>,
     }
 
     impl FakeProvider {
@@ -954,6 +1004,18 @@ mod tests {
                 fail_operation: None,
                 realtime_status: RealtimeStatus::inactive(),
                 outbound: std::sync::Mutex::new(Vec::new()),
+                barrier: None,
+            }
+        }
+
+        fn with_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
+            self.barrier = Some(barrier);
+            self
+        }
+
+        async fn wait_for_peers(&self) {
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
             }
         }
 
@@ -1012,6 +1074,7 @@ mod tests {
         }
 
         async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+            self.wait_for_peers().await;
             self.maybe_fail("list_threads")?;
             let mut threads = self.threads.clone();
             for thread in &mut threads {
@@ -1051,6 +1114,7 @@ mod tests {
         }
 
         async fn list_contacts(&self, limit: Option<u32>) -> iris_core::Result<Vec<Contact>> {
+            self.wait_for_peers().await;
             self.maybe_fail("list_contacts")?;
             let mut contacts = self.contacts.clone();
             for contact in &mut contacts {
@@ -1432,6 +1496,82 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[tokio::test]
+    async fn list_threads_reads_every_provider_at_the_same_time() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let state = state(vec![
+            FakeProvider::new_instance("email", "email", "Email")
+                .with_threads(vec![thread(ids[0], "email", 10)])
+                .with_barrier(Arc::clone(&barrier)),
+            FakeProvider::new_instance("email.ops", "email", "Ops")
+                .with_threads(vec![thread(ids[1], "email", 12)])
+                .with_barrier(Arc::clone(&barrier)),
+            FakeProvider::new_instance("email.support", "email", "Support")
+                .with_threads(vec![thread(ids[2], "email", 11)])
+                .with_barrier(Arc::clone(&barrier)),
+        ]);
+
+        // One-by-one reads would wait at the barrier forever.
+        let Json(threads) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            list_threads(&state, input(&[])),
+        )
+        .await
+        .expect("providers must be read at the same time")
+        .unwrap();
+
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[2], ids[0]]
+        );
+        assert_eq!(
+            cached_thread_owner(&state, &ids[1].to_string()).as_deref(),
+            Some("email.ops")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_contacts_reads_every_provider_at_the_same_time() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let state = state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Ops")
+                .with_contacts(vec![contact("email", "ops", "Operations")])
+                .with_barrier(Arc::clone(&barrier)),
+            FakeProvider::new_instance("email.support", "email", "Support")
+                .with_contacts(vec![contact("email", "support", "Support")])
+                .with_barrier(Arc::clone(&barrier)),
+        ]);
+
+        let Json(contacts) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            list_contacts(&state, input(&[])),
+        )
+        .await
+        .expect("providers must be read at the same time")
+        .unwrap();
+
+        assert_eq!(contacts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_threads_reports_the_first_failing_provider_in_order() {
+        let state = state(vec![
+            FakeProvider::new_instance("email", "email", "Email").with_threads(vec![thread(
+                Uuid::new_v4(),
+                "email",
+                10,
+            )]),
+            FakeProvider::new_instance("email.ops", "email", "Ops").failing("list_threads"),
+            FakeProvider::new_instance("email.support", "email", "Support").failing("list_threads"),
+        ]);
+
+        let (status, Json(body)) = list_threads(&state, input(&[])).await.unwrap_err();
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.error.contains("email.ops"), "{}", body.error);
     }
 
     #[tokio::test]
