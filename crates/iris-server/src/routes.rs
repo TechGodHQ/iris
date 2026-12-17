@@ -1,6 +1,6 @@
 //! HTTP route definitions.
 
-mod generated {
+pub(crate) mod generated {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../generated/http.rs"
@@ -91,6 +91,13 @@ pub fn router(state: AppState) -> Router {
             .any(|route| route.name == "subscribe_events" && route.path == "/v1/events"),
         "generated SSE metadata must cover the runtime-bound subscribe_events route"
     );
+    // Mount the generated MCP tools over Streamable HTTP on the same listener.
+    // This sits inside the outer `api_auth` layer below, so `/mcp` is covered
+    // by the same IRIS_API_TOKEN check as every REST endpoint.
+    let mcp: Router<AppState> = crate::mcp::mcp_http_router(state.clone())
+        .expect("committed generated MCP manifest and static Origin policy must be valid")
+        .with_state(());
+    let router = router.nest("/mcp", mcp);
     router
         .layer(middleware::from_fn_with_state(state.clone(), api_auth))
         .with_state(state)
