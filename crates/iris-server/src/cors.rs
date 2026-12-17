@@ -1,5 +1,7 @@
 //! CORS allowlist parsing and layer construction for the public HTTP surface.
 
+use std::net::Ipv6Addr;
+
 use axum::http::{HeaderValue, Method, Uri, header};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -12,9 +14,10 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 /// contract is an exact allowlist and never enables credentials mode.
 ///
 /// Accepted entries are canonicalized to the serialization a browser sends in
-/// `Origin`: scheme and host are lowercased, a trailing `/` is dropped, and a
-/// default port (`:80` for `http`, `:443` for `https`) is omitted, so
-/// tower-http's byte-exact comparison always sees the browser form.
+/// `Origin`: scheme and host are lowercased, a trailing `/` is dropped, IPv6
+/// literals are compressed, and a default port (`:80` for `http`, `:443` for
+/// `https`) is omitted, so tower-http's byte-exact comparison always sees the
+/// browser form.
 ///
 /// # Errors
 /// Returns a descriptive message when an entry is not an exact origin.
@@ -72,14 +75,29 @@ fn canonical_origin(origin: &str) -> Result<HeaderValue, String> {
         ));
     }
     let host = host.to_ascii_lowercase();
+    let host = if let Some(literal) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        let address: Ipv6Addr = literal.parse().map_err(|_| {
+            format!("IRIS_CORS_ALLOWED_ORIGINS contains an invalid IPv6 host in `{origin}`")
+        })?;
+        format!("[{address}]")
+    } else {
+        host
+    };
+    let invalid_port = || {
+        format!(
+            "IRIS_CORS_ALLOWED_ORIGINS contains an invalid port in `{origin}`; ports must be a decimal number from 0 to 65535"
+        )
+    };
     let port = match explicit_port_text(authority.as_str()) {
         None => None,
         Some(port_text) => {
-            let port: u16 = port_text.parse().map_err(|_| {
-                format!(
-                    "IRIS_CORS_ALLOWED_ORIGINS contains an invalid port in `{origin}`; ports must be a decimal number from 0 to 65535"
-                )
-            })?;
+            if port_text.is_empty() || !port_text.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(invalid_port());
+            }
+            let port: u16 = port_text.parse().map_err(|_| invalid_port())?;
             match port {
                 80 if scheme == "http" => None,
                 443 if scheme == "https" => None,
@@ -97,7 +115,7 @@ fn canonical_origin(origin: &str) -> Result<HeaderValue, String> {
 }
 
 /// Extract the raw port text when the authority carries an explicit port
-/// delimiter, including an empty or out-of-range port.
+/// delimiter, including an empty, signed or out-of-range port.
 ///
 /// `Uri::port_u16()` (via `Authority::port()`) maps an explicit port that
 /// fails `u16` parsing to `None`, indistinguishable from an absent port, so
@@ -210,15 +228,36 @@ mod tests {
     }
 
     #[test]
+    fn canonicalizes_expanded_ipv6_literals() {
+        let origins = parse_allowed_origins(
+            "http://[0:0:0:0:0:0:0:1]:8080, https://[2001:0DB8:0000:0000:0000:0000:0000:0001]",
+        )
+        .expect("expanded ipv6 origins");
+        assert_eq!(
+            origins,
+            vec![
+                HeaderValue::from_static("http://[::1]:8080"),
+                HeaderValue::from_static("https://[2001:db8::1]"),
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_invalid_or_empty_ports() {
         // `Uri::port_u16` returns `None` for both an absent port and an
         // explicit port that fails `u16` parsing; these entries must fail
         // closed instead of silently allowlisting the default-port origin.
+        // A signed port also parses as a `u16`, so require explicit ASCII
+        // digits rather than accepting the leading `+`.
         for origin in [
             "https://app.example.com:65536",
             "https://app.example.com:99999",
             "http://[::1]:99999",
             "https://app.example.com:",
+            "https://app.example.com:+443",
+            "http://app.example.com:+80",
+            "https://app.example.com:+0",
+            "http://[::1]:+8080",
         ] {
             let error = parse_allowed_origins(origin).unwrap_err();
             assert!(error.contains("invalid port"), "{origin}: {error}");
