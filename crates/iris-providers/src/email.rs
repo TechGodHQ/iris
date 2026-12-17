@@ -2054,7 +2054,7 @@ mod tests {
         assert_eq!(result.messages.len(), 1);
         assert_eq!(result.message_uids, vec![7]);
         assert_eq!(result.messages[0].subject.as_deref(), Some("header only"));
-        assert!(result.messages[0].attachments.is_empty());
+        assert_eq!(result.messages[0].attachments.len(), 0);
         let thread = result.messages[0].to_thread();
         assert_eq!(thread.title.as_deref(), Some("header only"));
         assert_eq!(thread.participants.len(), 2);
