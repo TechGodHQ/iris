@@ -10,9 +10,14 @@
 //! not download or persist attachment bytes and does not advertise
 //! `SendAttachments`. Story replies are represented as [`MessageKind::Text`]
 //! messages whose `metadata` retains the original `reply_to` payload, because
-//! the core model has no dedicated story-reply kind. Attachment kinds without a
-//! core equivalent (for example shares or story mentions) map to
-//! [`MessageKind::Unknown`] with the raw type retained in `metadata`.
+//! the core model has no dedicated story-reply kind. Every attachment's raw
+//! Graph type is retained in the message `metadata` (`attachment_types`);
+//! kinds without a core equivalent (for example shares or story mentions) map
+//! to [`MessageKind::Unknown`].
+//!
+//! The account id defaults to the Graph `me` alias and is resolved once to the
+//! numeric id through `GET /me?fields=id`, so a single long-lived access token
+//! is enough for outbound classification, contact filtering and sends.
 //!
 //! Pagination is deliberately bounded: each call reads at most one page capped
 //! by the caller's `limit`, and the provider never backfills history on its
@@ -32,6 +37,7 @@ use iris_core::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 
 const PROVIDER_ID: &str = "instagram";
@@ -62,14 +68,16 @@ pub struct InstagramProvider {
     base_url: String,
     access_token: String,
     account: String,
+    resolved_account: Arc<OnceCell<String>>,
     audit: Option<Arc<dyn AuditLog>>,
 }
 
 impl InstagramProvider {
     /// Create an Instagram provider for the authenticated account.
     ///
-    /// The graph path defaults to `me`, so a single long-lived access token is
-    /// sufficient for the common single-account deployment. Use
+    /// The graph path defaults to `me`, which the provider resolves once to the
+    /// numeric account id through `GET /me?fields=id`, so a single long-lived
+    /// access token is sufficient for the common single-account deployment. Use
     /// [`with_account`](Self::with_account) to pin an explicit account id.
     pub fn new(access_token: impl Into<String>) -> Result<Self> {
         Self::with_base_url(access_token, DEFAULT_BASE_URL)
@@ -102,18 +110,23 @@ impl InstagramProvider {
             base_url: base_url.to_owned(),
             access_token,
             account: DEFAULT_ACCOUNT.to_owned(),
+            resolved_account: Arc::new(OnceCell::new()),
             audit: None,
         })
     }
 
     /// Pin the Instagram professional account id used in graph paths.
     ///
-    /// Blank values leave the default `me` account in place.
+    /// Blank values and the `me` alias leave the default account in place; the
+    /// alias is resolved once through `GET /me?fields=id` on first use. A
+    /// numeric id is used directly.
     #[must_use]
     pub fn with_account(mut self, ig_user_id: impl Into<String>) -> Self {
         let ig_user_id = ig_user_id.into();
-        if !ig_user_id.trim().is_empty() {
-            ig_user_id.trim().clone_into(&mut self.account);
+        let ig_user_id = ig_user_id.trim();
+        if !ig_user_id.is_empty() && ig_user_id != DEFAULT_ACCOUNT {
+            ig_user_id.clone_into(&mut self.account);
+            self.resolved_account = Arc::new(OnceCell::from(self.account.clone()));
         }
         self
     }
@@ -231,6 +244,30 @@ impl InstagramProvider {
         Ok(page.data)
     }
 
+    /// Resolve the configured account to the numeric Graph account id.
+    ///
+    /// An explicit `ig_user_id` is used as is. The default `me` alias is
+    /// resolved once through `GET /me?fields=id` and cached on the provider.
+    async fn resolve_account_id(&self) -> Result<&str> {
+        if self.account != DEFAULT_ACCOUNT {
+            return Ok(self.account.as_str());
+        }
+        self.resolved_account
+            .get_or_try_init(|| async {
+                let account: GraphAccount = self
+                    .get(DEFAULT_ACCOUNT, &[("fields", "id".to_owned())])
+                    .await?;
+                if account.id.trim().is_empty() {
+                    return Err(IrisError::Serialization(
+                        "instagram /me response has no account id".into(),
+                    ));
+                }
+                Ok(account.id)
+            })
+            .await
+            .map(String::as_str)
+    }
+
     /// Resolve an Iris thread id or raw conversation id to a Graph conversation id.
     async fn conversation_id_for(&self, thread_id: &str) -> Result<String> {
         let Ok(thread_uuid) = Uuid::parse_str(thread_id) else {
@@ -261,7 +298,7 @@ impl InstagramProvider {
         }
     }
 
-    fn thread_from_conversation(&self, conversation: &GraphConversation) -> Result<Thread> {
+    fn thread_from_conversation(conversation: &GraphConversation, account: &str) -> Result<Thread> {
         let participants: Vec<Contact> = conversation
             .participants
             .as_ref()
@@ -281,7 +318,7 @@ impl InstagramProvider {
             source: PROVIDER_ID.into(),
             provider_instance: None,
             source_id: conversation.id.clone(),
-            title: thread_title(&participants, &self.account),
+            title: thread_title(&participants, account),
             participants,
             last_message_at,
             unread_count: conversation.unread_count,
@@ -292,7 +329,11 @@ impl InstagramProvider {
         })
     }
 
-    fn message_from_graph(&self, conversation_id: &str, message: &GraphMessage) -> Result<Message> {
+    fn message_from_graph(
+        conversation_id: &str,
+        message: &GraphMessage,
+        account: &str,
+    ) -> Result<Message> {
         let created_time = message.created_time.as_deref().ok_or_else(|| {
             IrisError::Serialization(format!(
                 "instagram message {} has no created_time",
@@ -315,12 +356,15 @@ impl InstagramProvider {
         let is_outbound = message
             .sender
             .as_ref()
-            .is_some_and(|sender| self.account != DEFAULT_ACCOUNT && sender.id == self.account);
-        let (kind, attachments) = normalized_content(message);
+            .is_some_and(|sender| sender.id == account);
+        let (kind, attachments, attachment_types) = normalized_content(message);
         let mut metadata = serde_json::Map::new();
         metadata.insert("conversation_id".to_owned(), json!(conversation_id));
         if let Some(reply_to) = &message.reply_to {
             metadata.insert("reply_to".to_owned(), reply_to.clone());
+        }
+        if !attachment_types.is_empty() {
+            metadata.insert("attachment_types".to_owned(), json!(attachment_types));
         }
         if let Some(recipients) = &message.to {
             metadata.insert(
@@ -355,6 +399,7 @@ impl InstagramProvider {
     /// value is treated as the Graph conversation id (the thread's
     /// `source_id`).
     async fn resolve_recipient(&self, thread_id: &str) -> Result<(String, String)> {
+        let account = self.resolve_account_id().await?;
         let conversation_id = self.conversation_id_for(thread_id).await?;
         let conversation: GraphConversation = self
             .get(
@@ -368,7 +413,7 @@ impl InstagramProvider {
             .map_or(&[][..], |participants| participants.data.as_slice());
         let candidates: Vec<&GraphParticipant> = participants
             .iter()
-            .filter(|participant| self.account == DEFAULT_ACCOUNT || participant.id != self.account)
+            .filter(|participant| participant.id != account)
             .collect();
         let recipient = match candidates.as_slice() {
             [recipient] => recipient.id.clone(),
@@ -392,11 +437,12 @@ impl MessageProvider for InstagramProvider {
 
     async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
         let limit = effective_limit(limit);
+        let account = self.resolve_account_id().await?;
         let mut threads: Vec<Thread> = self
             .conversations(limit)
             .await?
             .iter()
-            .map(|conversation| self.thread_from_conversation(conversation))
+            .map(|conversation| Self::thread_from_conversation(conversation, account))
             .collect::<Result<_>>()?;
         threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
         threads.truncate(limit as usize);
@@ -416,6 +462,7 @@ impl MessageProvider for InstagramProvider {
         limit: Option<u32>,
     ) -> Result<Vec<Message>> {
         let limit = effective_limit(limit);
+        let account = self.resolve_account_id().await?;
         let conversation_id = self.conversation_id_for(thread_id).await?;
         let page: GraphList<GraphMessage> = self
             .get(
@@ -429,7 +476,7 @@ impl MessageProvider for InstagramProvider {
         let mut messages: Vec<Message> = page
             .data
             .iter()
-            .map(|message| self.message_from_graph(&conversation_id, message))
+            .map(|message| Self::message_from_graph(&conversation_id, message, account))
             .collect::<Result<_>>()?;
         messages.retain(|message| before.is_none_or(|cursor| message.timestamp < cursor));
         messages.sort_by_key(|message| std::cmp::Reverse(message.timestamp));
@@ -446,11 +493,12 @@ impl MessageProvider for InstagramProvider {
 
     async fn list_contacts(&self, limit: Option<u32>) -> Result<Vec<Contact>> {
         let limit = effective_limit(limit);
+        let account = self.resolve_account_id().await?;
         let mut by_source_id = BTreeMap::<String, Contact>::new();
         for conversation in self.conversations(MAX_LIMIT).await? {
             if let Some(participants) = &conversation.participants {
                 for participant in &participants.data {
-                    if self.account != DEFAULT_ACCOUNT && participant.id == self.account {
+                    if participant.id == account {
                         continue;
                     }
                     by_source_id
@@ -472,24 +520,23 @@ impl MessageProvider for InstagramProvider {
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
         enforce_capability(message, PROVIDER_ID, false)?;
+        let account = self.resolve_account_id().await?;
         let (recipient, conversation_id) = self.resolve_recipient(thread_id).await?;
         let body = json!({
             "recipient": { "id": recipient },
             "message": { "text": message.body },
         });
-        let sent: GraphSendResponse = self
-            .post(&format!("{}/messages", self.account), &body)
-            .await?;
+        let sent: GraphSendResponse = self.post(&format!("{account}/messages"), &body).await?;
         let sent_message = Message {
             id: message_uuid(&sent.message_id),
             thread_id: thread_uuid_for(&conversation_id),
             source: PROVIDER_ID.into(),
             source_id: sent.message_id.clone(),
             sender: Contact {
-                id: contact_uuid(&self.account),
+                id: contact_uuid(account),
                 source: PROVIDER_ID.into(),
                 provider_instance: None,
-                source_id: self.account.clone(),
+                source_id: account.to_owned(),
                 display_name: None,
                 avatar_url: None,
                 metadata: json!({ "self": true }),
@@ -694,6 +741,12 @@ struct GraphSendResponse {
     message_id: String,
 }
 
+/// The authenticated account returned by `GET /me`.
+#[derive(Debug, Deserialize)]
+struct GraphAccount {
+    id: String,
+}
+
 fn effective_limit(limit: Option<u32>) -> u32 {
     match limit {
         Some(0) => 1,
@@ -761,10 +814,16 @@ fn graph_error(status: reqwest::StatusCode, body: &[u8]) -> IrisError {
 }
 
 /// Derive the normalized kind and attachments for one Graph message.
-fn normalized_content(message: &GraphMessage) -> (MessageKind, Vec<Attachment>) {
+///
+/// The returned type list mirrors the attachment order. Each entry is the raw
+/// Graph `type` when present, or the MIME-family fallback used to choose the
+/// normalized kind.
+fn normalized_content(message: &GraphMessage) -> (MessageKind, Vec<Attachment>, Vec<String>) {
     let mut attachments = Vec::new();
+    let mut attachment_types = Vec::new();
     if let Some(list) = &message.attachments {
         for (index, attachment) in list.data.iter().enumerate() {
+            attachment_types.push(attachment.kind_name().unwrap_or("unknown").to_owned());
             attachments.push(Attachment {
                 id: attachment_uuid(&message.id, index),
                 mime_type: attachment
@@ -785,7 +844,7 @@ fn normalized_content(message: &GraphMessage) -> (MessageKind, Vec<Attachment>) 
         .as_ref()
         .and_then(|list| list.data.first())
     {
-        return (first.message_kind(), attachments);
+        return (first.message_kind(), attachments, attachment_types);
     }
     let kind = if message
         .message
@@ -797,14 +856,14 @@ fn normalized_content(message: &GraphMessage) -> (MessageKind, Vec<Attachment>) 
     } else {
         MessageKind::Unknown
     };
-    (kind, attachments)
+    (kind, attachments, attachment_types)
 }
 
 /// Human-readable thread title from participants, excluding the configured account.
 fn thread_title(participants: &[Contact], account: &str) -> Option<String> {
     let mut names: Vec<&str> = participants
         .iter()
-        .filter(|contact| account == DEFAULT_ACCOUNT || contact.source_id != account)
+        .filter(|contact| contact.source_id != account)
         .map(|contact| {
             contact
                 .display_name
@@ -985,10 +1044,122 @@ mod tests {
             messages[1].attachments[0].url,
             "https://example.invalid/photo.jpg"
         );
+        assert_eq!(messages[1].metadata["attachment_types"], json!(["image"]));
         assert_eq!(messages[2].kind, MessageKind::Text);
         assert_eq!(
             messages[2].metadata["reply_to"]["story"]["url"],
             "https://example.invalid/story"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolves_me_account_from_access_token_only() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v23.0/me"))
+            .and(query_param("access_token", TOKEN))
+            .and(query_param("fields", "id"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": ACCOUNT})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v23.0/t_1001/messages"))
+            .and(query_param("access_token", TOKEN))
+            .and(query_param("fields", MESSAGE_FIELDS))
+            .and(query_param("limit", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "m1",
+                    "created_time": "2026-12-15T10:01:00+0000",
+                    "from": {"id": ACCOUNT, "username": "mybrand"},
+                    "message": "hello"
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v23.0/t_1001"))
+            .and(query_param("access_token", TOKEN))
+            .and(query_param("fields", "id,participants"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "t_1001",
+                "participants": {"data": [
+                    {"id": "igsid-alice", "username": "alice"},
+                    {"id": ACCOUNT, "username": "mybrand"}
+                ]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v23.0/{ACCOUNT}/messages")))
+            .and(query_param("access_token", TOKEN))
+            .and(body_json(json!({
+                "recipient": {"id": "igsid-alice"},
+                "message": {"text": "hi alice"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "recipient_id": "igsid-alice",
+                "message_id": "mid.124"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = InstagramProvider::with_base_url(TOKEN, format!("{}/v23.0", server.uri()))
+            .expect("provider builds");
+
+        let messages = provider
+            .list_messages("t_1001", None, None)
+            .await
+            .expect("messages list");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].is_outbound);
+
+        let sent = provider
+            .send_message("t_1001", &OutboundMessage::text("hi alice"))
+            .await
+            .expect("send succeeds");
+        assert!(sent.is_outbound);
+        assert_eq!(sent.sender.source_id, ACCOUNT);
+
+        // The `me` alias is resolved once via GET /me and cached (mock expects one call).
+        assert_eq!(provider.account, DEFAULT_ACCOUNT);
+    }
+
+    #[tokio::test]
+    async fn retains_raw_attachment_types_for_unsupported_kinds() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v23.0/t_2002/messages"))
+            .and(query_param("access_token", TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "m_share",
+                    "created_time": "2026-12-15T11:00:00+0000",
+                    "from": {"id": "igsid-alice", "username": "alice"},
+                    "attachments": {"data": [
+                        {"type": "share", "payload": {"url": "https://example.invalid/share"}},
+                        {"type": "story_mention", "payload": {"url": "https://example.invalid/story"}}
+                    ]}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let messages = provider(&server)
+            .list_messages("t_2002", None, None)
+            .await
+            .expect("messages list");
+
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].kind, MessageKind::Unknown);
+        assert_eq!(
+            messages[0].metadata["attachment_types"],
+            json!(["share", "story_mention"])
         );
     }
 

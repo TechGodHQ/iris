@@ -176,7 +176,7 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_SMS_SSH_COMMAND` | SSH command for the SMS bridge | `ssh` |
 | `IRIS_SMS_SELF_NUMBER` | Owner number identifying your own SMS messages | unset |
 | `IRIS_INSTAGRAM_ACCESS_TOKEN` | Instagram Graph API long-lived access token | required for Instagram |
-| `IRIS_INSTAGRAM_IG_USER_ID` | Instagram professional account id used in Graph paths | `me` |
+| `IRIS_INSTAGRAM_IG_USER_ID` | Instagram professional account id; when unset the token's account is resolved once via `GET /me` | `me` (auto-resolved) |
 | `IRIS_INSTAGRAM_BASE_URL` | Graph API base URL (version pin or test proxy) | `https://graph.facebook.com/v23.0` |
 
 ```toml
@@ -205,7 +205,8 @@ enabled = true
 [providers.instagram.credentials]
 # Single long-lived Instagram Graph API token; no OAuth flow is used.
 access_token = { env = "IRIS_INSTAGRAM_ACCESS_TOKEN" }
-# Optional Instagram professional account id. Defaults to the token's `me`.
+# Optional Instagram professional account id; when unset, the token's account
+# id is resolved once via GET /me.
 ig_user_id = { env = "IRIS_INSTAGRAM_IG_USER_ID" }
 ```
 
@@ -219,14 +220,18 @@ long-lived access token, no OAuth flow, and the token is sent as the Graph
 `access_token` query parameter. It lists conversations as Iris threads,
 conversation messages as normalized Iris messages, and conversation participants
 as Iris contacts, and it sends outbound text direct messages. Use the Instagram
-conversation id (`thread.source_id`) when sending a message. Media attachments
-are surfaced with their Graph URLs without downloading or persisting bytes, and
-story replies are represented as text messages carrying the original `reply_to`
-payload in `metadata`. Graph rate-limit responses surface as ordinary provider
-errors; there is no retry loop, background send queue, or unbounded backfill.
-Only mocked-HTTP tests are included in this slice: live Meta DM send/receive
-validation was not performed and remains follow-up work once the Meta app and
-token exist.
+conversation id (`thread.source_id`) when sending a message. When `ig_user_id` is
+unset, the authenticated account id is resolved once through `GET /me` and used
+for outbound classification, contact filtering and sends, so a single long-lived
+token is sufficient. Media attachments are surfaced with their Graph URLs without
+downloading or persisting bytes, story replies are represented as text messages
+carrying the original `reply_to` payload in `metadata`, and attachment kinds
+without a core equivalent normalize to `unknown` with the raw Graph attachment
+types retained in message `metadata` (`attachment_types`). Graph rate-limit
+responses surface as ordinary provider errors; there is no retry loop, background
+send queue, or unbounded backfill. Only mocked-HTTP tests are included in this
+slice: live Meta DM send/receive validation was not performed and remains
+follow-up work once the Meta app and token exist.
 
 Provider declarations are keyed by provider id. Disabled providers are skipped:
 
