@@ -88,8 +88,10 @@ pub trait MessageProvider: Send + Sync {
 
     /// Send a message. Only available if the provider has `SendMessages` capability.
     ///
-    /// The structured [`OutboundMessage`] carries the body text plus optional
-    /// attachments. Providers that do not advertise `SendAttachments` must
+    /// The structured [`OutboundMessage`] carries the body text, an optional
+    /// subject for channels that have one, and optional attachments. Providers
+    /// without a subject concept ignore the subject. Providers that do not
+    /// advertise `SendAttachments` must
     /// reject a non-empty attachment list with
     /// [`IrisError::UnsupportedCapability`](crate::IrisError::UnsupportedCapability)
     /// before making any external request; text-only sends behave exactly as

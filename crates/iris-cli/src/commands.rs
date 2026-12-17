@@ -11,6 +11,9 @@ use iris_providers::config::{
 
 use crate::generated;
 
+/// Default bind address for `iris serve`.
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:9876";
+
 /// Serve arguments.
 #[derive(Args)]
 pub struct ServeArgs {
@@ -18,7 +21,7 @@ pub struct ServeArgs {
     #[arg(short, long)]
     pub config: Option<std::path::PathBuf>,
     /// Address to bind.
-    #[arg(short, long, default_value = "127.0.0.1:9876")]
+    #[arg(short, long, default_value = DEFAULT_SERVE_BIND)]
     pub addr: String,
 }
 
@@ -175,6 +178,7 @@ async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     let attachments = cli_attachments(args.attachments.as_deref(), args.attach_mime.as_deref())?;
     let outbound = OutboundMessage {
         body: args.body.clone(),
+        subject: args.subject.clone(),
         attachments,
     };
     let matching_providers: Vec<_> = args.provider.as_deref().map_or_else(
@@ -281,7 +285,7 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
 /// `subscribe_events` — the generated `iris watch` surface.
 ///
 /// Streams `GET /v1/events` from `IRIS_SERVER_URL` (default
-/// `http://127.0.0.1:3000`): every `message` JSON is written unchanged as
+/// `http://127.0.0.1:9876`): every `message` JSON is written unchanged as
 /// one stdout line by default, or as a `{cursor, message}` checkpoint envelope
 /// with `--include-cursor`; `error` diagnostics go to stderr, and the
 /// process exits non-zero when the selected stream or all aggregate
@@ -458,6 +462,15 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use iris_core::{AuditAction, AuditEvent};
 
+    #[test]
+    fn watch_default_url_matches_serve_default_bind() {
+        assert_eq!(
+            crate::watch::DEFAULT_SERVER_URL,
+            format!("http://{DEFAULT_SERVE_BIND}"),
+            "iris watch's default URL and iris serve's default bind must stay aligned"
+        );
+    }
+
     #[tokio::test]
     async fn audit_query_returns_filtered_entries_from_the_cli_runtime() {
         let temp = tempfile::tempdir().unwrap();
@@ -516,6 +529,8 @@ mod tests {
             "send-message",
             "--body",
             "see attachments",
+            "--subject",
+            "Nightly fleet digest failed",
             "--attach",
             "/tmp/a.png",
             "--attach",
@@ -528,6 +543,7 @@ mod tests {
         let crate::generated::GeneratedCommand::SendMessage(args) = cli.command else {
             panic!("expected send-message subcommand");
         };
+        assert_eq!(args.subject.as_deref(), Some("Nightly fleet digest failed"));
         assert_eq!(
             args.attachments,
             Some(vec![
@@ -538,6 +554,10 @@ mod tests {
         assert_eq!(args.attach_mime, Some(vec!["image/png".to_string()]));
         // parameters_json maps CLI shape back to the wire shape
         let params = crate::generated::GeneratedCommand::SendMessage(args).parameters_json();
+        assert_eq!(
+            params["subject"],
+            serde_json::json!("Nightly fleet digest failed")
+        );
         assert_eq!(
             params["attachments"],
             serde_json::json!([

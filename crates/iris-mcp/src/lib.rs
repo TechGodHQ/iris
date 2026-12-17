@@ -180,6 +180,7 @@ impl McpServer {
         let attachments = iris_core::decode_attachments(args.attachments.as_ref())?;
         let outbound = OutboundMessage {
             body: args.body,
+            subject: args.subject,
             attachments,
         };
         // An explicit configured instance is authoritative: callers discover it
@@ -391,6 +392,9 @@ struct ListMessagesArgs {
 struct SendMessageArgs {
     thread_id: String,
     body: String,
+    /// Optional subject for a new email thread; ignored by providers without a
+    /// subject concept and by replies to an existing email thread.
+    subject: Option<String>,
     provider: Option<String>,
     #[serde(default)]
     attachments: Option<Value>,
@@ -617,6 +621,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_message_tool_accepts_and_passes_subject() {
+        let mock = std::sync::Arc::new(MockProvider::new());
+        let server = McpServer::new(
+            vec![mock.clone() as Arc<dyn MessageProvider>],
+            Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-mcp-subject-test-audit",
+            )),
+        );
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": {
+                        "thread_id": "11111111-1111-1111-1111-111111111111",
+                        "body": "fleet digest failed",
+                        "subject": "Nightly fleet digest failed",
+                        "provider": "mock"
+                    }
+                }
+            }))
+            .await;
+
+        assert_eq!(response["error"], Value::Null, "{response}");
+        assert_eq!(response["result"]["isError"], false);
+        let sends = mock.recorded_sends().expect("records readable");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            sends[0].subject.as_deref(),
+            Some("Nightly fleet digest failed")
+        );
+    }
+
+    #[tokio::test]
     async fn generated_mcp_send_routes_to_discovered_named_instance() {
         let ops = Arc::new(MockProvider::new().with_instance_id("mock.ops"));
         let support = Arc::new(MockProvider::new().with_instance_id("mock.support"));
@@ -722,5 +762,24 @@ mod tests {
         assert_eq!(variants[0]["additionalProperties"], false);
         assert_eq!(variants[1]["required"], json!(["stored_id"]));
         assert_eq!(variants[1]["additionalProperties"], false);
+
+        let subject = &tool["inputSchema"]["properties"]["subject"];
+        assert_eq!(subject["type"], "string");
+        assert!(
+            subject["description"]
+                .as_str()
+                .expect("subject description")
+                .contains("new email thread"),
+            "{}",
+            subject["description"]
+        );
+        assert!(
+            tool["inputSchema"]["required"]
+                .as_array()
+                .expect("required list")
+                .iter()
+                .all(|required| required != "subject")
+        );
+        assert_eq!(tools["locations"]["send_message"]["subject"], "body");
     }
 }
