@@ -22,6 +22,7 @@ use iris_core::{
 use serde::Deserialize;
 
 use crate::email::EmailProvider;
+use crate::instagram::InstagramProvider;
 use crate::mock::MockProvider;
 use crate::sms::SmsProvider;
 use crate::telegram::TelegramProvider;
@@ -307,6 +308,14 @@ const fn provider_env_fields() -> &'static [(&'static str, &'static [(&'static s
                 ("self_number", "IRIS_SMS_SELF_NUMBER"),
             ],
         ),
+        (
+            "instagram",
+            &[
+                ("access_token", "IRIS_INSTAGRAM_ACCESS_TOKEN"),
+                ("ig_user_id", "IRIS_INSTAGRAM_IG_USER_ID"),
+                ("base_url", "IRIS_INSTAGRAM_BASE_URL"),
+            ],
+        ),
     ]
 }
 
@@ -450,6 +459,9 @@ fn build_provider(
         ),
         "sms" => Arc::new(
             SmsProvider::from_credentials(&provider.credentials)?.with_audit(audit.clone()),
+        ),
+        "instagram" => Arc::new(
+            InstagramProvider::from_credentials(&provider.credentials)?.with_audit(audit.clone()),
         ),
         other => anyhow::bail!("provider is configured but not available in this build: {other}"),
     };
@@ -1031,5 +1043,58 @@ self_number = "+1 575 555 0199"
             providers_from_config(&config, &test_store(), &test_audit()).expect("registry builds");
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id(), "sms");
+    }
+
+    #[test]
+    fn builds_instagram_provider_from_access_token() {
+        let config = IrisConfig::from_toml(
+            r#"
+[providers.instagram]
+enabled = true
+
+[providers.instagram.credentials]
+access_token = "long-lived-token"
+ig_user_id = "17841400000000000"
+"#,
+        )
+        .expect("valid config");
+
+        let providers =
+            providers_from_config(&config, &test_store(), &test_audit()).expect("registry builds");
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id(), "instagram");
+        assert_eq!(providers[0].metadata().id, "instagram");
+
+        let missing = IrisConfig::from_toml(
+            r"
+[providers.instagram]
+enabled = true
+",
+        )
+        .expect("valid config");
+        assert!(providers_from_config(&missing, &test_store(), &test_audit()).is_err());
+    }
+
+    #[test]
+    fn instagram_access_token_env_builds_default_provider() {
+        let _guard = env_lock().lock().expect("environment lock");
+        temp_env::with_vars(
+            [
+                (ENABLED_PROVIDERS_ENV, Some("instagram")),
+                ("IRIS_INSTAGRAM_ACCESS_TOKEN", Some("env-token")),
+                ("IRIS_INSTAGRAM_IG_USER_ID", Some("17841400000000000")),
+            ],
+            || {
+                let mut config = IrisConfig::default();
+                config.apply_env_overrides().expect("env applies");
+                let resolved = config
+                    .resolved_enabled_providers()
+                    .expect("provider resolves");
+                assert_eq!(resolved.len(), 1);
+                assert_eq!(resolved[0].provider_type, "instagram");
+                assert_eq!(resolved[0].credentials["access_token"], "env-token");
+                assert_eq!(resolved[0].credentials["ig_user_id"], "17841400000000000");
+            },
+        );
     }
 }
