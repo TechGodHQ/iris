@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use axum::Router;
+use axum::{Router, http::HeaderValue};
 use iris_core::{AttachmentStore, AuditLog, IngestStore, MessageProvider};
 
 use crate::{replay_broker::ReplayBroker, routes, sse::SseSettings};
@@ -122,6 +122,37 @@ pub fn create_app_with_ingest_sse_and_api_token(
     sse: SseSettings,
     api_token: Option<String>,
 ) -> Router {
+    create_app_with_ingest_sse_api_token_and_cors(
+        providers,
+        attachments,
+        audit,
+        ingest,
+        ingest_sources,
+        ingest_secrets,
+        sse,
+        api_token,
+        Vec::new(),
+    )
+}
+
+/// Creates the application with explicit ingestion, SSE, HTTP bearer-token, and
+/// CORS allowlist settings.
+///
+/// An empty `cors_allowed_origins` list keeps the pre-CORS behavior: no CORS
+/// headers are emitted and preflight requests are handled by the normal route
+/// and authentication stack.
+#[allow(clippy::too_many_arguments)]
+pub fn create_app_with_ingest_sse_api_token_and_cors(
+    providers: Vec<Arc<dyn MessageProvider>>,
+    attachments: Arc<dyn AttachmentStore>,
+    audit: Arc<dyn AuditLog>,
+    ingest: Option<Arc<dyn IngestStore>>,
+    ingest_sources: impl IntoIterator<Item = String>,
+    ingest_secrets: BTreeMap<String, String>,
+    sse: SseSettings,
+    api_token: Option<String>,
+    cors_allowed_origins: Vec<HeaderValue>,
+) -> Router {
     let ingest_sources = ingest_sources.into_iter().collect();
     // A blank configuration value must never turn into a valid empty bearer token.
     let ingest_secrets = ingest_secrets
@@ -143,5 +174,5 @@ pub fn create_app_with_ingest_sse_and_api_token(
             .filter(|token| !token.trim().is_empty())
             .map(Arc::from),
     };
-    routes::router(state)
+    routes::router_with_cors(state, cors_allowed_origins)
 }
