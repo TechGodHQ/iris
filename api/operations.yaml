@@ -56,6 +56,62 @@ operations:
         type: string
         required: false
         location: query
+  - name: list_messages_v2
+    description: List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
+    method: GET
+    path: /v2/messages/{thread_id}
+    read: true
+    output_type: RetainedPage<Message>
+    parameters:
+      - name: thread_id
+        description: Exact canonical retained thread ID.
+        type: string
+        required: true
+        location: path
+      - name: limit
+        description: Maximum number of retained messages to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+      - name: cursor
+        description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+        type: string
+        required: false
+        location: query
+  - name: list_threads_v2
+    description: List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    method: GET
+    path: /v2/threads
+    read: true
+    output_type: RetainedPage<Thread>
+    parameters:
+      - name: limit
+        description: Maximum number of retained threads to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+      - name: cursor
+        description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+        type: string
+        required: false
+        location: query
+  - name: list_contacts_v2
+    description: List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    method: GET
+    path: /v2/contacts
+    read: true
+    output_type: RetainedPage<Contact>
+    parameters:
+      - name: limit
+        description: Maximum number of retained contacts to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+      - name: cursor
+        description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+        type: string
+        required: false
+        location: query
   - name: send_message
     description: >-
       Send a message to a thread through the owning provider. For the email

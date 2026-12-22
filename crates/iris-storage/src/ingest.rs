@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use iris_core::{
     AuditEvent, Contact, IngestBatch, IngestMutation, IngestOutcome, IngestStore, IrisError,
-    Message, Result, Thread,
+    Message, Result, Thread, compare_messages,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -34,11 +34,15 @@ impl LocalFsIngestStore {
         Self { root: root.into() }
     }
 
-    fn state_path(&self) -> PathBuf {
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn state_path(&self) -> PathBuf {
         self.root.join("ingest-state.json")
     }
 
-    fn lock_path(&self) -> PathBuf {
+    pub(crate) fn lock_path(&self) -> PathBuf {
         self.root.join("ingest-state.lock")
     }
 
@@ -85,24 +89,26 @@ impl LocalFsIngestStore {
                 });
             }
 
-            for mutation in batch.mutations {
-                match mutation {
-                    IngestMutation::UpsertContact(contact) => {
-                        state.contacts.insert(contact.id, contact);
-                    }
-                    IngestMutation::UpsertThread(thread) => {
-                        state.threads.insert(thread.id, thread);
-                    }
-                    IngestMutation::ArchiveThread { source, source_id } => {
-                        state
-                            .archived_threads
-                            .entry(source)
-                            .or_default()
-                            .insert(source_id, true);
-                    }
-                    IngestMutation::AppendMessage(message) => state.messages.push(message),
+            match apply_mutations(&mut state, batch.mutations) {
+                BatchEffect::Applied => {}
+                BatchEffect::AlreadyPresent => {
+                    // A distinct replay key re-delivered only immutable
+                    // messages already stored (for example before archival).
+                    // Retain replay evidence while leaving the generation,
+                    // cursor, audit and last_message_at untouched.
+                    let committed_at = Utc::now();
+                    state
+                        .replays
+                        .entry(batch.source)
+                        .or_default()
+                        .insert(batch.replay_key, ReplayRecord { hash, committed_at });
+                    write_state_atomically(&self.state_path(), &state)?;
+                    return Ok(IngestOutcome::AlreadyPresent);
                 }
+                BatchEffect::ArchivedThread => return Ok(IngestOutcome::ArchivedThread),
+                BatchEffect::MessageConflict => return Ok(IngestOutcome::MessageConflict),
             }
+            state.generation = state.generation.saturating_add(1);
             if let Some(cursor) = batch.cursor {
                 state.cursors.insert(cursor.source, cursor.value);
             }
@@ -134,16 +140,119 @@ impl IngestStore for LocalFsIngestStore {
     }
 }
 
+/// Effective result of applying one batch's mutations in memory.
+enum BatchEffect {
+    /// At least one durable value changed; the batch commits.
+    Applied,
+    /// Only already-stored immutable messages were re-delivered.
+    AlreadyPresent,
+    /// The batch would change an archived thread; nothing is written.
+    ArchivedThread,
+    /// A message identity is stored with a different payload; nothing is written.
+    MessageConflict,
+}
+
+/// Apply one batch's mutations to the in-memory state.
+///
+/// The caller persists the state only for [`BatchEffect::Applied`] and
+/// [`BatchEffect::AlreadyPresent`]; every other effect leaves durable state and
+/// replay evidence untouched.
+fn apply_mutations(state: &mut IngestState, mutations: Vec<IngestMutation>) -> BatchEffect {
+    let mut touched_threads = std::collections::BTreeSet::new();
+    let mut effective_writes = false;
+    let mut already_present = 0_usize;
+    for mutation in mutations {
+        match mutation {
+            IngestMutation::UpsertContact(contact) => {
+                state.contacts.insert(contact.id, contact);
+                effective_writes = true;
+            }
+            IngestMutation::UpsertThread(thread) => {
+                if archived_generation(state, &thread.source, &thread.source_id).is_some() {
+                    return BatchEffect::ArchivedThread;
+                }
+                touched_threads.insert(thread.id);
+                state.threads.insert(thread.id, thread);
+                effective_writes = true;
+            }
+            IngestMutation::ArchiveThread { source, source_id } => {
+                let commit_generation = state.generation.saturating_add(1);
+                state
+                    .archived_threads
+                    .entry(source.clone())
+                    .or_default()
+                    .insert(source_id.clone(), true);
+                state
+                    .archive_generations
+                    .entry(source)
+                    .or_default()
+                    .entry(source_id)
+                    .or_insert(commit_generation);
+                effective_writes = true;
+            }
+            IngestMutation::AppendMessage(message) => {
+                if let Some(existing) = state.messages.iter().find(|stored| stored.id == message.id)
+                {
+                    // A message identity is immutable. Re-delivering the exact
+                    // canonical payload is a no-op; any difference fails the
+                    // whole transaction as a typed conflict.
+                    if *existing != message {
+                        return BatchEffect::MessageConflict;
+                    }
+                    already_present += 1;
+                    continue;
+                }
+                if let Some(thread) = state.threads.get(&message.thread_id)
+                    && archived_generation(state, &thread.source, &thread.source_id).is_some()
+                {
+                    return BatchEffect::ArchivedThread;
+                }
+                touched_threads.insert(message.thread_id);
+                state.messages.push(message);
+                effective_writes = true;
+            }
+        }
+    }
+    for thread_id in touched_threads {
+        // The thread's last message is the maximum accepted message timestamp
+        // with the maximum message ID as tie-break; an upsert must not regress
+        // it below stored message state.
+        let newest = state
+            .messages
+            .iter()
+            .filter(|message| message.thread_id == thread_id)
+            .max_by(|left, right| compare_messages(left, right))
+            .map(|message| message.timestamp);
+        if let (Some(newest), Some(thread)) = (newest, state.threads.get_mut(&thread_id)) {
+            thread.last_message_at = newest;
+        }
+    }
+    if effective_writes || already_present == 0 {
+        BatchEffect::Applied
+    } else {
+        BatchEffect::AlreadyPresent
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
-struct IngestState {
+pub struct IngestState {
     #[serde(default)]
-    contacts: BTreeMap<Uuid, Contact>,
+    pub generation: u64,
     #[serde(default)]
-    threads: BTreeMap<Uuid, Thread>,
+    pub contacts: BTreeMap<Uuid, Contact>,
     #[serde(default)]
-    messages: Vec<Message>,
+    pub threads: BTreeMap<Uuid, Thread>,
     #[serde(default)]
-    archived_threads: BTreeMap<String, BTreeMap<String, bool>>,
+    pub messages: Vec<Message>,
+    /// Archive flags keyed by source then source thread ID. Additive and
+    /// independent of the thread record so a later upsert cannot clear them.
+    #[serde(default)]
+    pub(crate) archived_threads: BTreeMap<String, BTreeMap<String, bool>>,
+    /// Commit generation recorded for each archive transition, keyed by source
+    /// then source thread ID. Additive: legacy snapshots without this map still
+    /// load, and their archived threads report generation 0.
+    #[serde(default)]
+    pub(crate) archive_generations: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     cursors: BTreeMap<String, String>,
     #[serde(default)]
@@ -152,13 +261,37 @@ struct IngestState {
     audit: Vec<AuditEvent>,
 }
 
+/// Archive commit generation for one source thread, when it is archived.
+///
+/// Returns `None` for an unarchived thread and `Some(generation)` for an
+/// archived one; snapshots written before generation tracking report `0`.
+pub fn archived_generation(state: &IngestState, source: &str, source_id: &str) -> Option<u64> {
+    let archived = state
+        .archived_threads
+        .get(source)
+        .and_then(|threads| threads.get(source_id))
+        .copied()
+        .unwrap_or(false);
+    if !archived {
+        return None;
+    }
+    Some(
+        state
+            .archive_generations
+            .get(source)
+            .and_then(|generations| generations.get(source_id))
+            .copied()
+            .unwrap_or(0),
+    )
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ReplayRecord {
     hash: String,
     committed_at: DateTime<Utc>,
 }
 
-fn read_state(path: &Path) -> Result<IngestState> {
+pub fn read_state(path: &Path) -> Result<IngestState> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|error| IrisError::Storage(format!("decode ingest state: {error}"))),
@@ -193,7 +326,10 @@ fn write_state_atomically(path: &Path, state: &IngestState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
-    use iris_core::{AuditAction, IngestBatch, IngestCursor, IngestOutcome, IngestStore};
+    use iris_core::{
+        AuditAction, Contact, IngestBatch, IngestCursor, IngestOutcome, IngestStore, Message,
+        MessageKind, Thread,
+    };
     use serde_json::json;
 
     use super::*;
@@ -286,5 +422,236 @@ mod tests {
         let state = read_state(&store.state_path()).unwrap();
         assert!(state.archived_threads["a"].contains_key("b:c"));
         assert!(state.archived_threads["a:b"].contains_key("c"));
+    }
+
+    const THREAD_ID: Uuid = Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
+    const MESSAGE_ID: Uuid = Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a);
+
+    fn sender() -> Contact {
+        Contact {
+            id: Uuid::from_u128(0x57bf99da_9912_556e_9da8_042d8a8eb276),
+            source: "telegram".into(),
+            provider_instance: Some("telegram.primary".into()),
+            source_id: "actor-42".into(),
+            display_name: Some("actor-42".into()),
+            avatar_url: None,
+            metadata: json!({}),
+        }
+    }
+
+    fn retained_thread(source_id: &str, seconds: i64) -> Thread {
+        Thread {
+            id: THREAD_ID,
+            source: "telegram".into(),
+            provider_instance: Some("telegram.primary".into()),
+            source_id: source_id.into(),
+            title: Some(source_id.into()),
+            participants: vec![],
+            last_message_at: Utc.timestamp_opt(seconds, 0).unwrap(),
+            unread_count: None,
+            metadata: json!({}),
+        }
+    }
+
+    fn retained_message(id: Uuid, text: &str, seconds: i64) -> Message {
+        Message {
+            id,
+            thread_id: THREAD_ID,
+            source: "telegram".into(),
+            source_id: id.to_string(),
+            sender: sender(),
+            kind: MessageKind::Text,
+            body: text.into(),
+            attachments: vec![],
+            timestamp: Utc.timestamp_opt(seconds, 0).unwrap(),
+            is_outbound: false,
+            metadata: json!({}),
+        }
+    }
+
+    fn telegram_batch(replay_key: &str, mutations: Vec<IngestMutation>) -> IngestBatch {
+        IngestBatch {
+            source: "telegram".into(),
+            replay_key: replay_key.into(),
+            mutations,
+            cursor: None,
+            audit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn message_identity_replay_is_a_noop_and_divergent_payload_is_a_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        let stored = retained_message(MESSAGE_ID, "same body", 10);
+        assert!(matches!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-1",
+                    vec![
+                        IngestMutation::UpsertThread(retained_thread("chat-7", 10)),
+                        IngestMutation::AppendMessage(stored.clone()),
+                    ],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+
+        // A distinct replay key re-delivering the equivalent payload is a
+        // durable no-op: no new message, no generation change.
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-2",
+                    vec![IngestMutation::AppendMessage(stored.clone())],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::AlreadyPresent
+        );
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.messages.len(), 1);
+
+        // The no-op still left replay evidence for the repeated key.
+        assert!(matches!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-2",
+                    vec![IngestMutation::AppendMessage(stored)],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::AlreadyApplied { .. }
+        ));
+
+        // The same identity with a different immutable payload is a typed
+        // conflict and writes nothing.
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-3",
+                    vec![IngestMutation::AppendMessage(retained_message(
+                        MESSAGE_ID,
+                        "changed body",
+                        10,
+                    ))],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::MessageConflict
+        );
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].body, "same body");
+
+        // A mixed batch applies the new message and skips the stored one.
+        assert!(matches!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-4",
+                    vec![
+                        IngestMutation::AppendMessage(retained_message(
+                            MESSAGE_ID,
+                            "same body",
+                            10,
+                        )),
+                        IngestMutation::AppendMessage(retained_message(
+                            Uuid::from_u128(0x8821a977_06d5_55dc_aa44_a7688c515f4f),
+                            "second",
+                            20,
+                        )),
+                    ],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 2);
+        assert_eq!(state.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn archived_threads_reject_new_activity_and_accept_stored_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        let stored = retained_message(MESSAGE_ID, "same body", 10);
+        assert!(matches!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-1",
+                    vec![
+                        IngestMutation::UpsertThread(retained_thread("chat-7", 10)),
+                        IngestMutation::AppendMessage(stored.clone()),
+                    ],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+        assert!(matches!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-2",
+                    vec![IngestMutation::ArchiveThread {
+                        source: "telegram".into(),
+                        source_id: "chat-7".into(),
+                    }],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 2);
+        assert_eq!(archived_generation(&state, "telegram", "chat-7"), Some(2));
+
+        // New activity on the archived thread fails before writes.
+        let new_message = retained_message(
+            Uuid::from_u128(0xcf39a3b4_9863_5df8_aa28_820a91a51f78),
+            "new activity",
+            30,
+        );
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-3",
+                    vec![IngestMutation::AppendMessage(new_message)],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::ArchivedThread
+        );
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-4",
+                    vec![IngestMutation::UpsertThread(retained_thread("chat-7", 30))],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::ArchivedThread
+        );
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 2);
+        assert_eq!(state.messages.len(), 1);
+
+        // An equivalent already-stored message stays an explicit no-op.
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-5",
+                    vec![IngestMutation::AppendMessage(stored)],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::AlreadyPresent
+        );
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 2);
+        assert_eq!(state.messages.len(), 1);
     }
 }
