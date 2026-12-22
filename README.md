@@ -387,6 +387,33 @@ new durable snapshot; it must not continue future-only. Durable commits are
 written by CLI/MCP writers too, so the HTTP ingest handler is never the sole
 publication path.
 
+Durable ingest state is installation-scoped. Every accepted batch must name a
+declared `source`/`installation_id` pair, and the operator must register each
+pair with an opaque registration ID:
+
+```toml
+[ingest]
+sources = ["herdr"]
+
+[ingest.secrets]
+herdr = { env = "IRIS_INGEST_HERDR_SECRET" }
+
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "codefold-hermes"
+registration_id = "reg-codefold-hermes"
+
+[[ingest.legacy]]
+source = "herdr"
+installation_id = "codefold-hermes"
+```
+
+A missing or undeclared scope, a registration ID reused by a different scope,
+and an ambiguous legacy mapping are startup/ingest errors; Iris never infers an
+installation ID. The `[[ingest.legacy]]` entry is used only once, to migrate a
+pre-v1 source-scoped `ingest-state.json` in place; unmapped legacy state is
+rejected without being exposed or rewritten.
+
 ## Architecture
 
 ```

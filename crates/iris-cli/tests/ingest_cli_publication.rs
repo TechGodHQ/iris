@@ -16,8 +16,9 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use iris_core::{
     AttachmentContent, AttachmentRef, AttachmentStore, AuditEntry, AuditEvent, AuditFilter,
-    AuditLog, Contact, IngestBatch, IngestMutation, IngestStore, IrisError, Message, MessageKind,
-    RecordOutcome, Result, Thread,
+    AuditLog, Contact, IngestBatch, IngestMutation, IngestScope, IngestScopeRegistration,
+    IngestScopeRegistry, IngestStore, IrisError, Message, MessageKind, RecordOutcome, Result,
+    ingested_contact, ingested_message, ingested_thread,
 };
 use iris_server::{
     IngestPublicationSettings, SseSettings, create_app_with_ingest_sse_api_token_and_publication,
@@ -30,9 +31,33 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 const SECRET: &str = "synthetic-cli-secret";
-const THREAD_ID: Uuid = Uuid::from_u128(0x2222_2222_3333_4444_5555_6666_7777_8888);
-const CONTACT_ID: Uuid = Uuid::from_u128(0xbbbb_cccc_dddd_eeee_ffff_0000_1111_2222);
-const MESSAGE_ID: Uuid = Uuid::from_u128(0x0987_6543_210f_edcb_0987_6543_210f_edcb);
+
+fn scope() -> IngestScope {
+    IngestScope::new("alpha", "install-cli").unwrap()
+}
+
+fn registry() -> IngestScopeRegistry {
+    IngestScopeRegistry::new(
+        [IngestScopeRegistration {
+            scope: scope(),
+            registration_id: "reg-cli".into(),
+        }],
+        [],
+    )
+    .unwrap()
+}
+
+fn thread_id() -> Uuid {
+    iris_core::ingested_thread_id(&scope(), "cli-chat")
+}
+
+fn contact_id() -> Uuid {
+    iris_core::ingested_contact_id(&scope(), "actor-1")
+}
+
+fn message_id() -> Uuid {
+    iris_core::ingested_message_id(&scope(), "cli-chat", "cli-event-1")
+}
 
 #[derive(Debug)]
 struct NullStore;
@@ -75,48 +100,50 @@ impl AuditLog for NullAudit {
 }
 
 fn contact() -> Contact {
-    Contact {
-        id: CONTACT_ID,
-        source: "alpha".into(),
-        provider_instance: Some("alpha.primary".into()),
-        source_id: "actor-1".into(),
-        display_name: Some("Synthetic CLI Actor".into()),
-        avatar_url: None,
-        metadata: json!({"synthetic": true}),
-    }
+    ingested_contact(
+        &scope(),
+        "actor-1",
+        Some("Synthetic CLI Actor".into()),
+        None,
+        json!({"synthetic": true}),
+    )
+    .unwrap()
 }
 
-fn batch() -> IngestBatch {
+fn batch(installation_id: &str) -> IngestBatch {
+    let at = chrono::TimeZone::timestamp_opt(&chrono::Utc, 1_700_000_000, 0).unwrap();
     IngestBatch {
         source: "alpha".into(),
+        installation_id: installation_id.into(),
         replay_key: "cli-event-1".into(),
         mutations: vec![
             IngestMutation::UpsertContact(contact()),
-            IngestMutation::UpsertThread(Thread {
-                id: THREAD_ID,
-                source: "alpha".into(),
-                provider_instance: Some("alpha.primary".into()),
-                source_id: "cli-chat".into(),
-                title: Some("cli-chat".into()),
-                participants: vec![contact()],
-                last_message_at: chrono::TimeZone::timestamp_opt(&chrono::Utc, 1_700_000_000, 0)
-                    .unwrap(),
-                unread_count: None,
-                metadata: json!({"synthetic": true}),
-            }),
-            IngestMutation::AppendMessage(Message {
-                id: MESSAGE_ID,
-                thread_id: THREAD_ID,
-                source: "alpha".into(),
-                source_id: MESSAGE_ID.to_string(),
-                sender: contact(),
-                kind: MessageKind::Text,
-                body: "from the compiled CLI process".into(),
-                attachments: Vec::new(),
-                timestamp: chrono::TimeZone::timestamp_opt(&chrono::Utc, 1_700_000_000, 0).unwrap(),
-                is_outbound: false,
-                metadata: json!({"synthetic": true}),
-            }),
+            IngestMutation::UpsertThread(
+                ingested_thread(
+                    &scope(),
+                    "cli-chat",
+                    Some("cli-chat".into()),
+                    vec![contact()],
+                    at,
+                    json!({"synthetic": true}),
+                )
+                .unwrap(),
+            ),
+            IngestMutation::AppendMessage(
+                ingested_message(
+                    &scope(),
+                    "cli-chat",
+                    "cli-event-1",
+                    contact(),
+                    MessageKind::Text,
+                    "from the compiled CLI process".into(),
+                    Vec::new(),
+                    at,
+                    false,
+                    json!({"synthetic": true}),
+                )
+                .unwrap(),
+            ),
         ],
         cursor: None,
         audit: None,
@@ -200,11 +227,11 @@ async fn compiled_cli_ingest_batch_is_published_from_a_separate_process() {
     let config_path = temp.path().join("iris.toml");
     std::fs::write(
         &config_path,
-        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"synthetic-cli-secret\"\n",
+        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"synthetic-cli-secret\"\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli\"\nregistration_id = \"reg-cli\"\n",
     )
     .unwrap();
 
-    let store = Arc::new(LocalFsIngestStore::new(&ingest_dir));
+    let store = Arc::new(LocalFsIngestStore::new(&ingest_dir, registry()));
     let ingest: Arc<dyn IngestStore> = store;
     let app = create_app_with_ingest_sse_api_token_and_publication(
         Vec::new(),
@@ -238,7 +265,7 @@ async fn compiled_cli_ingest_batch_is_published_from_a_separate_process() {
     let mut reader = SseReader::new(response);
     reader.expect_ready(0).await;
 
-    let batch_json = serde_json::to_string(&batch()).unwrap();
+    let batch_json = serde_json::to_string(&batch("install-cli")).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_iris"))
         .arg("ingest-batch")
         .arg("--batch")
@@ -262,7 +289,8 @@ async fn compiled_cli_ingest_batch_is_published_from_a_separate_process() {
     );
 
     let delivered = reader.expect_message().await;
-    assert_eq!(delivered.id, MESSAGE_ID);
-    assert_eq!(delivered.thread_id, THREAD_ID);
+    assert_eq!(delivered.id, message_id());
+    assert_eq!(delivered.thread_id, thread_id());
+    assert_eq!(delivered.sender.id, contact_id());
     assert_eq!(delivered.body, "from the compiled CLI process");
 }

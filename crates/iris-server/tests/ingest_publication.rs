@@ -15,8 +15,9 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use iris_core::{
     AttachmentContent, AttachmentRef, AttachmentStore, AuditEntry, AuditEvent, AuditFilter,
-    AuditLog, Contact, IngestBatch, IngestMutation, IngestStore, IngestedInboxReader, IrisError,
-    Message, MessageKind, RecordOutcome, Result, Thread,
+    AuditLog, Contact, IngestBatch, IngestMutation, IngestScope, IngestScopeRegistration,
+    IngestScopeRegistry, IngestStore, IngestedInboxReader, IrisError, Message, MessageKind,
+    RecordOutcome, Result, Thread, ingested_contact, ingested_message, ingested_thread,
 };
 use iris_server::{
     IngestPublicationSettings, SseSettings, create_app_with_ingest_sse_api_token_and_publication,
@@ -29,11 +30,30 @@ use uuid::Uuid;
 
 const SOURCE: &str = "alpha";
 const SECRET: &str = "synthetic-ingest-secret";
-const THREAD_ID: Uuid = Uuid::from_u128(0x1111_1111_2222_3333_4444_5555_6666_7777);
-const THREAD_TWO_ID: Uuid = Uuid::from_u128(0x8888_8888_9999_aaaa_bbbb_cccc_dddd_eeee);
-const CONTACT_ID: Uuid = Uuid::from_u128(0xaaaa_bbbb_cccc_dddd_eeee_ffff_0000_1111);
-const MESSAGE_ID: Uuid = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-const MESSAGE_TWO_ID: Uuid = Uuid::from_u128(0xfedc_ba98_7654_3210_fedc_ba98_7654_3210);
+const THREAD_ID: Uuid = Uuid::from_u128(0xbe09adb7_86f3_5103_bae5_0c48cbe1c908);
+const THREAD_TWO_ID: Uuid = Uuid::from_u128(0x9a82edee_1c89_5373_be8d_b975041c612f);
+const CONTACT_ID: Uuid = Uuid::from_u128(0xa591032d_6f5a_5c6e_be59_377375cdc581);
+const MESSAGE_ID: Uuid = Uuid::from_u128(0x9cb25c41_f9c7_59bb_8b2c_73b3d7e2ebfc);
+const MESSAGE_TWO_ID: Uuid = Uuid::from_u128(0x9678a45b_26d6_52af_bcdb_a543cd580d6d);
+
+fn scope() -> IngestScope {
+    IngestScope::new(SOURCE, "install-srv").unwrap()
+}
+
+fn registry() -> IngestScopeRegistry {
+    IngestScopeRegistry::new(
+        [IngestScopeRegistration {
+            scope: scope(),
+            registration_id: "reg-srv".into(),
+        }],
+        [],
+    )
+    .unwrap()
+}
+
+fn store(temp: &tempfile::TempDir) -> Arc<LocalFsIngestStore> {
+    Arc::new(LocalFsIngestStore::new(temp.path(), registry()))
+}
 /// Records pushed through one paused subscription; above the 256 live queue
 /// plus the 256-frame and 64-wire handoff buffers.
 const OVERFLOW_RECORDS: u64 = 640;
@@ -101,50 +121,63 @@ fn app_with(store: Arc<LocalFsIngestStore>, poll_ms: u64) -> axum::Router {
 }
 
 fn contact() -> Contact {
-    Contact {
-        id: CONTACT_ID,
-        source: SOURCE.into(),
-        provider_instance: Some("alpha.primary".into()),
-        source_id: "actor-1".into(),
-        display_name: Some("Synthetic Actor".into()),
-        avatar_url: None,
-        metadata: json!({"synthetic": true}),
-    }
+    let contact = ingested_contact(
+        &scope(),
+        "actor-1",
+        Some("Synthetic Actor".into()),
+        None,
+        json!({"synthetic": true}),
+    )
+    .unwrap();
+    assert_eq!(contact.id, CONTACT_ID);
+    contact
 }
 
-fn thread(id: Uuid, source_id: &str) -> Thread {
-    Thread {
-        id,
-        source: SOURCE.into(),
-        provider_instance: Some("alpha.primary".into()),
-        source_id: source_id.into(),
-        title: Some(source_id.into()),
-        participants: vec![contact()],
-        last_message_at: chrono::TimeZone::timestamp_opt(&chrono::Utc, 1_700_000_000, 0).unwrap(),
-        unread_count: None,
-        metadata: json!({"synthetic": true}),
-    }
+fn thread(id: Uuid, session_id: &str) -> Thread {
+    let thread = ingested_thread(
+        &scope(),
+        session_id,
+        Some(session_id.into()),
+        vec![contact()],
+        chrono::TimeZone::timestamp_opt(&chrono::Utc, 1_700_000_000, 0).unwrap(),
+        json!({"synthetic": true}),
+    )
+    .unwrap();
+    assert_eq!(thread.id, id);
+    thread
 }
 
 fn message(id: Uuid, thread_id: Uuid, body: &str, timestamp: i64) -> Message {
-    Message {
-        id,
-        thread_id,
-        source: SOURCE.into(),
-        source_id: id.to_string(),
-        sender: contact(),
-        kind: MessageKind::Text,
-        body: body.into(),
-        attachments: Vec::new(),
-        timestamp: chrono::TimeZone::timestamp_opt(&chrono::Utc, timestamp, 0).unwrap(),
-        is_outbound: false,
-        metadata: json!({"synthetic": true}),
-    }
+    let (session_id, occurrence_id) = match id {
+        MESSAGE_ID => ("chat-1", "m-1"),
+        MESSAGE_TWO_ID => ("chat-2", "m-2"),
+        other => panic!("no synthetic occurrence for {other}"),
+    };
+    assert_eq!(
+        iris_core::ingested_thread_id(&scope(), session_id),
+        thread_id
+    );
+    let message = ingested_message(
+        &scope(),
+        session_id,
+        occurrence_id,
+        contact(),
+        MessageKind::Text,
+        body.into(),
+        Vec::new(),
+        chrono::TimeZone::timestamp_opt(&chrono::Utc, timestamp, 0).unwrap(),
+        false,
+        json!({"synthetic": true}),
+    )
+    .unwrap();
+    assert_eq!(message.id, id);
+    message
 }
 
 fn batch(replay_key: &str, mutations: Vec<IngestMutation>) -> IngestBatch {
     IngestBatch {
         source: SOURCE.into(),
+        installation_id: "install-srv".into(),
         replay_key: replay_key.into(),
         mutations,
         cursor: None,
@@ -314,7 +347,7 @@ async fn subscribe(app: &axum::Router, uri: &str) -> SseReader {
 #[tokio::test]
 async fn subscribe_then_ingest_publishes_the_exact_committed_message() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     let app = app_with(store, 50);
     let mut reader = subscribe(&app, "/v1/events").await;
     reader.expect_ready(0).await;
@@ -334,7 +367,7 @@ async fn subscribe_then_ingest_publishes_the_exact_committed_message() {
 #[tokio::test]
 async fn replay_conflict_unauthorized_and_failed_batches_emit_no_new_message() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     let app = app_with(store, 50);
     let mut reader = subscribe(&app, "/v1/events").await;
     reader.expect_ready(0).await;
@@ -391,7 +424,7 @@ async fn replay_conflict_unauthorized_and_failed_batches_emit_no_new_message() {
 #[tokio::test]
 async fn thread_filter_and_multi_subscriber_fanout_are_exact() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     let app = app_with(store, 50);
     let mut first = subscribe(&app, &format!("/v1/events?thread_id={THREAD_ID}")).await;
     first.expect_ready(0).await;
@@ -446,14 +479,14 @@ async fn thread_filter_and_multi_subscriber_fanout_are_exact() {
 #[tokio::test]
 async fn independent_process_ingest_is_published_without_http_writer_observation() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     let app = app_with(store, 50);
     let mut reader = subscribe(&app, "/v1/events").await;
     reader.expect_ready(0).await;
 
     // Stand in for an independent CLI/MCP process sharing the same durable
     // store root: it writes the batch without touching this server's router.
-    let writer = LocalFsIngestStore::new(temp.path());
+    let writer = LocalFsIngestStore::new(temp.path(), registry());
     writer.apply_batch(seeded_batch("event-cli")).await.unwrap();
 
     let (_, delivered) = reader.expect_message().await;
@@ -464,7 +497,7 @@ async fn independent_process_ingest_is_published_without_http_writer_observation
 #[tokio::test]
 async fn concurrent_commit_and_subscription_loses_no_committed_message() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     let app = app_with(store.clone(), 50);
     let subscribe_request = Request::builder()
         .uri("/v1/events")
@@ -528,7 +561,7 @@ async fn concurrent_commit_and_subscription_loses_no_committed_message() {
 #[tokio::test]
 async fn crash_after_commit_before_publish_is_reoffered_after_server_start() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     // A writer completed and then the process that would have published it
     // died. The durable commit exists before this server starts.
     store
@@ -547,7 +580,7 @@ async fn crash_after_commit_before_publish_is_reoffered_after_server_start() {
 #[tokio::test]
 async fn restart_preserves_committed_history_through_the_durable_reader() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     {
         let app = app_with(store.clone(), 50);
         let response = post_batch(&app, &seeded_batch("event-1"), true).await;
@@ -582,7 +615,7 @@ async fn restart_preserves_committed_history_through_the_durable_reader() {
 #[tokio::test]
 async fn full_handoff_queue_emits_overflow_and_a_new_snapshot_recovers_every_id() {
     let temp = tempfile::tempdir().unwrap();
-    let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+    let store = store(&temp);
     let app = app_with(store.clone(), 20);
     let mut reader = subscribe(&app, &format!("/v1/events?thread_id={THREAD_ID}")).await;
     reader.expect_ready(0).await;
@@ -595,14 +628,27 @@ async fn full_handoff_queue_emits_overflow_and_a_new_snapshot_recovers_every_id(
     ];
     let mut expected = BTreeSet::new();
     for index in 0..OVERFLOW_RECORDS {
-        let id = Uuid::from_u128(0x1000_0000_0000_0000_0000_0000_0000_0000 + u128::from(index));
-        expected.insert(id.to_string());
-        mutations.push(IngestMutation::AppendMessage(message(
-            id,
-            THREAD_ID,
-            &format!("overflow-{index}"),
-            1_700_000_000 + i64::try_from(index).unwrap(),
-        )));
+        let occurrence = format!("overflow-{index}");
+        let message = ingested_message(
+            &scope(),
+            "chat-1",
+            &occurrence,
+            contact(),
+            MessageKind::Text,
+            format!("overflow-{index}"),
+            Vec::new(),
+            chrono::TimeZone::timestamp_opt(
+                &chrono::Utc,
+                1_700_000_000 + i64::try_from(index).unwrap(),
+                0,
+            )
+            .unwrap(),
+            false,
+            json!({"synthetic": true}),
+        )
+        .unwrap();
+        expected.insert(message.id.to_string());
+        mutations.push(IngestMutation::AppendMessage(message));
     }
     let response = post_batch(&app, &batch("event-overflow", mutations), true).await;
     assert_eq!(response.status(), StatusCode::CREATED);
