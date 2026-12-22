@@ -11,7 +11,7 @@ use axum::{
     Router,
     body::{Body, to_bytes},
     extract::{Path, State},
-    http::{Request, StatusCode, header},
+    http::{HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::get,
@@ -76,6 +76,16 @@ pub struct ProviderResponse {
 }
 
 pub fn router(state: AppState) -> Router {
+    router_with_cors(state, Vec::new())
+}
+
+/// Build the public router with an exact-origin CORS allowlist.
+///
+/// An empty allowlist keeps today's behavior exactly: no CORS layer and no
+/// request-header changes. A non-empty allowlist adds tower-http's `CorsLayer`
+/// outside `api_auth` so tokenless preflight requests are answered before
+/// authentication, plus an outer hook that sets the contracted 204 status.
+pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<HeaderValue>) -> Router {
     debug_assert_ne!(generated::GENERATED_ROUTES, []);
     let generated = generated::generated_router()
         .layer(middleware::from_fn_with_state(state.clone(), ingest_auth));
@@ -102,9 +112,29 @@ pub fn router(state: AppState) -> Router {
         .expect("committed generated MCP manifest and static Origin policy must be valid")
         .with_state(());
     let router = router.nest("/mcp", mcp);
-    router
-        .layer(middleware::from_fn_with_state(state.clone(), api_auth))
-        .with_state(state)
+    let router = router.layer(middleware::from_fn_with_state(state.clone(), api_auth));
+    let router = if cors_allowed_origins.is_empty() {
+        router
+    } else {
+        router
+            .layer(crate::cors::layer(cors_allowed_origins))
+            .layer(middleware::from_fn(preflight_no_content))
+    };
+    router.with_state(state)
+}
+
+/// Correct tower-http's synthesized CORS preflight response to 204.
+///
+/// tower-http 0.6 returns 200 for a preflight it has answered. This hook runs
+/// outside the CORS layer and `api_auth`, so it only adjusts that response and
+/// never observes an authenticated normal request as an OPTIONS preflight.
+async fn preflight_no_content(request: Request<Body>, next: Next) -> Response {
+    let is_preflight = request.method() == Method::OPTIONS;
+    let mut response = next.run(request).await;
+    if is_preflight && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::NO_CONTENT;
+    }
+    response
 }
 
 /// Authenticate every HTTP endpoint except the liveness probe.

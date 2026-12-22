@@ -101,6 +101,15 @@ network product. Without a token, `iris serve` emits a conspicuous warning and
 refuses public or wildcard bind addresses; it allows only numeric loopback,
 private, carrier-grade-NAT, or IPv6 unique-local addresses.
 
+Browser clients served from a different origin need an explicit allowlist. Set
+`IRIS_CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins, for
+example `https://app.example.com,https://admin.example.com`. When it is unset,
+Iris emits no CORS headers and behaves exactly as before. When set, only those
+origins are echoed (no wildcard, no credentials mode), methods are limited to
+`GET`, `POST` and `OPTIONS`, and `OPTIONS` preflight is answered without a
+bearer token so browser clients can call the API and its `GET /v1/events`
+stream cross-origin.
+
 ```bash
 curl -H "Authorization: Bearer ${IRIS_API_TOKEN}" http://127.0.0.1:9876/providers
 ```
