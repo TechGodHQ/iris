@@ -157,10 +157,7 @@ impl IngestScopeRegistry {
                     )));
                 }
             } else {
-                by_registration.insert(
-                    registration.registration_id.clone(),
-                    registration.scope.clone(),
-                );
+                by_registration.insert(registration.registration_id.clone(), registration.scope);
             }
         }
 

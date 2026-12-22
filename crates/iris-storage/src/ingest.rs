@@ -312,7 +312,7 @@ impl LocalFsIngestStore {
                 .replays
                 .entry(scope.source.clone())
                 .or_default()
-                .insert(scope.installation_id.clone(), replays.clone());
+                .insert(scope.installation_id, replays);
         }
         for (source, value) in legacy.cursors {
             let Some(scope) = resolve(&source) else {
@@ -322,7 +322,7 @@ impl LocalFsIngestStore {
                 .cursors
                 .entry(scope.source.clone())
                 .or_default()
-                .insert(scope.installation_id.clone(), value);
+                .insert(scope.installation_id, value);
         }
         for (source, threads) in legacy.archived_threads {
             let Some(scope) = resolve(&source) else {
@@ -625,7 +625,7 @@ fn apply_mutations(
                 manifest.archives.push(IngestedArchiveTransition {
                     source: scope.source.clone(),
                     installation_id: scope.installation_id.clone(),
-                    session_id: session_id.clone(),
+                    session_id,
                 });
                 state
                     .archived_threads

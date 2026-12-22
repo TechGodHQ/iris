@@ -763,7 +763,10 @@ beta = "beta-secret"
         assert_eq!(config.ingest.sources, ["alpha", "beta"]);
         assert_eq!(config.resolved_ingest_secrets().len(), 2);
         assert_eq!(IrisConfig::default().ingest.sources, ["herdr"]);
-        assert!(IrisConfig::default().ingest.scopes.is_empty());
+        assert_eq!(
+            IrisConfig::default().ingest.scopes,
+            [] as [IngestScopeConfig; 0]
+        );
         assert!(
             IrisConfig::default()
                 .resolved_ingest_scopes()
