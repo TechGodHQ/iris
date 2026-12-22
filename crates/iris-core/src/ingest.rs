@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::{AuditEvent, Contact, IngestedInboxReader, Message, Result, Thread};
 
@@ -159,6 +160,92 @@ pub enum IngestOutcome {
     MessageConflict,
 }
 
+/// Fixed namespace for ingested-inbox v1 deterministic identities.
+pub const INGESTED_INBOX_V1_NAMESPACE: Uuid =
+    Uuid::from_u128(0x6f2f_3d0f_6c37_5a8f_9d1b_2f6a_0d5b_8c41);
+
+/// One effective normalized message occurrence in an accepted batch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestedCommitMessage {
+    /// Stable normalized Iris message identity.
+    pub message_id: Uuid,
+    /// Canonical Iris thread identity used for live routing and filters.
+    pub thread_id: Uuid,
+}
+
+/// One effective archive transition in an accepted batch.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestedArchiveTransition {
+    /// Source namespace of the archived thread.
+    pub source: String,
+    /// Source-scoped thread identity.
+    pub source_id: String,
+}
+
+/// Durable publication record written atomically with an accepted batch.
+///
+/// The record is the server publisher's durable linkage between an accepted
+/// ingest transaction and the process-local live broker. It carries the
+/// ordered effective manifest of the transaction and is idempotent by its
+/// accepted transaction identity. A matching replay, an `AlreadyPresent`
+/// no-op, or a failed/conflicting batch never creates a second record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestedCommit {
+    /// Source namespace that owns the transaction.
+    pub source: String,
+    /// Bridge-owned replay key of the accepted transaction.
+    pub replay_key: String,
+    /// Canonical batch hash of the accepted transaction.
+    pub canonical_hash: String,
+    /// Durable commit generation created by the transaction.
+    pub commit_generation: u64,
+    /// Time the transaction became durable.
+    pub committed_at: DateTime<Utc>,
+    /// Effective message occurrences in accepted mutation order.
+    #[serde(default)]
+    pub messages: Vec<IngestedCommitMessage>,
+    /// Effective contact upserts in accepted mutation order.
+    #[serde(default)]
+    pub contacts: Vec<Uuid>,
+    /// Effective thread upserts in accepted mutation order.
+    #[serde(default)]
+    pub threads: Vec<Uuid>,
+    /// Effective archive transitions in accepted mutation order.
+    #[serde(default)]
+    pub archives: Vec<IngestedArchiveTransition>,
+}
+
+impl IngestedCommit {
+    /// Deterministic publication identity for this accepted transaction.
+    ///
+    /// The v1 tuple is length-prefixed, so delimiters inside a source or
+    /// replay key cannot alias another transaction. Source-scoped identity is
+    /// the current runtime scope; the installation-scoped tuple from the
+    /// approved design lands with its own approved slice.
+    #[must_use]
+    pub fn id(&self) -> Uuid {
+        let tuple = canonical_tuple(&[
+            "iris.ingested-inbox/v1",
+            "ingested-commit",
+            &self.source,
+            &self.replay_key,
+            &self.canonical_hash,
+        ]);
+        Uuid::new_v5(&INGESTED_INBOX_V1_NAMESPACE, &tuple)
+    }
+}
+
+/// Length-prefixed UTF-8 canonical tuple for v1 deterministic identities.
+fn canonical_tuple(parts: &[&str]) -> Vec<u8> {
+    let mut output = Vec::new();
+    for part in parts {
+        output.extend_from_slice(part.len().to_string().as_bytes());
+        output.push(b':');
+        output.extend_from_slice(part.as_bytes());
+    }
+    output
+}
+
 /// Durable all-or-nothing normalized-object ingestion.
 // Trait methods return `Result`, which is already `#[must_use]`; suppress the
 // redundant-attribute lint that rust 1.99's clippy raises on async traits.
@@ -267,6 +354,25 @@ mod tests {
             serde_json::from_value::<IngestMutation>(value).unwrap(),
             mutation
         );
+    }
+
+    #[test]
+    fn ingested_commit_identity_is_deterministic_and_delimiter_safe() {
+        use chrono::TimeZone;
+
+        let commit = |source: &str, replay_key: &str| IngestedCommit {
+            source: source.into(),
+            replay_key: replay_key.into(),
+            canonical_hash: "hash".into(),
+            commit_generation: 1,
+            committed_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            messages: vec![],
+            contacts: vec![],
+            threads: vec![],
+            archives: vec![],
+        };
+        assert_eq!(commit("a", "b:c").id(), commit("a", "b:c").id());
+        assert_ne!(commit("a", "b:c").id(), commit("a:b", "c").id());
     }
 
     #[test]

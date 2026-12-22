@@ -8,7 +8,12 @@ use std::{
 use axum::Router;
 use iris_core::{AttachmentStore, AuditLog, IngestStore, MessageProvider};
 
-use crate::{replay_broker::ReplayBroker, routes, sse::SseSettings};
+use crate::{
+    publication::{IngestPublicationSettings, IngestPublisher},
+    replay_broker::ReplayBroker,
+    routes,
+    sse::SseSettings,
+};
 
 /// Shared application state — holds all registered providers.
 #[derive(Clone)]
@@ -122,6 +127,38 @@ pub fn create_app_with_ingest_sse_and_api_token(
     sse: SseSettings,
     api_token: Option<String>,
 ) -> Router {
+    create_app_with_ingest_sse_api_token_and_publication(
+        providers,
+        attachments,
+        audit,
+        ingest,
+        ingest_sources,
+        ingest_secrets,
+        sse,
+        api_token,
+        IngestPublicationSettings::default(),
+    )
+}
+
+/// Creates the application with explicit committed-ingest publication settings.
+///
+/// When an ingest store is configured, this constructor starts the one
+/// server-owned durable-commit scanner/publisher. It scans the store's
+/// publication outbox, resolves each record through the durable reader, and
+/// hands the exact messages to the single server broker; it never relies on the
+/// HTTP writer having observed the commit.
+#[allow(clippy::too_many_arguments)]
+pub fn create_app_with_ingest_sse_api_token_and_publication(
+    providers: Vec<Arc<dyn MessageProvider>>,
+    attachments: Arc<dyn AttachmentStore>,
+    audit: Arc<dyn AuditLog>,
+    ingest: Option<Arc<dyn IngestStore>>,
+    ingest_sources: impl IntoIterator<Item = String>,
+    ingest_secrets: BTreeMap<String, String>,
+    sse: SseSettings,
+    api_token: Option<String>,
+    publication: IngestPublicationSettings,
+) -> Router {
     let ingest_sources = ingest_sources.into_iter().collect();
     // A blank configuration value must never turn into a valid empty bearer token.
     let ingest_secrets = ingest_secrets
@@ -143,5 +180,16 @@ pub fn create_app_with_ingest_sse_and_api_token(
             .filter(|token| !token.trim().is_empty())
             .map(Arc::from),
     };
+    if let Some(store) = state.ingest.clone() {
+        let publisher = IngestPublisher::new(store, state.replay_broker.clone(), publication);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(publisher.run_forever());
+            }
+            Err(_) => {
+                tracing::warn!("ingest publisher not started: no Tokio runtime is active");
+            }
+        }
+    }
     routes::router(state)
 }

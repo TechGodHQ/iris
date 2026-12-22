@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod mcp;
+pub mod publication;
 pub mod routes;
 pub mod sse;
 
@@ -13,6 +14,7 @@ mod replay_broker;
 
 pub use app::{
     create_app, create_app_with_ingest, create_app_with_ingest_sse_and_api_token,
-    create_app_with_sse,
+    create_app_with_ingest_sse_api_token_and_publication, create_app_with_sse,
 };
+pub use publication::{IngestPublicationSettings, IngestPublisher};
 pub use sse::SseSettings;

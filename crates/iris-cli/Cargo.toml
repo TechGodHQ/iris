@@ -36,3 +36,4 @@ dirs = "6"
 tempfile = "3"
 uuid = { workspace = true }
 async-trait = { workspace = true }
+tower = { workspace = true }
