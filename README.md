@@ -258,6 +258,14 @@ message`. When `thread_id` names an existing email thread, Iris replies as
 before (`Re: ...`) and ignores `subject`. Other providers ignore `subject`
 because they have no subject concept.
 
+Supply the optional `html` body field to send an HTML alternative alongside
+the plain-text `body`. The email provider then sends `multipart/alternative`
+with the plain-text part first and the HTML part second; when attachments are
+present, that alternative is nested as the first part of the outer
+`multipart/mixed`. Omit `html` or send an empty value to keep the text-only
+shape. Providers without an HTML body concept ignore `html`, and it is not
+persisted in the returned message or the send audit.
+
 For the history and send-receipt boundary that applies to the current provider
 implementations, see [Message history and send receipts](#message-history-and-send-receipts).
 

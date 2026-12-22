@@ -45,6 +45,8 @@ fn generated_cli_discovers_and_routes_to_named_mock_instances() {
         "send-message",
         "--body",
         "to ops",
+        "--html",
+        "<p>to ops</p>",
         "--provider",
         &discovered_ops,
         "thread-1",

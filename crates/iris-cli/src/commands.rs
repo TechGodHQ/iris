@@ -179,6 +179,7 @@ async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     let outbound = OutboundMessage {
         body: args.body.clone(),
         subject: args.subject.clone(),
+        html: args.html.clone(),
         attachments,
     };
     let matching_providers: Vec<_> = args.provider.as_deref().map_or_else(
@@ -531,6 +532,8 @@ mod tests {
             "see attachments",
             "--subject",
             "Nightly fleet digest failed",
+            "--html",
+            "<p>Nightly fleet digest failed</p>",
             "--attach",
             "/tmp/a.png",
             "--attach",
@@ -545,6 +548,10 @@ mod tests {
         };
         assert_eq!(args.subject.as_deref(), Some("Nightly fleet digest failed"));
         assert_eq!(
+            args.html.as_deref(),
+            Some("<p>Nightly fleet digest failed</p>")
+        );
+        assert_eq!(
             args.attachments,
             Some(vec![
                 "/tmp/a.png".to_string(),
@@ -557,6 +564,10 @@ mod tests {
         assert_eq!(
             params["subject"],
             serde_json::json!("Nightly fleet digest failed")
+        );
+        assert_eq!(
+            params["html"],
+            serde_json::json!("<p>Nightly fleet digest failed</p>")
         );
         assert_eq!(
             params["attachments"],

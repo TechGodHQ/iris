@@ -381,6 +381,7 @@ impl EmailProvider {
         recipient: &str,
         subject: &str,
         body: &str,
+        html: Option<&str>,
         thread_id: Uuid,
         in_reply_to: Option<&str>,
         references: &[String],
@@ -393,30 +394,16 @@ impl EmailProvider {
         let to: Mailbox = recipient
             .parse()
             .map_err(|error| IrisError::Config(format!("invalid email recipient: {error}")))?;
-        let mut builder = SmtpMessage::builder().from(from).to(to).subject(subject);
-        if let Some(message_id) = in_reply_to {
-            builder = builder.in_reply_to(format_msgid(message_id));
-        }
-        if !references.is_empty() {
-            let joined = references
-                .iter()
-                .map(|r| format_msgid(r))
-                .collect::<Vec<_>>()
-                .join(" ");
-            builder = builder.references(joined);
-        }
-        // One MIME message: body plus every attachment. With no attachments
-        // this preserves the exact pre-existing text-only body shape.
-        let email = if attachments.is_empty() {
-            builder
-                .body(body.to_owned())
-                .map_err(|error| IrisError::Serialization(error.to_string()))?
-        } else {
-            let multipart = build_attachment_multipart(body, attachments)?;
-            builder
-                .multipart(multipart)
-                .map_err(|error| IrisError::Serialization(error.to_string()))?
-        };
+        let email = build_email_message(
+            from,
+            to,
+            subject,
+            body,
+            html,
+            in_reply_to,
+            references,
+            attachments,
+        )?;
         let credentials = Credentials::new(self.username.clone(), self.password.clone());
         let mailer = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.smtp_host)
             .map_err(|error| IrisError::Transport(error.to_string()))?
@@ -675,6 +662,7 @@ impl MessageProvider for EmailProvider {
                     parsed.email.as_ref(),
                     &subject,
                     message.body.as_str(),
+                    message.html.as_deref(),
                     uuid_for(format!("thread:{}", parsed.email).as_bytes()),
                     None,
                     &[],
@@ -689,6 +677,7 @@ impl MessageProvider for EmailProvider {
                     &reply_context.recipient,
                     &subject,
                     message.body.as_str(),
+                    message.html.as_deref(),
                     reply_context.thread_id,
                     reply_context.message_id.as_deref(),
                     &reply_context.references,
@@ -1174,17 +1163,74 @@ fn parse_address_list(input: &str) -> Vec<EmailAddress> {
         .collect()
 }
 
-/// Assemble one MIME `multipart/mixed` message body carrying the text body
-/// plus every attachment, in user-provided order.
+/// Assemble the outbound SMTP message from the raw send inputs.
 ///
-/// The text part comes first; each attachment follows as a `SinglePart` with
-/// its MIME type and filename. Attachment filenames that contain CR/LF are
+/// With no HTML body this preserves the exact pre-existing shapes: a single
+/// `text/plain` part, or `multipart/mixed` with the text part first when
+/// attachments are present. A non-empty HTML body adds a
+/// `multipart/alternative` (plain part first, HTML part second); with
+/// attachments that alternative is nested as the first part of
+/// `multipart/mixed`.
+#[allow(clippy::too_many_arguments)] // mirrors send_email's SMTP inputs
+fn build_email_message(
+    from: Mailbox,
+    to: Mailbox,
+    subject: &str,
+    body: &str,
+    html: Option<&str>,
+    in_reply_to: Option<&str>,
+    references: &[String],
+    attachments: &[iris_core::outbound::ResolvedAttachment],
+) -> Result<SmtpMessage> {
+    let mut builder = SmtpMessage::builder().from(from).to(to).subject(subject);
+    if let Some(message_id) = in_reply_to {
+        builder = builder.in_reply_to(format_msgid(message_id));
+    }
+    if !references.is_empty() {
+        let joined = references
+            .iter()
+            .map(|r| format_msgid(r))
+            .collect::<Vec<_>>()
+            .join(" ");
+        builder = builder.references(joined);
+    }
+    // An absent or whitespace-only HTML body keeps the text-only shape.
+    let html = html.filter(|value| !value.trim().is_empty());
+    let email = match (html, attachments.is_empty()) {
+        (None, true) => builder.body(body.to_owned()),
+        (None, false) => builder.multipart(build_attachment_multipart(body, None, attachments)?),
+        (Some(html), true) => builder.multipart(build_html_alternative(body, html)),
+        (Some(html), false) => {
+            builder.multipart(build_attachment_multipart(body, Some(html), attachments)?)
+        }
+    };
+    email.map_err(|error| IrisError::Serialization(error.to_string()))
+}
+
+/// One `multipart/alternative` body with the plain-text part first and the
+/// HTML part second.
+fn build_html_alternative(body: &str, html: &str) -> MultiPart {
+    MultiPart::alternative()
+        .singlepart(SinglePart::plain(body.to_owned()))
+        .singlepart(SinglePart::html(html.to_owned()))
+}
+
+/// Assemble one MIME `multipart/mixed` message body carrying the text (or
+/// text-plus-HTML alternative) body plus every attachment, in user-provided
+/// order.
+///
+/// The body comes first; each attachment follows as a `SinglePart` with its
+/// MIME type and filename. Attachment filenames that contain CR/LF are
 /// sanitized to prevent header injection.
 fn build_attachment_multipart(
     body: &str,
+    html: Option<&str>,
     attachments: &[iris_core::outbound::ResolvedAttachment],
 ) -> Result<MultiPart> {
-    let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(body.to_owned()));
+    let mut multipart = html.map_or_else(
+        || MultiPart::mixed().singlepart(SinglePart::plain(body.to_owned())),
+        |html| MultiPart::mixed().multipart(build_html_alternative(body, html)),
+    );
     for attachment in attachments {
         let content_type = ContentType::parse(&attachment.mime_type).map_err(|error| {
             IrisError::Config(format!(
@@ -1590,6 +1636,7 @@ mod tests {
         let message = OutboundMessage {
             body: "alert".to_owned(),
             subject: Some("Nightly fleet digest failed".to_owned()),
+            html: None,
             attachments: Vec::new(),
         };
         assert_eq!(new_email_subject(&message), "Nightly fleet digest failed");
@@ -1614,6 +1661,7 @@ mod tests {
         let message = OutboundMessage {
             body: "updated".to_owned(),
             subject: Some("A different subject".to_owned()),
+            html: None,
             attachments: Vec::new(),
         };
         // The reply branch derives its subject from the stored thread; the
@@ -1882,8 +1930,8 @@ mod tests {
             resolved("text/plain", Some("notes.txt"), b"secret notes"),
             resolved("image/png", Some("diagram.png"), &[1, 2, 3, 4]),
         ];
-        let multipart =
-            build_attachment_multipart("see attached", &attachments).expect("multipart builds");
+        let multipart = build_attachment_multipart("see attached", None, &attachments)
+            .expect("multipart builds");
 
         let text = String::from_utf8_lossy(&multipart.formatted()).to_string();
         assert!(
@@ -1913,7 +1961,7 @@ mod tests {
     #[test]
     fn multipart_rejects_unparseable_mime_type() {
         let attachments = vec![resolved("not a mime type;;;", Some("weird.bin"), b"bytes")];
-        let error = build_attachment_multipart("body", &attachments)
+        let error = build_attachment_multipart("body", None, &attachments)
             .expect_err("invalid MIME must fail before dispatch");
         assert!(
             error.to_string().contains("unparseable MIME"),
@@ -1928,7 +1976,8 @@ mod tests {
             Some("evil\r\nBcc: victim@example.com"),
             b"x",
         )];
-        let multipart = build_attachment_multipart("body", &attachments).expect("multipart builds");
+        let multipart =
+            build_attachment_multipart("body", None, &attachments).expect("multipart builds");
         let text = String::from_utf8_lossy(&multipart.formatted()).to_string();
         assert!(
             !text.contains("\r\nBcc:"),
@@ -1947,7 +1996,8 @@ mod tests {
             resolved("image/png", None, b"a"),
             resolved("application/x-unknown", Some("   "), b"b"),
         ];
-        let multipart = build_attachment_multipart("body", &attachments).expect("multipart builds");
+        let multipart =
+            build_attachment_multipart("body", None, &attachments).expect("multipart builds");
         let text = String::from_utf8_lossy(&multipart.formatted()).to_string();
         assert!(
             text.contains("attachment.png"),
@@ -1957,6 +2007,97 @@ mod tests {
             text.contains("attachment.bin"),
             "bin fallback missing: {text}"
         );
+    }
+
+    fn build_test_message(
+        body: &str,
+        html: Option<&str>,
+        attachments: &[ResolvedAttachment],
+    ) -> SmtpMessage {
+        build_email_message(
+            "sender@example.com".parse().unwrap(),
+            "recipient@example.com".parse().unwrap(),
+            "Status",
+            body,
+            html,
+            None,
+            &[],
+            attachments,
+        )
+        .expect("message builds")
+    }
+
+    #[test]
+    fn email_body_only_output_keeps_single_text_part() {
+        let email = build_test_message("plain body", None, &[]);
+        let text = String::from_utf8_lossy(&email.formatted()).to_string();
+        assert!(!text.contains("multipart/alternative"), "{text}");
+        assert!(!text.contains("multipart/mixed"), "{text}");
+        assert!(!text.contains("Content-Type: text/html"), "{text}");
+        assert!(
+            text.contains("Content-Transfer-Encoding: 7bit"),
+            "text-only shape changed: {text}"
+        );
+        assert!(text.contains("plain body"));
+    }
+
+    #[test]
+    fn email_empty_html_keeps_single_text_part() {
+        let email = build_test_message("plain body", Some("   "), &[]);
+        let text = String::from_utf8_lossy(&email.formatted()).to_string();
+        assert!(!text.contains("multipart/alternative"), "{text}");
+        assert!(!text.contains("multipart/mixed"), "{text}");
+        assert!(
+            text.contains("Content-Transfer-Encoding: 7bit"),
+            "must stay the text-only shape: {text}"
+        );
+        assert!(text.contains("plain body"));
+    }
+
+    #[test]
+    fn email_html_builds_multipart_alternative_plain_first() {
+        let email = build_test_message("plain body", Some("<p>rich body</p>"), &[]);
+        let text = String::from_utf8_lossy(&email.formatted()).to_string();
+        assert!(
+            text.contains("Content-Type: multipart/alternative"),
+            "must be multipart/alternative: {text}"
+        );
+        let plain_pos = text
+            .find("Content-Type: text/plain")
+            .expect("plain part missing");
+        let html_pos = text
+            .find("Content-Type: text/html")
+            .expect("html part missing");
+        assert!(plain_pos < html_pos, "plain part must come first: {text}");
+        assert!(text.contains("plain body"));
+        assert!(text.contains("<p>rich body</p>"));
+    }
+
+    #[test]
+    fn email_html_with_attachment_nests_alternative_first_in_mixed() {
+        let attachments = vec![resolved("text/plain", Some("notes.txt"), b"secret notes")];
+        let email = build_test_message("plain body", Some("<p>rich body</p>"), &attachments);
+        let text = String::from_utf8_lossy(&email.formatted()).to_string();
+        assert!(
+            text.contains("Content-Type: multipart/mixed"),
+            "outer must be multipart/mixed: {text}"
+        );
+        let alternative_pos = text
+            .find("multipart/alternative")
+            .expect("alternative part missing");
+        let attachment_pos = text.find("notes.txt").expect("attachment filename missing");
+        assert!(
+            alternative_pos < attachment_pos,
+            "alternative must precede the attachment: {text}"
+        );
+        let plain_pos = text
+            .find("Content-Type: text/plain")
+            .expect("plain part missing");
+        let html_pos = text
+            .find("Content-Type: text/html")
+            .expect("html part missing");
+        assert!(plain_pos < html_pos, "plain part must come first: {text}");
+        assert!(text.contains("secret notes"));
     }
 
     #[tokio::test]
@@ -1971,6 +2112,7 @@ mod tests {
         let message = OutboundMessage {
             body: "see attached".to_owned(),
             subject: Some("Files for review".to_owned()),
+            html: None,
             attachments: vec![iris_core::outbound::OutboundAttachment::Bytes {
                 mime_type: "text/plain".to_owned(),
                 filename: Some("notes.txt".to_owned()),

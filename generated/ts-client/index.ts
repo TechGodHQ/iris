@@ -78,11 +78,12 @@ export interface ListContactsParams {
 /** Result type declared as `Vec<Contact>`. */
 export type ListContactsResult = Array<Contact>;
 
-/** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. */
+/** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
 export interface SendMessageParams {
   thread_id: string;
   body: string;
   subject?: string;
+  html?: string;
   provider?: string;
   attachments?: Array<{ data_base64: string; filename?: string; mime_type: string } | { stored_id: string }>;
 }
@@ -165,7 +166,7 @@ export class IrisClient {
     });
   }
 
-  /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. */
+  /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
   async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
     const url = this.makeUrl("/messages/" + encodeURIComponent(String(params.thread_id)));
     return this.request(url, {
@@ -173,6 +174,7 @@ export class IrisClient {
       body: JSON.stringify({
         "body": params.body,
         "subject": params.subject,
+        "html": params.html,
         "provider": params.provider,
         "attachments": params.attachments,
       }),

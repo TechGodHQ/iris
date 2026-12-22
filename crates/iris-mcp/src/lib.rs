@@ -181,6 +181,7 @@ impl McpServer {
         let outbound = OutboundMessage {
             body: args.body,
             subject: args.subject,
+            html: args.html,
             attachments,
         };
         // An explicit configured instance is authoritative: callers discover it
@@ -395,6 +396,9 @@ struct SendMessageArgs {
     /// Optional subject for a new email thread; ignored by providers without a
     /// subject concept and by replies to an existing email thread.
     subject: Option<String>,
+    /// Optional HTML body for the email provider; ignored by providers without
+    /// an HTML body concept.
+    html: Option<String>,
     provider: Option<String>,
     #[serde(default)]
     attachments: Option<Value>,
@@ -654,6 +658,39 @@ mod tests {
             sends[0].subject.as_deref(),
             Some("Nightly fleet digest failed")
         );
+    }
+
+    #[tokio::test]
+    async fn send_message_tool_accepts_and_passes_html() {
+        let mock = std::sync::Arc::new(MockProvider::new());
+        let server = McpServer::new(
+            vec![mock.clone() as Arc<dyn MessageProvider>],
+            Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-mcp-html-test-audit",
+            )),
+        );
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": {
+                        "thread_id": "11111111-1111-1111-1111-111111111111",
+                        "body": "fleet digest failed",
+                        "html": "<p>fleet digest failed</p>",
+                        "provider": "mock"
+                    }
+                }
+            }))
+            .await;
+
+        assert_eq!(response["error"], Value::Null, "{response}");
+        assert_eq!(response["result"]["isError"], false);
+        let sends = mock.recorded_sends().expect("records readable");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].html.as_deref(), Some("<p>fleet digest failed</p>"));
     }
 
     #[tokio::test]
