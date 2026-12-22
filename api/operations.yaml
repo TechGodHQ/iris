@@ -63,7 +63,10 @@ operations:
       thread; percent-encode the address in the HTTP path (for example `%40`
       for `@`) and pass `subject` for the new email. Replies to an existing
       email thread keep the provider's existing `Re: ...` subject and ignore
-      `subject`. Providers without a subject concept ignore it.
+      `subject`. Providers without a subject concept ignore it. Pass `html`
+      to include an HTML alternative for the email provider; providers
+      without an HTML body concept ignore it, and the HTML body is never
+      persisted in the returned message or the send audit.
     method: POST
     path: /messages/{thread_id}
     read: false
@@ -85,6 +88,17 @@ operations:
           only when `thread_id` is a mailbox address; replies to an existing
           email thread ignore it, and providers without a subject concept
           ignore it. Omit it to keep the `Iris message` fallback subject.
+        type: string
+        required: false
+        location: body
+      - name: html
+        description: >-
+          Optional HTML body for the email provider. When non-empty, the
+          email provider sends `multipart/alternative` with the plain-text
+          `body` first and this HTML part second; with attachments the
+          alternative is nested as the first part of `multipart/mixed`.
+          Providers without an HTML body concept ignore it. The HTML body is
+          not persisted in the returned message or the send audit.
         type: string
         required: false
         location: body
