@@ -1013,7 +1013,7 @@ mod tests {
             .unwrap();
         let state = read_state(&store.state_path()).unwrap();
         assert_eq!(state.commits.len(), 1);
-        assert!(state.commits[0].messages.is_empty());
+        assert_eq!(state.commits[0].messages, Vec::new());
         assert_eq!(state.commits[0].archives.len(), 1);
         assert_eq!(state.commits[0].archives[0].source_id, "chat-7");
         let resolved = store
@@ -1021,6 +1021,6 @@ mod tests {
             .await
             .unwrap()
             .expect("archive-only commit resolves with no messages");
-        assert!(resolved.is_empty());
+        assert_eq!(resolved, Vec::new());
     }
 }
