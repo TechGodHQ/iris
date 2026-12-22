@@ -15,8 +15,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use iris_core::{
-    AuditEvent, Contact, IngestBatch, IngestMutation, IngestOutcome, IngestStore, IrisError,
-    Message, Result, Thread, compare_messages,
+    AuditEvent, Contact, IngestBatch, IngestMutation, IngestOutcome, IngestStore,
+    IngestedArchiveTransition, IngestedCommit, IngestedCommitMessage, IrisError, Message, Result,
+    Thread, compare_messages,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -44,6 +45,103 @@ impl LocalFsIngestStore {
 
     pub(crate) fn lock_path(&self) -> PathBuf {
         self.root.join("ingest-state.lock")
+    }
+
+    fn publication_path(&self) -> PathBuf {
+        self.root.join("ingest-publication.json")
+    }
+
+    /// Current durable commit generation represented by the snapshot.
+    pub(crate) fn current_generation_sync(&self) -> Result<u64> {
+        Ok(read_state(&self.state_path())?.generation)
+    }
+
+    /// Durable publication records newer than `after_generation`, oldest first.
+    pub(crate) fn commits_after_sync(&self, after_generation: u64) -> Result<Vec<IngestedCommit>> {
+        let state = read_state(&self.state_path())?;
+        Ok(state
+            .commits
+            .into_iter()
+            .filter(|commit| commit.commit_generation > after_generation)
+            .collect())
+    }
+
+    /// Resolve one commit's ordered messages from the same complete snapshot.
+    ///
+    /// `None` means the referenced commit or any of its normalized messages is
+    /// not yet visible; the publisher must not advance its checkpoint.
+    pub(crate) fn resolve_commit_sync(
+        &self,
+        commit: &IngestedCommit,
+    ) -> Result<Option<Vec<Message>>> {
+        let state = read_state(&self.state_path())?;
+        if state.generation < commit.commit_generation {
+            return Ok(None);
+        }
+        let Some(stored) = state
+            .commits
+            .iter()
+            .find(|stored| stored.commit_generation == commit.commit_generation)
+        else {
+            return Ok(None);
+        };
+        if stored != commit {
+            return Ok(None);
+        }
+        let mut messages = Vec::with_capacity(stored.messages.len());
+        for item in &stored.messages {
+            let Some(message) = state
+                .messages
+                .iter()
+                .find(|message| message.id == item.message_id)
+            else {
+                return Ok(None);
+            };
+            if message.thread_id != item.thread_id {
+                return Ok(None);
+            }
+            messages.push(message.clone());
+        }
+        Ok(Some(messages))
+    }
+
+    /// Persisted publisher checkpoint generation (`0` when none was written).
+    pub(crate) fn publication_checkpoint_sync(&self) -> Result<u64> {
+        read_publication_checkpoint(&self.publication_path())
+    }
+
+    /// Durably advance the publisher checkpoint under the state lock.
+    ///
+    /// The write is monotonic and refuses a generation beyond the durable
+    /// commit generation, so a torn or stale publisher can never claim to have
+    /// handed off work the store does not contain.
+    pub(crate) fn advance_publication_checkpoint_sync(&self, generation: u64) -> Result<()> {
+        fs::create_dir_all(&self.root)
+            .map_err(|error| IrisError::Storage(format!("create ingest root: {error}")))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())
+            .map_err(|error| IrisError::Storage(format!("open ingest lock: {error}")))?;
+        lock.lock_exclusive()
+            .map_err(|error| IrisError::Storage(format!("lock ingest state: {error}")))?;
+        let result = (|| {
+            let current = read_publication_checkpoint(&self.publication_path())?;
+            if generation <= current {
+                return Ok(());
+            }
+            let state = read_state(&self.state_path())?;
+            if generation > state.generation {
+                return Err(IrisError::Config(
+                    "publication checkpoint exceeds durable commit generation".into(),
+                ));
+            }
+            write_publication_checkpoint_atomically(&self.publication_path(), generation)
+        })();
+        let _ = lock.unlock();
+        result
     }
 
     fn apply_sync(&self, batch: IngestBatch) -> Result<IngestOutcome> {
@@ -75,10 +173,12 @@ impl LocalFsIngestStore {
         let result = (|| {
             let mut state = read_state(&self.state_path())?;
             let hash = batch.canonical_hash()?;
+            let source = batch.source.clone();
+            let replay_key = batch.replay_key.clone();
             if let Some(existing) = state
                 .replays
-                .get(&batch.source)
-                .and_then(|replays| replays.get(&batch.replay_key))
+                .get(&source)
+                .and_then(|replays| replays.get(&replay_key))
             {
                 return Ok(if existing.hash == hash {
                     IngestOutcome::AlreadyApplied {
@@ -89,19 +189,21 @@ impl LocalFsIngestStore {
                 });
             }
 
-            match apply_mutations(&mut state, batch.mutations) {
+            let (effect, manifest) = apply_mutations(&mut state, batch.mutations);
+            match effect {
                 BatchEffect::Applied => {}
                 BatchEffect::AlreadyPresent => {
                     // A distinct replay key re-delivered only immutable
                     // messages already stored (for example before archival).
                     // Retain replay evidence while leaving the generation,
-                    // cursor, audit and last_message_at untouched.
+                    // cursor, audit, last_message_at and publication outbox
+                    // untouched.
                     let committed_at = Utc::now();
                     state
                         .replays
-                        .entry(batch.source)
+                        .entry(source)
                         .or_default()
-                        .insert(batch.replay_key, ReplayRecord { hash, committed_at });
+                        .insert(replay_key, ReplayRecord { hash, committed_at });
                     write_state_atomically(&self.state_path(), &state)?;
                     return Ok(IngestOutcome::AlreadyPresent);
                 }
@@ -116,11 +218,27 @@ impl LocalFsIngestStore {
             if let Some(audit) = batch.audit {
                 state.audit.push(audit);
             }
-            state
-                .replays
-                .entry(batch.source)
-                .or_default()
-                .insert(batch.replay_key, ReplayRecord { hash, committed_at });
+            state.replays.entry(source.clone()).or_default().insert(
+                replay_key.clone(),
+                ReplayRecord {
+                    hash: hash.clone(),
+                    committed_at,
+                },
+            );
+            // The publication record shares the same atomic snapshot
+            // boundary as the normalized mutations, replay evidence and
+            // generation. A failed or conflicting batch never reaches here.
+            state.commits.push(IngestedCommit {
+                source,
+                replay_key,
+                canonical_hash: hash,
+                commit_generation: state.generation,
+                committed_at,
+                messages: manifest.messages,
+                contacts: manifest.contacts,
+                threads: manifest.threads,
+                archives: manifest.archives,
+            });
             write_state_atomically(&self.state_path(), &state)?;
             Ok(IngestOutcome::Applied { committed_at })
         })();
@@ -152,31 +270,51 @@ enum BatchEffect {
     MessageConflict,
 }
 
+/// Effective manifest of one applied batch, in accepted mutation order.
+#[derive(Debug, Default)]
+struct BatchManifest {
+    messages: Vec<IngestedCommitMessage>,
+    contacts: Vec<Uuid>,
+    threads: Vec<Uuid>,
+    archives: Vec<IngestedArchiveTransition>,
+}
+
 /// Apply one batch's mutations to the in-memory state.
 ///
 /// The caller persists the state only for [`BatchEffect::Applied`] and
 /// [`BatchEffect::AlreadyPresent`]; every other effect leaves durable state and
-/// replay evidence untouched.
-fn apply_mutations(state: &mut IngestState, mutations: Vec<IngestMutation>) -> BatchEffect {
+/// replay evidence untouched. The returned manifest records only effective
+/// writes, so a no-op occurrence never appears as a new live publication.
+fn apply_mutations(
+    state: &mut IngestState,
+    mutations: Vec<IngestMutation>,
+) -> (BatchEffect, BatchManifest) {
     let mut touched_threads = std::collections::BTreeSet::new();
     let mut effective_writes = false;
     let mut already_present = 0_usize;
+    let mut manifest = BatchManifest::default();
     for mutation in mutations {
         match mutation {
             IngestMutation::UpsertContact(contact) => {
+                manifest.contacts.push(contact.id);
                 state.contacts.insert(contact.id, contact);
                 effective_writes = true;
             }
             IngestMutation::UpsertThread(thread) => {
                 if archived_generation(state, &thread.source, &thread.source_id).is_some() {
-                    return BatchEffect::ArchivedThread;
+                    return (BatchEffect::ArchivedThread, manifest);
                 }
+                manifest.threads.push(thread.id);
                 touched_threads.insert(thread.id);
                 state.threads.insert(thread.id, thread);
                 effective_writes = true;
             }
             IngestMutation::ArchiveThread { source, source_id } => {
                 let commit_generation = state.generation.saturating_add(1);
+                manifest.archives.push(IngestedArchiveTransition {
+                    source: source.clone(),
+                    source_id: source_id.clone(),
+                });
                 state
                     .archived_threads
                     .entry(source.clone())
@@ -197,7 +335,7 @@ fn apply_mutations(state: &mut IngestState, mutations: Vec<IngestMutation>) -> B
                     // canonical payload is a no-op; any difference fails the
                     // whole transaction as a typed conflict.
                     if *existing != message {
-                        return BatchEffect::MessageConflict;
+                        return (BatchEffect::MessageConflict, manifest);
                     }
                     already_present += 1;
                     continue;
@@ -205,8 +343,12 @@ fn apply_mutations(state: &mut IngestState, mutations: Vec<IngestMutation>) -> B
                 if let Some(thread) = state.threads.get(&message.thread_id)
                     && archived_generation(state, &thread.source, &thread.source_id).is_some()
                 {
-                    return BatchEffect::ArchivedThread;
+                    return (BatchEffect::ArchivedThread, manifest);
                 }
+                manifest.messages.push(IngestedCommitMessage {
+                    message_id: message.id,
+                    thread_id: message.thread_id,
+                });
                 touched_threads.insert(message.thread_id);
                 state.messages.push(message);
                 effective_writes = true;
@@ -227,17 +369,22 @@ fn apply_mutations(state: &mut IngestState, mutations: Vec<IngestMutation>) -> B
             thread.last_message_at = newest;
         }
     }
-    if effective_writes || already_present == 0 {
+    let effect = if effective_writes || already_present == 0 {
         BatchEffect::Applied
     } else {
         BatchEffect::AlreadyPresent
-    }
+    };
+    (effect, manifest)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct IngestState {
     #[serde(default)]
     pub generation: u64,
+    /// Append-only durable publication outbox. Legacy snapshots load with an
+    /// empty outbox; its records are added only by a newly applied batch.
+    #[serde(default)]
+    pub commits: Vec<IngestedCommit>,
     #[serde(default)]
     pub contacts: BTreeMap<Uuid, Contact>,
     #[serde(default)]
@@ -291,6 +438,48 @@ struct ReplayRecord {
     committed_at: DateTime<Utc>,
 }
 
+/// Persisted server-publisher checkpoint.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PublicationCheckpoint {
+    #[serde(default)]
+    generation: u64,
+}
+
+fn read_publication_checkpoint(path: &Path) -> Result<u64> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let checkpoint: PublicationCheckpoint =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    IrisError::Storage(format!("decode publication checkpoint: {error}"))
+                })?;
+            Ok(checkpoint.generation)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(IrisError::Storage(format!(
+            "read publication checkpoint: {error}"
+        ))),
+    }
+}
+
+fn write_publication_checkpoint_atomically(path: &Path, generation: u64) -> Result<()> {
+    let bytes = serde_json::to_vec(&PublicationCheckpoint { generation })
+        .map_err(|error| IrisError::Serialization(error.to_string()))?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = File::create(&tmp)
+        .map_err(|error| IrisError::Storage(format!("create publication checkpoint: {error}")))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| IrisError::Storage(format!("sync publication checkpoint: {error}")))?;
+    fs::rename(&tmp, path)
+        .map_err(|error| IrisError::Storage(format!("commit publication checkpoint: {error}")))?;
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = File::open(parent)
+    {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
 pub fn read_state(path: &Path) -> Result<IngestState> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
@@ -327,8 +516,8 @@ fn write_state_atomically(path: &Path, state: &IngestState) -> Result<()> {
 mod tests {
     use chrono::TimeZone;
     use iris_core::{
-        AuditAction, Contact, IngestBatch, IngestCursor, IngestOutcome, IngestStore, Message,
-        MessageKind, Thread,
+        AuditAction, Contact, IngestBatch, IngestCursor, IngestOutcome, IngestStore,
+        IngestedInboxReader, Message, MessageKind, Thread,
     };
     use serde_json::json;
 
@@ -653,5 +842,185 @@ mod tests {
         let state = read_state(&store.state_path()).unwrap();
         assert_eq!(state.generation, 2);
         assert_eq!(state.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publication_record_is_atomic_with_accepted_batch_and_absent_from_noops() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        let stored = retained_message(MESSAGE_ID, "same body", 10);
+        let accepted = || {
+            telegram_batch(
+                "event-1",
+                vec![
+                    IngestMutation::UpsertThread(retained_thread("chat-7", 10)),
+                    IngestMutation::AppendMessage(stored.clone()),
+                    IngestMutation::UpsertContact(sender()),
+                ],
+            )
+        };
+        assert!(matches!(
+            store.apply_batch(accepted()).await.unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.commits.len(), 1);
+        let commit = &state.commits[0];
+        assert_eq!(commit.source, "telegram");
+        assert_eq!(commit.replay_key, "event-1");
+        assert_eq!(commit.commit_generation, 1);
+        assert_eq!(commit.messages.len(), 1);
+        assert_eq!(commit.messages[0].message_id, MESSAGE_ID);
+        assert_eq!(commit.messages[0].thread_id, THREAD_ID);
+        assert_eq!(commit.threads, vec![THREAD_ID]);
+        assert_eq!(commit.contacts, vec![sender().id]);
+        assert_eq!(commit.id(), commit.id(), "commit identity is deterministic");
+
+        // Exact replay: no second record and no generation change.
+        assert!(matches!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-1",
+                    vec![
+                        IngestMutation::UpsertThread(retained_thread("chat-7", 10)),
+                        IngestMutation::AppendMessage(stored.clone()),
+                        IngestMutation::UpsertContact(sender()),
+                    ],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::AlreadyApplied { .. }
+        ));
+        // AlreadyPresent no-op: no record.
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-2",
+                    vec![IngestMutation::AppendMessage(stored.clone())],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::AlreadyPresent
+        );
+        // Message conflict: no record.
+        assert_eq!(
+            store
+                .apply_batch(telegram_batch(
+                    "event-3",
+                    vec![IngestMutation::AppendMessage(retained_message(
+                        MESSAGE_ID,
+                        "changed body",
+                        10,
+                    ))],
+                ))
+                .await
+                .unwrap(),
+            IngestOutcome::MessageConflict
+        );
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.commits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn publication_scan_resolution_and_checkpoint_are_durable_and_monotonic() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        let first = retained_message(MESSAGE_ID, "first", 10);
+        let second = retained_message(
+            Uuid::from_u128(0x8821a977_06d5_55dc_aa44_a7688c515f4f),
+            "second",
+            20,
+        );
+        store
+            .apply_batch(telegram_batch(
+                "event-1",
+                vec![
+                    IngestMutation::UpsertThread(retained_thread("chat-7", 10)),
+                    IngestMutation::AppendMessage(first.clone()),
+                ],
+            ))
+            .await
+            .unwrap();
+        store
+            .apply_batch(telegram_batch(
+                "event-2",
+                vec![IngestMutation::AppendMessage(second.clone())],
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(store.current_commit_generation().await.unwrap(), 2);
+        let commits = store.ingested_commits_after(0).await.unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].commit_generation, 1);
+        assert_eq!(commits[1].commit_generation, 2);
+        assert_eq!(store.ingested_commits_after(1).await.unwrap().len(), 1);
+
+        let resolved = store
+            .resolve_ingested_commit(&commits[0])
+            .await
+            .unwrap()
+            .expect("first commit resolves");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, first.id);
+        assert_eq!(resolved[0].body, "first");
+        let resolved_second = store
+            .resolve_ingested_commit(&commits[1])
+            .await
+            .unwrap()
+            .expect("second commit resolves");
+        assert_eq!(resolved_second[0].id, second.id);
+
+        // A record from another store generation never resolves as this one.
+        let mut tampered = commits[0].clone();
+        tampered.canonical_hash = "different".into();
+        assert!(
+            store
+                .resolve_ingested_commit(&tampered)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(store.publication_checkpoint().await.unwrap(), 0);
+        store.advance_publication_checkpoint(1).await.unwrap();
+        assert_eq!(store.publication_checkpoint().await.unwrap(), 1);
+        // Monotonic: an older generation is a no-op, not a regression.
+        store.advance_publication_checkpoint(0).await.unwrap();
+        assert_eq!(store.publication_checkpoint().await.unwrap(), 1);
+        // A checkpoint beyond durable state is rejected.
+        assert!(store.advance_publication_checkpoint(9).await.is_err());
+        assert_eq!(store.publication_checkpoint().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn archive_only_batch_records_a_message_free_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = LocalFsIngestStore::new(temp.path());
+        store
+            .apply_batch(telegram_batch(
+                "event-1",
+                vec![
+                    IngestMutation::UpsertThread(retained_thread("chat-7", 10)),
+                    IngestMutation::ArchiveThread {
+                        source: "telegram".into(),
+                        source_id: "chat-7".into(),
+                    },
+                ],
+            ))
+            .await
+            .unwrap();
+        let state = read_state(&store.state_path()).unwrap();
+        assert_eq!(state.commits.len(), 1);
+        assert!(state.commits[0].messages.is_empty());
+        assert_eq!(state.commits[0].archives.len(), 1);
+        assert_eq!(state.commits[0].archives[0].source_id, "chat-7");
+        let resolved = store
+            .resolve_ingested_commit(&state.commits[0])
+            .await
+            .unwrap()
+            .expect("archive-only commit resolves with no messages");
+        assert!(resolved.is_empty());
     }
 }

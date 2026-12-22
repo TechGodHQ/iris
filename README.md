@@ -354,6 +354,30 @@ exactly-once delivery across expiry, restart, or a consumer losing its saved
 checkpoint. No event accepted while nobody is subscribed is promised as a
 replayable event.
 
+When the server has a configured ingest store, an unfiltered aggregate
+subscription also carries committed-ingest records written by any process that
+shares the durable store (HTTP, CLI or MCP). Such a subscription first receives
+a control record:
+
+```text
+event: control
+data: {"kind":"ready","registration_generation":N}
+```
+
+`registration_generation` is the durable commit generation observed while the
+live registration became active. The consumer then opens a `/v2` snapshot whose
+generation is at least `N`, drains buffered and later records, and deduplicates
+overlap by stable message ID. Committed-ingest history is the recovery
+authority; the broker remains bounded process memory. If the 256-record live
+handoff queue is exhausted before the consumer completes its snapshot, the
+server emits a terminal control record
+`{"kind":"inbox_live_buffer_overflow"}` before closing that subscription. A
+consumer that observes it, a stream close before snapshot reconciliation, or a
+snapshot-token expiry must repeat the subscribe-then-snapshot protocol from a
+new durable snapshot; it must not continue future-only. Durable commits are
+written by CLI/MCP writers too, so the HTTP ingest handler is never the sole
+publication path.
+
 ## Architecture
 
 ```

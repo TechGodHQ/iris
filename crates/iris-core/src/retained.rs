@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{Contact, Message, Result, Thread};
+use crate::{Contact, IngestedCommit, Message, Result, Thread};
 
 /// Wire schema version for the retained-history page envelope.
 pub const RETAINED_HISTORY_SCHEMA_VERSION: &str = "retained-history/v1";
@@ -184,6 +184,57 @@ pub enum RetainedQueryResult {
 pub trait IngestedInboxReader: std::fmt::Debug + Send + Sync {
     /// Open a snapshot or continue one, returning the requested typed page.
     async fn retained_page(&self, query: RetainedQuery) -> Result<RetainedQueryResult>;
+
+    /// Durable commit generation currently visible to readers.
+    ///
+    /// The server reads this after a live registration becomes active and
+    /// reports it as the `ready` control record's `registration_generation`.
+    /// A reader without durable publication authority fails rather than
+    /// fabricating generation zero.
+    async fn current_commit_generation(&self) -> Result<u64> {
+        Err(RetainedError::StoreUnavailable(
+            "reader does not expose a durable commit generation".to_owned(),
+        )
+        .into())
+    }
+
+    /// Durable publication records newer than `after_generation`, oldest
+    /// first. This is a scan of committed state, never an upstream call.
+    async fn ingested_commits_after(&self, _after_generation: u64) -> Result<Vec<IngestedCommit>> {
+        Err(RetainedError::StoreUnavailable(
+            "reader does not expose durable publication records".to_owned(),
+        )
+        .into())
+    }
+
+    /// Resolve one publication record to its ordered immutable messages.
+    ///
+    /// Returns `Ok(None)` when any referenced normalized record is not yet
+    /// visible in a complete durable snapshot; the publisher must then leave
+    /// its checkpoint unchanged and retry. It never infers visibility from an
+    /// observed storage write.
+    async fn resolve_ingested_commit(
+        &self,
+        _commit: &IngestedCommit,
+    ) -> Result<Option<Vec<Message>>> {
+        Ok(None)
+    }
+
+    /// Persisted server-publisher scan checkpoint generation.
+    async fn publication_checkpoint(&self) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Durably advance the server-publisher scan checkpoint.
+    ///
+    /// The checkpoint is monotonic and may never exceed the reader's durable
+    /// commit generation; an implementation must reject that regression.
+    async fn advance_publication_checkpoint(&self, _generation: u64) -> Result<()> {
+        Err(RetainedError::StoreUnavailable(
+            "reader does not persist a publication checkpoint".to_owned(),
+        )
+        .into())
+    }
 }
 
 /// Compare messages by the fixed ascending `(timestamp, message_id)` key.

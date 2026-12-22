@@ -17,11 +17,11 @@ use std::{
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
 use iris_core::{
-    AttachmentContentStatus, Contact, CoverageStatus, CoverageSummary, IngestedInboxReader,
-    IrisError, Message, RETAINED_HISTORY_SCHEMA_VERSION, RETAINED_ORDERING_VERSION, Result,
-    RetainedError, RetainedOperation, RetainedPage, RetainedQuery, RetainedQueryResult,
-    SnapshotMetadata, Thread, attachment_content_status, compare_contacts, compare_messages,
-    compare_threads, message_bounds,
+    AttachmentContentStatus, Contact, CoverageStatus, CoverageSummary, IngestedCommit,
+    IngestedInboxReader, IrisError, Message, RETAINED_HISTORY_SCHEMA_VERSION,
+    RETAINED_ORDERING_VERSION, Result, RetainedError, RetainedOperation, RetainedPage,
+    RetainedQuery, RetainedQueryResult, SnapshotMetadata, Thread, attachment_content_status,
+    compare_contacts, compare_messages, compare_threads, message_bounds,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -220,6 +220,29 @@ impl IngestedInboxReader for LocalFsIngestStore {
                 }
                 other => other,
             })
+    }
+
+    async fn current_commit_generation(&self) -> Result<u64> {
+        self.current_generation_sync()
+    }
+
+    async fn ingested_commits_after(&self, after_generation: u64) -> Result<Vec<IngestedCommit>> {
+        self.commits_after_sync(after_generation)
+    }
+
+    async fn resolve_ingested_commit(
+        &self,
+        commit: &IngestedCommit,
+    ) -> Result<Option<Vec<Message>>> {
+        self.resolve_commit_sync(commit)
+    }
+
+    async fn publication_checkpoint(&self) -> Result<u64> {
+        self.publication_checkpoint_sync()
+    }
+
+    async fn advance_publication_checkpoint(&self, generation: u64) -> Result<()> {
+        self.advance_publication_checkpoint_sync(generation)
     }
 }
 
