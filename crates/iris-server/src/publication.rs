@@ -142,8 +142,9 @@ mod tests {
 
     use chrono::{TimeZone, Utc};
     use iris_core::{
-        Contact, IngestBatch, IngestMutation, IngestStore, IngestedInboxReader, Message,
-        MessageKind, Thread,
+        IngestBatch, IngestMutation, IngestScope, IngestScopeRegistration, IngestScopeRegistry,
+        IngestStore, IngestedInboxReader, Message, MessageKind, Thread, ingested_contact,
+        ingested_message, ingested_thread,
     };
     use iris_storage::LocalFsIngestStore;
     use serde_json::json;
@@ -151,47 +152,63 @@ mod tests {
 
     use super::*;
 
+    fn scope() -> IngestScope {
+        IngestScope::new("alpha", "install-pub").unwrap()
+    }
+
+    fn registry() -> IngestScopeRegistry {
+        IngestScopeRegistry::new(
+            [IngestScopeRegistration {
+                scope: scope(),
+                registration_id: "reg-pub".into(),
+            }],
+            [],
+        )
+        .unwrap()
+    }
+
     fn thread() -> Thread {
-        Thread {
-            id: Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888),
-            source: "alpha".into(),
-            provider_instance: Some("alpha.primary".into()),
-            source_id: "chat-1".into(),
-            title: Some("chat-1".into()),
-            participants: vec![],
-            last_message_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
-            unread_count: None,
-            metadata: json!({}),
-        }
+        let thread = ingested_thread(
+            &scope(),
+            "chat-1",
+            Some("chat-1".into()),
+            vec![],
+            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            thread.id,
+            Uuid::from_u128(0x06b3e343_a556_5435_a963_062dd8a724fe)
+        );
+        thread
     }
 
     fn message() -> Message {
-        Message {
-            id: Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000),
-            thread_id: thread().id,
-            source: "alpha".into(),
-            source_id: "m-1".into(),
-            sender: Contact {
-                id: Uuid::from_u128(0x1234_5678_9abc_def0_1234_5678_9abc_def0),
-                source: "alpha".into(),
-                provider_instance: Some("alpha.primary".into()),
-                source_id: "actor-1".into(),
-                display_name: Some("actor".into()),
-                avatar_url: None,
-                metadata: json!({}),
-            },
-            kind: MessageKind::Text,
-            body: "hello".into(),
-            attachments: vec![],
-            timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
-            is_outbound: false,
-            metadata: json!({}),
-        }
+        let message = ingested_message(
+            &scope(),
+            "chat-1",
+            "m-1",
+            ingested_contact(&scope(), "actor-1", Some("actor".into()), None, json!({})).unwrap(),
+            MessageKind::Text,
+            "hello".into(),
+            vec![],
+            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+            false,
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            message.id,
+            Uuid::from_u128(0x8f600e55_8943_5ec7_8d71_8d469ea2c190)
+        );
+        message
     }
 
     fn batch() -> IngestBatch {
         IngestBatch {
             source: "alpha".into(),
+            installation_id: "install-pub".into(),
             replay_key: "event-1".into(),
             mutations: vec![
                 IngestMutation::UpsertThread(thread()),
@@ -214,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn unresolved_commit_does_not_advance_and_is_reoffered_when_resolvable() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+        let store = Arc::new(LocalFsIngestStore::new(temp.path(), registry()));
         store.apply_batch(batch()).await.unwrap();
         let publisher = publisher(store.clone());
 
@@ -241,7 +258,7 @@ mod tests {
     #[tokio::test]
     async fn matching_replay_and_already_present_do_not_republish() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Arc::new(LocalFsIngestStore::new(temp.path()));
+        let store = Arc::new(LocalFsIngestStore::new(temp.path(), registry()));
         store.apply_batch(batch()).await.unwrap();
         let publisher = publisher(store.clone());
         assert_eq!(publisher.publish_pending().await.unwrap(), 1);
@@ -251,6 +268,7 @@ mod tests {
         store.apply_batch(batch()).await.unwrap();
         let no_op = IngestBatch {
             source: "alpha".into(),
+            installation_id: "install-pub".into(),
             replay_key: "event-2".into(),
             mutations: vec![IngestMutation::AppendMessage(message())],
             cursor: None,

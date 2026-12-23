@@ -6,9 +6,15 @@
 
 use std::process::{Command, Output};
 
-const THREAD_ID: &str = "e19600b3-8000-570d-96c2-ee3759283b99";
-const MESSAGE_ONE: &str = "864b5d78-0657-5421-b7d7-562625c5b63a";
-const MESSAGE_TWO: &str = "8821a977-06d5-55dc-aa44-a7688c515f4f";
+const THREAD_ID: &str = "c2d20ef5-f2a2-5ea2-a2af-ca58c62e50a3";
+const CONTACT_ID: &str = "135f5dda-5074-5bc8-8def-31c6519e214e";
+const MESSAGE_ONE: &str = "f28c235d-ab0f-5074-8742-ffb2ebbd5be6";
+const MESSAGE_TWO: &str = "04ce79a8-1892-5511-86e2-a942c0a97ed2";
+const THREAD_SOURCE_ID: &str = "ingest/v1/thread/MjI6aXJpcy5pbmdlc3RlZC1pbmJveC92MTY6dGhyZWFkNTphbHBoYTIwOmluc3RhbGwtY2xpLXJldGFpbmVkNjpjaGF0LTc";
+const CONTACT_SOURCE_ID: &str = "ingest/v1/contact/MjI6aXJpcy5pbmdlc3RlZC1pbmJveC92MTc6Y29udGFjdDU6YWxwaGEyMDppbnN0YWxsLWNsaS1yZXRhaW5lZDg6YWN0b3ItNDI";
+const MESSAGE_ONE_SOURCE_ID: &str = "ingest/v1/message/MjI6aXJpcy5pbmdlc3RlZC1pbmJveC92MTc6bWVzc2FnZTU6YWxwaGEyMDppbnN0YWxsLWNsaS1yZXRhaW5lZDY6Y2hhdC03MzptLTE";
+const MESSAGE_TWO_SOURCE_ID: &str = "ingest/v1/message/MjI6aXJpcy5pbmdlc3RlZC1pbmJveC92MTc6bWVzc2FnZTU6YWxwaGEyMDppbnN0YWxsLWNsaS1yZXRhaW5lZDY6Y2hhdC03MzptLTI";
+const PROVIDER_INSTANCE: &str = "ingest/v1/MjI6aXJpcy5pbmdlc3RlZC1pbmJveC92MTE3OnByb3ZpZGVyLWluc3RhbmNlNTphbHBoYTIwOmluc3RhbGwtY2xpLXJldGFpbmVk";
 
 fn iris(temp: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_iris"))
@@ -21,22 +27,29 @@ fn iris(temp: &std::path::Path, args: &[&str]) -> Output {
         .expect("iris CLI process starts")
 }
 
+#[allow(clippy::too_many_lines)]
 fn batch_json() -> String {
     serde_json::json!({
         "source": "alpha",
+        "installation_id": "install-cli-retained",
         "replay_key": "event-1",
         "mutations": [
             {
                 "kind": "upsert_thread",
                 "id": THREAD_ID,
                 "source": "alpha",
-                "provider_instance": "alpha.primary",
-                "source_id": "chat-7",
+                "provider_instance": PROVIDER_INSTANCE,
+                "source_id": THREAD_SOURCE_ID,
                 "title": "chat-7",
                 "participants": [],
                 "last_message_at": "2026-09-29T00:00:02Z",
                 "unread_count": null,
-                "metadata": null
+                "metadata": {
+                    "schema_version": 1,
+                    "source": "alpha",
+                    "installation_id": "install-cli-retained",
+                    "session_id": "chat-7"
+                }
             },
             {
                 "kind": "append_message",
@@ -44,22 +57,34 @@ fn batch_json() -> String {
                     "id": MESSAGE_ONE,
                     "thread_id": THREAD_ID,
                     "source": "alpha",
-                    "source_id": "m-1",
+                    "source_id": MESSAGE_ONE_SOURCE_ID,
                     "sender": {
-                        "id": "57bf99da-9912-556e-9da8-042d8a8eb276",
+                        "id": CONTACT_ID,
                         "source": "alpha",
-                        "provider_instance": "alpha.primary",
-                        "source_id": "actor-42",
+                        "provider_instance": PROVIDER_INSTANCE,
+                        "source_id": CONTACT_SOURCE_ID,
                         "display_name": "Actor",
                         "avatar_url": null,
-                        "metadata": {}
+                        "metadata": {
+                            "schema_version": 1,
+                            "source": "alpha",
+                            "installation_id": "install-cli-retained",
+                            "actor_id": "actor-42"
+                        }
                     },
                     "kind": "text",
                     "body": "same body",
                     "attachments": [],
                     "timestamp": "2026-09-29T00:00:01Z",
                     "is_outbound": false,
-                    "metadata": {}
+                    "metadata": {
+                        "schema_version": 1,
+                        "source": "alpha",
+                        "installation_id": "install-cli-retained",
+                        "session_id": "chat-7",
+                        "occurrence_id": "m-1",
+                        "direction": "inbound"
+                    }
                 }
             },
             {
@@ -68,15 +93,20 @@ fn batch_json() -> String {
                     "id": MESSAGE_TWO,
                     "thread_id": THREAD_ID,
                     "source": "alpha",
-                    "source_id": "m-2",
+                    "source_id": MESSAGE_TWO_SOURCE_ID,
                     "sender": {
-                        "id": "57bf99da-9912-556e-9da8-042d8a8eb276",
+                        "id": CONTACT_ID,
                         "source": "alpha",
-                        "provider_instance": "alpha.primary",
-                        "source_id": "actor-42",
+                        "provider_instance": PROVIDER_INSTANCE,
+                        "source_id": CONTACT_SOURCE_ID,
                         "display_name": "Actor",
                         "avatar_url": null,
-                        "metadata": {}
+                        "metadata": {
+                            "schema_version": 1,
+                            "source": "alpha",
+                            "installation_id": "install-cli-retained",
+                            "actor_id": "actor-42"
+                        }
                     },
                     "kind": "text",
                     "body": "second",
@@ -89,7 +119,14 @@ fn batch_json() -> String {
                     }],
                     "timestamp": "2026-09-29T00:00:02Z",
                     "is_outbound": false,
-                    "metadata": {}
+                    "metadata": {
+                        "schema_version": 1,
+                        "source": "alpha",
+                        "installation_id": "install-cli-retained",
+                        "session_id": "chat-7",
+                        "occurrence_id": "m-2",
+                        "direction": "inbound"
+                    }
                 }
             }
         ],
@@ -104,7 +141,7 @@ fn retained_v2_pages_survive_independent_cli_processes_and_restart() {
     let temp = tempfile::tempdir().expect("temporary test directory");
     std::fs::write(
         temp.path().join("iris.toml"),
-        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"alpha-secret\"\n",
+        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"alpha-secret\"\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli-retained\"\nregistration_id = \"reg-cli-retained\"\n",
     )
     .expect("write ingest config");
 
@@ -184,7 +221,7 @@ fn retained_v2_cli_reports_unacquired_history_honestly() {
     let temp = tempfile::tempdir().expect("temporary test directory");
     std::fs::write(
         temp.path().join("iris.toml"),
-        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"alpha-secret\"\n",
+        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"alpha-secret\"\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli-retained\"\nregistration_id = \"reg-cli-retained\"\n",
     )
     .expect("write ingest config");
 

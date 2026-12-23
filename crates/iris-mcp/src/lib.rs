@@ -268,6 +268,7 @@ impl McpServer {
             .ingest
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("ingest service is not configured"))?;
+        store.scope_registration(&batch.scope())?;
         Ok(match store.apply_batch(batch).await? {
             IngestOutcome::Applied { committed_at } => {
                 json!({"outcome": "applied", "committed_at": committed_at})
@@ -900,46 +901,46 @@ mod tests {
         assert_eq!(tools["locations"]["send_message"]["subject"], "body");
     }
 
+    fn retained_scope() -> iris_core::IngestScope {
+        iris_core::IngestScope::new("alpha", "install-mcp").unwrap()
+    }
+
     fn retained_batch() -> IngestBatch {
-        let thread_id = uuid::Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
-        let contact = Contact {
-            id: uuid::Uuid::from_u128(0x57bf99da_9912_556e_9da8_042d8a8eb276),
-            source: "alpha".into(),
-            provider_instance: Some("alpha.primary".into()),
-            source_id: "actor-42".into(),
-            display_name: Some("Actor".into()),
-            avatar_url: None,
-            metadata: json!({}),
-        };
+        let scope = retained_scope();
+        let contact =
+            iris_core::ingested_contact(&scope, "actor-42", Some("Actor".into()), None, json!({}))
+                .unwrap();
+        let at = Utc.timestamp_opt(1_700_000_100, 0).unwrap();
+        let thread = iris_core::ingested_thread(
+            &scope,
+            "chat-7",
+            Some("chat-7".into()),
+            vec![],
+            at,
+            json!({}),
+        )
+        .unwrap();
+        let message = iris_core::ingested_message(
+            &scope,
+            "chat-7",
+            "m-1",
+            contact.clone(),
+            iris_core::MessageKind::Text,
+            "same body".into(),
+            vec![],
+            at,
+            false,
+            json!({}),
+        )
+        .unwrap();
         IngestBatch {
             source: "alpha".into(),
+            installation_id: "install-mcp".into(),
             replay_key: "event-1".into(),
             mutations: vec![
-                IngestMutation::UpsertContact(contact.clone()),
-                IngestMutation::UpsertThread(Thread {
-                    id: thread_id,
-                    source: "alpha".into(),
-                    provider_instance: Some("alpha.primary".into()),
-                    source_id: "chat-7".into(),
-                    title: Some("chat-7".into()),
-                    participants: vec![],
-                    last_message_at: Utc.timestamp_opt(1_700_000_100, 0).unwrap(),
-                    unread_count: None,
-                    metadata: json!({}),
-                }),
-                IngestMutation::AppendMessage(Message {
-                    id: uuid::Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a),
-                    thread_id,
-                    source: "alpha".into(),
-                    source_id: "m-1".into(),
-                    sender: contact,
-                    kind: iris_core::MessageKind::Text,
-                    body: "same body".into(),
-                    attachments: vec![],
-                    timestamp: Utc.timestamp_opt(1_700_000_100, 0).unwrap(),
-                    is_outbound: false,
-                    metadata: json!({}),
-                }),
+                IngestMutation::UpsertContact(contact),
+                IngestMutation::UpsertThread(thread),
+                IngestMutation::AppendMessage(message),
             ],
             cursor: None,
             audit: None,
@@ -956,14 +957,20 @@ mod tests {
     }
 
     fn retained_server(path: &std::path::Path) -> McpServer {
+        let registry = iris_core::IngestScopeRegistry::new(
+            [iris_core::IngestScopeRegistration {
+                scope: retained_scope(),
+                registration_id: "reg-mcp".into(),
+            }],
+            [],
+        )
+        .unwrap();
         McpServer::new(
             Vec::new(),
-            Arc::new(iris_audit::LocalFsAuditLog::new(
-                "/tmp/iris-mcp-retained-audit",
-            )),
+            Arc::new(iris_audit::LocalFsAuditLog::new(path.join("audit"))),
         )
         .with_ingest(
-            Arc::new(iris_storage::LocalFsIngestStore::new(path)),
+            Arc::new(iris_storage::LocalFsIngestStore::new(path, registry)),
             ["alpha".to_string()],
             ["alpha".to_string()],
         )
@@ -995,7 +1002,7 @@ mod tests {
                 "params": {
                     "name": "list_messages_v2",
                     "arguments": {
-                        "thread_id": "e19600b3-8000-570d-96c2-ee3759283b99",
+                        "thread_id": "c408c284-5739-52ee-a36b-c34f8dd889eb",
                         "limit": 1,
                     },
                 },
@@ -1019,7 +1026,7 @@ mod tests {
         let threads = tool_payload(&threads_response);
         assert_eq!(
             threads["items"][0]["id"],
-            "e19600b3-8000-570d-96c2-ee3759283b99"
+            "c408c284-5739-52ee-a36b-c34f8dd889eb"
         );
 
         let contacts_response = restarted
@@ -1031,7 +1038,7 @@ mod tests {
             }))
             .await;
         let contacts = tool_payload(&contacts_response);
-        assert_eq!(contacts["items"][0]["source_id"], "actor-42");
+        assert_eq!(contacts["items"][0]["metadata"]["actor_id"], "actor-42");
 
         let bad_cursor = restarted
             .handle_jsonrpc(json!({
@@ -1041,7 +1048,7 @@ mod tests {
                 "params": {
                     "name": "list_messages_v2",
                     "arguments": {
-                        "thread_id": "e19600b3-8000-570d-96c2-ee3759283b99",
+                        "thread_id": "c408c284-5739-52ee-a36b-c34f8dd889eb",
                         "cursor": "zzz",
                     },
                 },

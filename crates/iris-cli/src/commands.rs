@@ -113,11 +113,13 @@ type IngestConfiguration = (
     std::collections::BTreeMap<String, String>,
 );
 
-fn ingest_configuration(config: &IrisConfig) -> IngestConfiguration {
+fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfiguration> {
     let sources = config.ingest.sources.clone();
+    let secrets = config.resolved_ingest_secrets();
     if sources.is_empty() {
-        return (None, sources, config.resolved_ingest_secrets());
+        return Ok((None, sources, secrets));
     }
+    let registry = config.resolved_ingest_scopes()?;
     let ingest_dir = std::env::var("IRIS_INGEST_DIR").unwrap_or_else(|_| {
         let mut path =
             dirs::data_local_dir().unwrap_or_else(|| std::path::PathBuf::from("./.iris"));
@@ -125,13 +127,13 @@ fn ingest_configuration(config: &IrisConfig) -> IngestConfiguration {
         path.push("ingest");
         path.to_string_lossy().into_owned()
     });
-    (
+    Ok((
         Some(std::sync::Arc::new(iris_storage::LocalFsIngestStore::new(
-            ingest_dir,
+            ingest_dir, registry,
         ))),
         sources,
-        config.resolved_ingest_secrets(),
-    )
+        secrets,
+    ))
 }
 
 async fn list_threads(args: generated::ListThreadsArgs) -> anyhow::Result<()> {
@@ -179,7 +181,7 @@ async fn list_contacts(args: generated::ListContactsArgs) -> anyhow::Result<()> 
 
 fn retained_service() -> anyhow::Result<RetainedQueryService> {
     let config = load_default_config()?;
-    let (store, _, _) = ingest_configuration(&config);
+    let (store, _, _) = ingest_configuration(&config)?;
     let Some(store) = store else {
         return Err(
             iris_core::IrisError::Retained(RetainedError::StoreUnavailable(
@@ -303,7 +305,7 @@ async fn audit_query(args: generated::AuditQueryArgs) -> anyhow::Result<()> {
 
 async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     let config = load_default_config()?;
-    let (store, sources, secrets) = ingest_configuration(&config);
+    let (store, sources, secrets) = ingest_configuration(&config)?;
     let Some(store) = store else {
         anyhow::bail!("ingest service is not configured");
     };
@@ -317,6 +319,7 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     if !secrets.contains_key(&batch.source) {
         anyhow::bail!("ingest source secret is not configured: {}", batch.source);
     }
+    store.scope_registration(&batch.scope())?;
     let outcome = match store.apply_batch(batch).await? {
         IngestOutcome::Applied { committed_at } => {
             serde_json::json!({"outcome": "applied", "committed_at": committed_at})
@@ -462,7 +465,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         None => load_default_config()?,
     };
-    let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config);
+    let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config)?;
     let app = iris_server::create_app_with_ingest_sse_api_token_and_cors(
         providers.clone(),
         store,

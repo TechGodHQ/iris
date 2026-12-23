@@ -9,27 +9,23 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Utc};
-use fs2::FileExt;
 use iris_core::{
-    AttachmentContentStatus, Contact, CoverageStatus, CoverageSummary, IngestedCommit,
-    IngestedInboxReader, IrisError, Message, RETAINED_HISTORY_SCHEMA_VERSION,
-    RETAINED_ORDERING_VERSION, Result, RetainedError, RetainedOperation, RetainedPage,
-    RetainedQuery, RetainedQueryResult, SnapshotMetadata, Thread, attachment_content_status,
-    compare_contacts, compare_messages, compare_threads, message_bounds,
+    AttachmentContentStatus, Contact, CoverageStatus, CoverageSummary, IngestScope,
+    IngestedArchiveState, IngestedCommit, IngestedInboxReader, IngestedInboxSnapshot, IrisError,
+    Message, RETAINED_HISTORY_SCHEMA_VERSION, RETAINED_ORDERING_VERSION, Result, RetainedError,
+    RetainedOperation, RetainedPage, RetainedQuery, RetainedQueryResult, SnapshotMetadata, Thread,
+    attachment_content_status, compare_contacts, compare_messages, compare_threads, message_bounds,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    LocalFsIngestStore,
-    ingest::{archived_generation, read_state},
-};
+use crate::{LocalFsIngestStore, ingest::archived_generation};
 
 /// Maximum number of active retained snapshot records per backend.
 const SNAPSHOT_CAPACITY: usize = 1_024;
@@ -89,6 +85,69 @@ impl LocalFsIngestStore {
         self.root().join("retained-snapshots.json")
     }
 
+    fn snapshot_sync(&self) -> Result<IngestedInboxSnapshot> {
+        let state = self.read_state_sync()?;
+        let mut contacts: Vec<Contact> = state.contacts.values().cloned().collect();
+        contacts.sort_by(compare_contacts);
+        let mut threads: Vec<Thread> = state.threads.values().cloned().collect();
+        for thread in &mut threads {
+            if let Some(scope) = thread_scope(thread)
+                && let Some(generation) = archived_generation(&state, &scope, thread.id)
+            {
+                mark_thread_archived(&mut thread.metadata, generation);
+            }
+        }
+        threads.sort_by(compare_threads);
+        let mut messages = state.messages.clone();
+        messages.sort_by(compare_messages);
+        let mut archived = Vec::new();
+        for (source, scopes) in &state.archived_threads {
+            for (installation_id, threads) in scopes {
+                for (thread_key, archived_flag) in threads {
+                    if !archived_flag {
+                        continue;
+                    }
+                    let Ok(thread_id) = Uuid::parse_str(thread_key) else {
+                        continue;
+                    };
+                    let Some(thread) = state.threads.get(&thread_id) else {
+                        continue;
+                    };
+                    let session_id = thread
+                        .metadata
+                        .get("session_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let scope = IngestScope {
+                        source: source.clone(),
+                        installation_id: installation_id.clone(),
+                    };
+                    archived.push(IngestedArchiveState {
+                        commit_generation: archived_generation(&state, &scope, thread_id)
+                            .unwrap_or(0),
+                        scope,
+                        thread_id,
+                        session_id,
+                    });
+                }
+            }
+        }
+        archived.sort_by(|left, right| {
+            left.scope
+                .cmp(&right.scope)
+                .then_with(|| left.thread_id.cmp(&right.thread_id))
+        });
+        Ok(IngestedInboxSnapshot {
+            commit_generation: state.generation,
+            contacts,
+            threads,
+            messages,
+            archived,
+            commits: state.commits,
+        })
+    }
+
     fn retained_page_sync(
         &self,
         query: &RetainedQuery,
@@ -120,7 +179,7 @@ impl LocalFsIngestStore {
         &self,
         query: &RetainedQuery,
     ) -> std::result::Result<RetainedQueryResult, IrisError> {
-        let state = read_state(&self.state_path())?;
+        let state = self.read_state_locked()?;
         let now = Utc::now();
         let backend_id = backend_id(self.root());
         let (operation, thread_id, items, coverage) = snapshot_content(&state, query.operation)?;
@@ -192,23 +251,6 @@ impl LocalFsIngestStore {
     }
 }
 
-impl LocalFsIngestStore {
-    fn lock_exclusive(&self) -> Result<File> {
-        fs::create_dir_all(self.root())
-            .map_err(|error| IrisError::Storage(format!("create ingest root: {error}")))?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.lock_path())
-            .map_err(|error| IrisError::Storage(format!("open ingest lock: {error}")))?;
-        lock.lock_exclusive()
-            .map_err(|error| IrisError::Storage(format!("lock ingest state: {error}")))?;
-        Ok(lock)
-    }
-}
-
 #[async_trait::async_trait]
 impl IngestedInboxReader for LocalFsIngestStore {
     async fn retained_page(&self, query: RetainedQuery) -> Result<RetainedQueryResult> {
@@ -220,6 +262,10 @@ impl IngestedInboxReader for LocalFsIngestStore {
                 }
                 other => other,
             })
+    }
+
+    async fn ingested_snapshot(&self) -> Result<IngestedInboxSnapshot> {
+        self.snapshot_sync()
     }
 
     async fn current_commit_generation(&self) -> Result<u64> {
@@ -289,8 +335,8 @@ fn snapshot_content(
         RetainedOperation::Threads => {
             let mut items: Vec<Thread> = state.threads.values().cloned().collect();
             for thread in &mut items {
-                if let Some(generation) =
-                    archived_generation(state, &thread.source, &thread.source_id)
+                if let Some(scope) = thread_scope(thread)
+                    && let Some(generation) = archived_generation(state, &scope, thread.id)
                 {
                     mark_thread_archived(&mut thread.metadata, generation);
                 }
@@ -371,6 +417,16 @@ fn coverage_summary(
         attachment_content,
         reason: (status != CoverageStatus::Complete).then(|| reason.to_owned()),
     }
+}
+
+/// Recover the installation scope recorded in one v1/migrated thread metadata.
+fn thread_scope(thread: &Thread) -> Option<IngestScope> {
+    let metadata = thread.metadata.as_object()?;
+    let installation_id = metadata.get("installation_id")?.as_str()?;
+    Some(IngestScope {
+        source: thread.source.clone(),
+        installation_id: installation_id.to_owned(),
+    })
 }
 
 /// Expose archive state and its commit generation in the normalized metadata
@@ -516,59 +572,94 @@ mod tests {
 
     use super::*;
 
-    const THREAD_A: Uuid = Uuid::from_u128(0xe19600b3_8000_570d_96c2_ee3759283b99);
-    const THREAD_B: Uuid = Uuid::from_u128(0xcc5e8d2c_008e_5db0_80df_1defa7bb61b0);
-    const MESSAGE_A1: Uuid = Uuid::from_u128(0x864b5d78_0657_5421_b7d7_562625c5b63a);
-    const MESSAGE_B1: Uuid = Uuid::from_u128(0xcf39a3b4_9863_5df8_aa28_820a91a51f78);
-    const MESSAGE_A2: Uuid = Uuid::from_u128(0x8821a977_06d5_55dc_aa44_a7688c515f4f);
-    const CONTACT_A: Uuid = Uuid::from_u128(0x57bf99da_9912_556e_9da8_042d8a8eb276);
-    const CONTACT_B: Uuid = Uuid::from_u128(0xf753ea7f_689b_5ea9_94d4_35de247340ea);
+    const THREAD_A: Uuid = Uuid::from_u128(0xa6bb9785_5868_5f08_a91e_3dd3a73af153);
+    const THREAD_B: Uuid = Uuid::from_u128(0x6e6d4fea_8ca2_5eb1_8877_f07a29c1fa45);
+    const MESSAGE_A1: Uuid = Uuid::from_u128(0x6c814ba7_998f_5988_96d7_08aacf9c7370);
+    const MESSAGE_B1: Uuid = Uuid::from_u128(0xe5db7b7d_65ec_5014_97c6_3bab1535e00e);
+    const MESSAGE_A2: Uuid = Uuid::from_u128(0x15329add_3fd6_5ed0_8642_2b6e95e8ae99);
+    const MESSAGE_A3: Uuid = Uuid::from_u128(0x4386745d_3e64_5a4f_a30b_07fe388153ff);
+    const CONTACT_A: Uuid = Uuid::from_u128(0x1d1f6b2d_5e25_5d52_93c9_27881eb3e839);
+    const CONTACT_B: Uuid = Uuid::from_u128(0x841f4899_caeb_5455_a804_dfd4a189a612);
+
+    fn scope() -> IngestScope {
+        IngestScope::new("telegram", "install-a").unwrap()
+    }
+
+    fn registry() -> iris_core::IngestScopeRegistry {
+        iris_core::IngestScopeRegistry::new(
+            [iris_core::IngestScopeRegistration {
+                scope: scope(),
+                registration_id: "reg-a".into(),
+            }],
+            [],
+        )
+        .unwrap()
+    }
+
+    fn store(temp: &tempfile::TempDir) -> LocalFsIngestStore {
+        LocalFsIngestStore::new(temp.path(), registry())
+    }
 
     fn contact(id: Uuid, source_id: &str) -> Contact {
-        Contact {
-            id,
-            source: "telegram".into(),
-            provider_instance: Some("telegram.primary".into()),
-            source_id: source_id.into(),
-            display_name: Some(source_id.into()),
-            avatar_url: None,
-            metadata: json!({}),
-        }
+        let contact = iris_core::ingested_contact(
+            &scope(),
+            source_id,
+            Some(source_id.into()),
+            None,
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(contact.id, id);
+        contact
     }
 
     fn thread(id: Uuid, source_id: &str, seconds: i64) -> Thread {
-        Thread {
-            id,
-            source: "telegram".into(),
-            provider_instance: Some("telegram.primary".into()),
-            source_id: source_id.into(),
-            title: Some(source_id.into()),
-            participants: vec![],
-            last_message_at: Utc.timestamp_opt(seconds, 0).unwrap(),
-            unread_count: None,
-            metadata: json!({}),
-        }
+        let thread = iris_core::ingested_thread(
+            &scope(),
+            source_id,
+            Some(source_id.into()),
+            vec![],
+            Utc.timestamp_opt(seconds, 0).unwrap(),
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(thread.id, id);
+        thread
     }
 
     fn message(id: Uuid, thread_id: Uuid, text: &str, seconds: i64) -> Message {
-        Message {
-            id,
-            thread_id,
-            source: "telegram".into(),
-            source_id: id.to_string(),
-            sender: contact(CONTACT_A, "actor-42"),
-            kind: MessageKind::Text,
-            body: text.into(),
-            attachments: vec![],
-            timestamp: Utc.timestamp_opt(seconds, 0).unwrap(),
-            is_outbound: false,
-            metadata: json!({}),
-        }
+        let (session_id, occurrence_id) = match id {
+            MESSAGE_A1 => ("chat-7", "m-a1"),
+            MESSAGE_A2 => ("chat-7", "m-a2"),
+            MESSAGE_A3 => ("chat-7", "m-a3"),
+            MESSAGE_B1 => ("chat-8", "m-b1"),
+            other => panic!("no synthetic occurrence for {other}"),
+        };
+        assert_eq!(
+            iris_core::ingested_thread_id(&scope(), session_id),
+            thread_id
+        );
+        let message = iris_core::ingested_message(
+            &scope(),
+            session_id,
+            occurrence_id,
+            contact(CONTACT_A, "actor-42"),
+            MessageKind::Text,
+            text.into(),
+            vec![],
+            Utc.timestamp_opt(seconds, 0).unwrap(),
+            false,
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(message.id, id);
+        message
     }
 
     fn batch(replay_key: &str, mutations: Vec<IngestMutation>) -> IngestBatch {
         IngestBatch {
             source: "telegram".into(),
+            installation_id: "install-a".into(),
             replay_key: replay_key.into(),
             mutations,
             cursor: None,
@@ -621,11 +712,11 @@ mod tests {
     #[tokio::test]
     async fn independent_store_reads_exact_committed_values() {
         let temp = tempfile::tempdir().unwrap();
-        let writer = LocalFsIngestStore::new(temp.path());
+        let writer = store(&temp);
         seed(&writer).await;
         drop(writer);
 
-        let reader = LocalFsIngestStore::new(temp.path());
+        let reader = store(&temp);
         let page = page_messages(
             reader
                 .retained_page(query(
@@ -680,7 +771,7 @@ mod tests {
     #[tokio::test]
     async fn pagination_is_mutation_stable_and_binding_checked() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         let first = batch(
             "event-1",
             vec![
@@ -707,7 +798,7 @@ mod tests {
         let second = batch(
             "event-2",
             vec![IngestMutation::AppendMessage(message(
-                MESSAGE_B1, THREAD_A, "three", 30,
+                MESSAGE_A3, THREAD_A, "three", 30,
             ))],
         );
         store.apply_batch(second).await.unwrap();
@@ -774,7 +865,7 @@ mod tests {
     #[tokio::test]
     async fn expired_and_malformed_cursors_are_explicit() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         let mutations = vec![
             IngestMutation::UpsertThread(thread(THREAD_A, "chat-7", 10)),
             IngestMutation::AppendMessage(message(MESSAGE_A1, THREAD_A, "one", 10)),
@@ -860,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn empty_store_is_not_acquired_and_missing_thread_is_explicit() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         let threads = page_threads(
             store
                 .retained_page(query(RetainedOperation::Threads, 50, None))
@@ -892,7 +983,7 @@ mod tests {
     #[tokio::test]
     async fn replay_does_not_advance_generation() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         let mutations = vec![IngestMutation::UpsertThread(thread(THREAD_A, "chat-7", 10))];
         let original = batch("event-1", mutations.clone());
         store.apply_batch(original.clone()).await.unwrap();
@@ -957,13 +1048,14 @@ mod tests {
     #[tokio::test]
     async fn archived_thread_exposes_metadata_and_remains_readable() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         seed(&store).await;
         let archive = batch(
             "event-2",
             vec![IngestMutation::ArchiveThread {
                 source: "telegram".into(),
-                source_id: "chat-7".into(),
+                installation_id: "install-a".into(),
+                session_id: "chat-7".into(),
             }],
         );
         assert!(matches!(
@@ -1010,7 +1102,7 @@ mod tests {
     #[tokio::test]
     async fn attachment_content_coverage_tracks_the_returned_page() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         let mut with_attachment = message(MESSAGE_A2, THREAD_A, "attached", 20);
         with_attachment.attachments.push(Attachment {
             id: Uuid::from_u128(5),
@@ -1077,7 +1169,7 @@ mod tests {
     #[tokio::test]
     async fn thread_upsert_cannot_regress_last_message_at() {
         let temp = tempfile::tempdir().unwrap();
-        let store = LocalFsIngestStore::new(temp.path());
+        let store = store(&temp);
         store
             .apply_batch(batch(
                 "event-1",

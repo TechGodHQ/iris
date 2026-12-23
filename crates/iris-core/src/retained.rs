@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::{Contact, IngestedCommit, Message, Result, Thread};
+use crate::{Contact, IngestScope, IngestedCommit, Message, Result, Thread};
 
 /// Wire schema version for the retained-history page envelope.
 pub const RETAINED_HISTORY_SCHEMA_VERSION: &str = "retained-history/v1";
@@ -176,6 +176,40 @@ pub enum RetainedQueryResult {
     Contacts(RetainedPage<Contact>),
 }
 
+/// One durable archive state visible in an inbox snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestedArchiveState {
+    /// Exact installation scope of the archived thread.
+    pub scope: IngestScope,
+    /// Canonical opaque thread identity.
+    pub thread_id: Uuid,
+    /// Raw source conversation/session identifier.
+    pub session_id: String,
+    /// Commit generation that recorded the archive transition.
+    pub commit_generation: u64,
+}
+
+/// One complete durable inbox snapshot at a stable commit generation.
+///
+/// Values are the normalized public models; ordering follows the fixed
+/// retained comparators. `commits` is the durable publication outbox visible at
+/// the same generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestedInboxSnapshot {
+    /// Durable commit generation represented by this snapshot.
+    pub commit_generation: u64,
+    /// Normalized contacts, ascending `(display_name, source, source_id, id)`.
+    pub contacts: Vec<Contact>,
+    /// Normalized threads, descending `(last_message_at, source, id)`.
+    pub threads: Vec<Thread>,
+    /// Normalized messages, ascending `(timestamp, id)`.
+    pub messages: Vec<Message>,
+    /// Explicit archive state for archived threads.
+    pub archived: Vec<IngestedArchiveState>,
+    /// Durable publication records visible at this generation.
+    pub commits: Vec<IngestedCommit>,
+}
+
 /// Durable retained-history reader seam implemented beside the ingest writer.
 ///
 /// The reader returns one immutable committed snapshot per page sequence and
@@ -184,6 +218,18 @@ pub enum RetainedQueryResult {
 pub trait IngestedInboxReader: std::fmt::Debug + Send + Sync {
     /// Open a snapshot or continue one, returning the requested typed page.
     async fn retained_page(&self, query: RetainedQuery) -> Result<RetainedQueryResult>;
+
+    /// Return one complete durable snapshot at the current commit generation.
+    ///
+    /// This is the typed snapshot contract used by readers that need the whole
+    /// normalized state (including archive metadata and durable change
+    /// records) rather than a single page.
+    async fn ingested_snapshot(&self) -> Result<IngestedInboxSnapshot> {
+        Err(RetainedError::StoreUnavailable(
+            "reader does not expose a complete inbox snapshot".to_owned(),
+        )
+        .into())
+    }
 
     /// Durable commit generation currently visible to readers.
     ///

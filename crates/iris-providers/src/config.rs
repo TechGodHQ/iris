@@ -15,9 +15,9 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use iris_core::{
-    AttachmentStore, AuditEntry, AuditEvent, AuditFilter, AuditLog, Contact, Message,
-    MessageProvider, MessageStream, OutboundMessage, RealtimeStatus, RecordOutcome,
-    Result as IrisResult, Thread,
+    AttachmentStore, AuditEntry, AuditEvent, AuditFilter, AuditLog, Contact, IngestScope,
+    IngestScopeRegistration, IngestScopeRegistry, Message, MessageProvider, MessageStream,
+    OutboundMessage, RealtimeStatus, RecordOutcome, Result as IrisResult, Thread,
 };
 use serde::Deserialize;
 
@@ -52,6 +52,35 @@ pub struct IngestConfig {
     /// Per-source bearer secrets.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretValue>,
+    /// Declared source-installation scopes and their trusted registrations.
+    #[serde(default)]
+    pub scopes: Vec<IngestScopeConfig>,
+    /// Explicit legacy source-to-installation mapping used only to migrate
+    /// pre-v1 `LocalFs` state.
+    #[serde(default)]
+    pub legacy: Vec<LegacyIngestMapping>,
+}
+
+/// One configured ingest scope.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IngestScopeConfig {
+    /// Source namespace.
+    pub source: String,
+    /// Stable source-installation identifier.
+    pub installation_id: String,
+    /// Opaque, operator-generated binding for this logical installation.
+    pub registration_id: String,
+}
+
+/// One explicit legacy source-to-installation migration mapping.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyIngestMapping {
+    /// Pre-v1 source namespace present in durable state.
+    pub source: String,
+    /// Declared installation identity that source migrates to.
+    pub installation_id: String,
 }
 
 impl Default for IngestConfig {
@@ -59,6 +88,8 @@ impl Default for IngestConfig {
         Self {
             sources: default_ingest_sources(),
             secrets: BTreeMap::new(),
+            scopes: Vec::new(),
+            legacy: Vec::new(),
         }
     }
 }
@@ -276,6 +307,42 @@ impl IrisConfig {
             })
             .filter(|(_, secret)| !secret.trim().is_empty())
             .collect()
+    }
+
+    /// Resolve and validate the installation-scope registry.
+    ///
+    /// The registry never infers an installation ID and never loads state; it
+    /// only validates the operator-declared scopes, their trusted registration
+    /// bindings, and the explicit legacy migration mapping.
+    ///
+    /// # Errors
+    /// Returns an error for blank identifiers, duplicate scopes, one
+    /// registration ID shared by different scopes, an ambiguous legacy source
+    /// target, or a legacy mapping to an undeclared scope.
+    pub fn resolved_ingest_scopes(&self) -> anyhow::Result<IngestScopeRegistry> {
+        let registrations = self
+            .ingest
+            .scopes
+            .iter()
+            .map(|entry| {
+                Ok(IngestScopeRegistration {
+                    scope: IngestScope::new(entry.source.clone(), entry.installation_id.clone())?,
+                    registration_id: entry.registration_id.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, iris_core::IrisError>>()?;
+        let legacy = self
+            .ingest
+            .legacy
+            .iter()
+            .map(|entry| {
+                Ok((
+                    entry.source.clone(),
+                    IngestScope::new(entry.source.clone(), entry.installation_id.clone())?,
+                ))
+            })
+            .collect::<Result<Vec<_>, iris_core::IrisError>>()?;
+        Ok(IngestScopeRegistry::new(registrations, legacy)?)
     }
 }
 
@@ -696,6 +763,109 @@ beta = "beta-secret"
         assert_eq!(config.ingest.sources, ["alpha", "beta"]);
         assert_eq!(config.resolved_ingest_secrets().len(), 2);
         assert_eq!(IrisConfig::default().ingest.sources, ["herdr"]);
+        assert_eq!(
+            IrisConfig::default().ingest.scopes,
+            [] as [IngestScopeConfig; 0]
+        );
+        assert!(
+            IrisConfig::default()
+                .resolved_ingest_scopes()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ingest_scopes_resolve_with_an_explicit_legacy_mapping() {
+        let config = IrisConfig::from_toml(
+            r#"
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-a"
+registration_id = "reg-a"
+
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-b"
+registration_id = "reg-b"
+
+[[ingest.legacy]]
+source = "herdr"
+installation_id = "install-a"
+"#,
+        )
+        .expect("valid config");
+        let registry = config.resolved_ingest_scopes().expect("valid registry");
+        assert_eq!(registry.len(), 2);
+        let scope = iris_core::IngestScope::new("herdr", "install-a").expect("valid test scope");
+        assert_eq!(registry.registration_id(&scope), Some("reg-a"));
+        assert_eq!(
+            registry
+                .legacy_scope("herdr")
+                .map(|scope| scope.installation_id.as_str()),
+            Some("install-a")
+        );
+    }
+
+    #[test]
+    fn ingest_scopes_reject_duplicate_declarations_and_ambiguous_legacy_targets() {
+        let duplicate = IrisConfig::from_toml(
+            r#"
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-a"
+registration_id = "reg-a"
+
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-a"
+registration_id = "reg-b"
+"#,
+        )
+        .expect("TOML parses");
+        assert!(duplicate.resolved_ingest_scopes().is_err());
+
+        let ambiguous = IrisConfig::from_toml(
+            r#"
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-a"
+registration_id = "reg-a"
+
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-b"
+registration_id = "reg-b"
+
+[[ingest.legacy]]
+source = "herdr"
+installation_id = "install-a"
+
+[[ingest.legacy]]
+source = "herdr"
+installation_id = "install-b"
+"#,
+        )
+        .expect("TOML parses");
+        let error = ambiguous
+            .resolved_ingest_scopes()
+            .expect_err("ambiguous mapping must fail");
+        assert!(error.to_string().contains("ambiguous"));
+
+        let undeclared = IrisConfig::from_toml(
+            r#"
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "install-a"
+registration_id = "reg-a"
+
+[[ingest.legacy]]
+source = "other"
+installation_id = "install-a"
+"#,
+        )
+        .expect("TOML parses");
+        assert!(undeclared.resolved_ingest_scopes().is_err());
     }
 
     #[test]
