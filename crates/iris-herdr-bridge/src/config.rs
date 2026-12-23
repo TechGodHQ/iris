@@ -15,6 +15,11 @@ pub struct Config {
     pub ingest_url: reqwest::Url,
     /// Bearer credential loaded from the systemd environment file.
     pub ingest_token: String,
+    /// Declared source-installation identifier for this bridge.
+    ///
+    /// Must match an operator-declared `ingest.scopes` entry on the Iris
+    /// server side; neither Iris nor the bridge ever infers an installation.
+    pub installation_id: String,
     /// Private durable outbox directory.
     pub state_dir: PathBuf,
 }
@@ -42,11 +47,21 @@ impl Config {
         {
             bail!("IRIS_INGEST_TOKEN must be a non-empty single-line bearer token");
         }
+        let installation_id = std::env::var("IRIS_INGEST_INSTALLATION_ID")
+            .context("IRIS_INGEST_INSTALLATION_ID is not set")?;
+        if installation_id.trim().is_empty()
+            || installation_id.trim() != installation_id
+            || installation_id.contains('\r')
+            || installation_id.contains('\n')
+        {
+            bail!("IRIS_INGEST_INSTALLATION_ID must be a non-empty single-line identifier");
+        }
 
         Ok(Self {
             socket_path,
             ingest_url,
             ingest_token,
+            installation_id,
             state_dir,
         })
     }

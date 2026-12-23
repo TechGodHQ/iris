@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use iris_core::{
-    AuditAction, AuditEvent, Contact, IngestBatch, IngestMutation, Message, MessageKind, Thread,
+    AuditAction, AuditEvent, IngestBatch, IngestMutation, IngestScope, MessageKind,
+    ingested_contact, ingested_message, ingested_thread, ingested_thread_id,
 };
 use iris_providers::herdr::{HerdrEvent, map_ingest_batch, map_workspace_snapshot};
 use serde::{Deserialize, Serialize};
@@ -17,8 +18,7 @@ const MAX_BATCH_EVENTS: usize = 20;
 const MAX_BATCH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_AGE: Duration = Duration::seconds(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::hours(1);
-const HEARTBEAT_THREAD_ID: Uuid = Uuid::from_u128(0x0b94_4f64_67a5_5f3b_87d9_119a_9b80_2a31);
-const HEARTBEAT_CONTACT_ID: Uuid = Uuid::from_u128(0x18d9_7a44_2a83_58a7_98c5_d79d_19a6_30d4);
+const HEARTBEAT_SESSION_ID: &str = "bridge-heartbeat";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EventRecord {
@@ -65,6 +65,7 @@ struct SpoolState {
 /// once before any network attempt and reused byte-for-byte until accepted.
 pub struct Spool {
     directory: PathBuf,
+    installation_id: String,
     state: SpoolState,
     max_events: usize,
     blocked_oversized_event: Option<u64>,
@@ -73,11 +74,15 @@ pub struct Spool {
 
 impl Spool {
     /// Open a private outbox and reconcile interrupted batch commits.
-    pub fn open(directory: PathBuf) -> io::Result<Self> {
-        Self::open_with_limit(directory, MAX_PENDING_EVENTS)
+    pub fn open(directory: PathBuf, installation_id: impl Into<String>) -> io::Result<Self> {
+        Self::open_with_limit(directory, installation_id, MAX_PENDING_EVENTS)
     }
 
-    fn open_with_limit(directory: PathBuf, max_events: usize) -> io::Result<Self> {
+    fn open_with_limit(
+        directory: PathBuf,
+        installation_id: impl Into<String>,
+        max_events: usize,
+    ) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         set_private_directory(&directory)?;
         remove_abandoned_temps(&directory)?;
@@ -98,6 +103,7 @@ impl Spool {
         state.next_sequence = state.next_sequence.max(max_on_disk.saturating_add(1));
         let mut spool = Self {
             directory,
+            installation_id: installation_id.into(),
             state,
             max_events,
             blocked_oversized_event: None,
@@ -228,7 +234,7 @@ impl Spool {
             .collect::<Vec<_>>();
         let sequence = self.state.next_sequence;
         let batch = loop {
-            let candidate = build_batch(&selected, sequence)?;
+            let candidate = build_batch(&selected, sequence, &self.installation_id)?;
             if candidate.body.len() <= MAX_BATCH_BODY_BYTES {
                 break candidate;
             }
@@ -488,7 +494,11 @@ impl Spool {
     }
 }
 
-fn build_batch(events: &[EventRecord], sequence: u64) -> io::Result<BatchRecord> {
+fn build_batch(
+    events: &[EventRecord],
+    sequence: u64,
+    installation_id: &str,
+) -> io::Result<BatchRecord> {
     let batch_id = Uuid::new_v4().to_string();
     let replay_key = format!("herdr:bridge-batch:{batch_id}");
     let event_ids = events
@@ -506,11 +516,16 @@ fn build_batch(events: &[EventRecord], sequence: u64) -> io::Result<BatchRecord>
 
     for event in events {
         if event.payload.get("event").and_then(Value::as_str) == Some("bridge_heartbeat") {
-            mutations.extend(heartbeat_mutations(&event.event_id, event.received_at));
+            mutations.extend(heartbeat_mutations(
+                &event.event_id,
+                event.received_at,
+                installation_id,
+            )?);
             continue;
         }
         let mapped = map_ingest_batch(&HerdrEvent {
             event_id: &event.event_id,
+            installation_id,
             payload: &event.payload,
             received_at: event.received_at,
         })
@@ -522,8 +537,12 @@ fn build_batch(events: &[EventRecord], sequence: u64) -> io::Result<BatchRecord>
             .and_then(Value::as_u64)
             .unwrap_or(0);
         let mut event_mutations = mapped.mutations;
-        let (suppressed_threads, missing_snapshot) =
-            enrich_thread_snapshots(&event.payload, &mut event_mutations, event.received_at);
+        let (suppressed_threads, missing_snapshot) = enrich_thread_snapshots(
+            &event.payload,
+            &mut event_mutations,
+            event.received_at,
+            installation_id,
+        )?;
         suppressed_thread_upsert_count += suppressed_threads;
         if missing_snapshot {
             dropped_count += 1;
@@ -548,6 +567,7 @@ fn build_batch(events: &[EventRecord], sequence: u64) -> io::Result<BatchRecord>
     };
     let batch = IngestBatch {
         source: "herdr".to_owned(),
+        installation_id: installation_id.to_owned(),
         replay_key,
         mutations,
         cursor: None,
@@ -566,10 +586,23 @@ fn enrich_thread_snapshots(
     payload: &Value,
     mutations: &mut Vec<IngestMutation>,
     received_at: DateTime<Utc>,
-) -> (usize, bool) {
+    installation_id: &str,
+) -> io::Result<(usize, bool)> {
+    let scope = IngestScope::new("herdr", installation_id).map_err(io::Error::other)?;
     let snapshots = payload
         .pointer("/bridge/workspace_snapshots")
         .and_then(Value::as_object);
+    let snapshot_threads = snapshots
+        .into_iter()
+        .flat_map(|items| items.values())
+        .filter_map(|snapshot| map_workspace_snapshot(&scope, snapshot, received_at))
+        .collect::<Vec<_>>();
+    let find_snapshot = |thread_id: Uuid| {
+        snapshot_threads
+            .iter()
+            .find(|snapshot| snapshot.id == thread_id)
+            .cloned()
+    };
     let event_kind = payload
         .get("event")
         .and_then(Value::as_str)
@@ -582,11 +615,11 @@ fn enrich_thread_snapshots(
             .pointer("/data/workspace_id")
             .and_then(Value::as_str);
         let current_thread = workspace_id
-            .and_then(|id| snapshots.and_then(|items| items.get(id)))
-            .and_then(|snapshot| map_workspace_snapshot(snapshot, received_at));
+            .map(|id| ingested_thread_id(&scope, id))
+            .and_then(find_snapshot);
         if current_thread.is_none() {
             mutations.clear();
-            return (1, true);
+            return Ok((1, true));
         }
     }
 
@@ -595,75 +628,78 @@ fn enrich_thread_snapshots(
     for mutation in mutations.drain(..) {
         match mutation {
             IngestMutation::UpsertThread(thread) => {
-                let current_thread = snapshots
-                    .and_then(|items| items.get(&thread.source_id))
-                    .and_then(|snapshot| map_workspace_snapshot(snapshot, received_at))
-                    .filter(|snapshot| snapshot.source_id == thread.source_id);
-                if let Some(snapshot) = current_thread {
+                if let Some(snapshot) = find_snapshot(thread.id) {
                     normalized.push(IngestMutation::UpsertThread(snapshot));
                 } else {
                     suppressed += 1;
                 }
             }
-            IngestMutation::ArchiveThread { source, source_id } => {
-                let current_thread = snapshots
-                    .and_then(|items| items.get(&source_id))
-                    .and_then(|snapshot| map_workspace_snapshot(snapshot, received_at))
-                    .filter(|snapshot| snapshot.source_id == source_id);
-                if let Some(snapshot) = current_thread {
+            IngestMutation::ArchiveThread {
+                source,
+                installation_id,
+                session_id,
+            } => {
+                let thread_id = ingested_thread_id(&scope, &session_id);
+                if let Some(snapshot) = find_snapshot(thread_id) {
                     // A retained close event can be stale relative to the
                     // authoritative workspace list. Restore, don't archive.
                     normalized.push(IngestMutation::UpsertThread(snapshot));
                 } else {
-                    normalized.push(IngestMutation::ArchiveThread { source, source_id });
+                    normalized.push(IngestMutation::ArchiveThread {
+                        source,
+                        installation_id,
+                        session_id,
+                    });
                 }
             }
             other => normalized.push(other),
         }
     }
     *mutations = normalized;
-    (suppressed, false)
+    Ok((suppressed, false))
 }
 
-fn heartbeat_mutations(event_id: &str, at: DateTime<Utc>) -> Vec<IngestMutation> {
-    let contact = Contact {
-        id: HEARTBEAT_CONTACT_ID,
-        source: "herdr".to_owned(),
-        provider_instance: None,
-        source_id: "bridge".to_owned(),
-        display_name: Some("Herdr bridge".to_owned()),
-        avatar_url: None,
-        metadata: json!({"role": "bridge_health"}),
-    };
-    let thread = Thread {
-        id: HEARTBEAT_THREAD_ID,
-        source: "herdr".to_owned(),
-        provider_instance: None,
-        source_id: "bridge-heartbeat".to_owned(),
-        title: Some("Herdr bridge health".to_owned()),
-        participants: vec![contact.clone()],
-        last_message_at: at,
-        unread_count: Some(0),
-        metadata: json!({"kind": "bridge_heartbeat"}),
-    };
-    let message = Message {
-        id: Uuid::new_v5(&HEARTBEAT_THREAD_ID, event_id.as_bytes()),
-        thread_id: HEARTBEAT_THREAD_ID,
-        source: "herdr".to_owned(),
-        source_id: format!("bridge-heartbeat:{event_id}"),
-        sender: contact.clone(),
-        kind: MessageKind::System,
-        body: "Herdr bridge heartbeat".to_owned(),
-        attachments: Vec::new(),
-        timestamp: at,
-        is_outbound: false,
-        metadata: json!({"event": "bridge_heartbeat", "bridge_event_id": event_id}),
-    };
-    vec![
+fn heartbeat_mutations(
+    event_id: &str,
+    at: DateTime<Utc>,
+    installation_id: &str,
+) -> io::Result<Vec<IngestMutation>> {
+    let scope = IngestScope::new("herdr", installation_id).map_err(io::Error::other)?;
+    let contact = ingested_contact(
+        &scope,
+        "bridge",
+        Some("Herdr bridge".to_owned()),
+        None,
+        json!({"role": "bridge_health"}),
+    )
+    .map_err(io::Error::other)?;
+    let thread = ingested_thread(
+        &scope,
+        HEARTBEAT_SESSION_ID,
+        Some("Herdr bridge health".to_owned()),
+        vec![contact.clone()],
+        at,
+        json!({"kind": "bridge_heartbeat"}),
+    )
+    .map_err(io::Error::other)?;
+    let message = ingested_message(
+        &scope,
+        HEARTBEAT_SESSION_ID,
+        event_id,
+        contact.clone(),
+        MessageKind::System,
+        "Herdr bridge heartbeat".to_owned(),
+        Vec::new(),
+        at,
+        false,
+        json!({"event": "bridge_heartbeat", "bridge_event_id": event_id}),
+    )
+    .map_err(io::Error::other)?;
+    Ok(vec![
         IngestMutation::UpsertContact(contact),
         IngestMutation::UpsertThread(thread),
         IngestMutation::AppendMessage(message),
-    ]
+    ])
 }
 
 fn numbered_paths(directory: &Path, prefix: &str) -> io::Result<Vec<(u64, PathBuf)>> {
@@ -771,6 +807,8 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    const TEST_INSTALLATION: &str = "install-test";
+
     use super::*;
     use chrono::TimeZone;
     use tempfile::tempdir;
@@ -806,7 +844,8 @@ mod tests {
     #[test]
     fn batches_at_twenty_and_after_five_seconds_and_preserves_body_on_reopen() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 100).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 100).unwrap();
         let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
         for index in 0..19 {
             let mut event = unknown_event();
@@ -824,7 +863,8 @@ mod tests {
         fs::remove_file(spool.batch_index_path(first.sequence)).unwrap();
         drop(spool);
 
-        let reopened = Spool::open_with_limit(dir.path().join("spool"), 100).unwrap();
+        let reopened =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 100).unwrap();
         let restored = reopened.oldest_batch().unwrap().unwrap();
         assert_eq!(first.body, restored.body);
         assert_eq!(first.sequence, restored.sequence);
@@ -840,7 +880,8 @@ mod tests {
     #[test]
     fn bounded_spool_drops_oldest_records_only() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 3).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 3).unwrap();
         let now = Utc::now();
         for index in 0..4 {
             spool
@@ -887,13 +928,15 @@ mod tests {
         });
         let mapped = map_ingest_batch(&HerdrEvent {
             event_id: "pane-created-snapshot",
+            installation_id: TEST_INSTALLATION,
             payload: &payload,
             received_at,
         })
         .unwrap();
         let mut mutations = mapped.mutations;
         assert_eq!(
-            enrich_thread_snapshots(&payload, &mut mutations, received_at),
+            enrich_thread_snapshots(&payload, &mut mutations, received_at, TEST_INSTALLATION)
+                .unwrap(),
             (0, false)
         );
         let [IngestMutation::UpsertThread(thread)] = mutations.as_slice() else {
@@ -913,13 +956,20 @@ mod tests {
         let status_payload = pane_status_event(8);
         let mapped = map_ingest_batch(&HerdrEvent {
             event_id: "status-with-full-snapshot",
+            installation_id: TEST_INSTALLATION,
             payload: &status_payload,
             received_at,
         })
         .unwrap();
         let mut status_mutations = mapped.mutations;
         assert_eq!(
-            enrich_thread_snapshots(&status_payload, &mut status_mutations, received_at),
+            enrich_thread_snapshots(
+                &status_payload,
+                &mut status_mutations,
+                received_at,
+                TEST_INSTALLATION
+            )
+            .unwrap(),
             (0, false)
         );
         let status_thread = status_mutations.iter().find_map(|mutation| match mutation {
@@ -948,13 +998,15 @@ mod tests {
         });
         let mapped = map_ingest_batch(&HerdrEvent {
             event_id: "stale-status",
+            installation_id: TEST_INSTALLATION,
             payload: &payload,
             received_at,
         })
         .unwrap();
         let mut mutations = mapped.mutations;
         assert_eq!(
-            enrich_thread_snapshots(&payload, &mut mutations, received_at),
+            enrich_thread_snapshots(&payload, &mut mutations, received_at, TEST_INSTALLATION)
+                .unwrap(),
             (1, true)
         );
         assert_eq!(mutations, Vec::new());
@@ -963,7 +1015,8 @@ mod tests {
     #[test]
     fn dotted_status_without_an_authoritative_workspace_drops_the_whole_batch() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 10).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 10).unwrap();
         let received_at = Utc::now();
         let mut payload = pane_status_event(8);
         payload["bridge"]["workspace_snapshots"] = json!({});
@@ -986,7 +1039,8 @@ mod tests {
     #[test]
     fn batch_serialization_splits_at_iris_ingest_body_limit() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 10).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 10).unwrap();
         let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
         for _ in 0..2 {
             spool
@@ -1017,7 +1071,8 @@ mod tests {
     #[test]
     fn overflow_compares_batches_by_their_oldest_source_event() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 2).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 2).unwrap();
         let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
         for _ in 0..2 {
             spool
@@ -1050,7 +1105,8 @@ mod tests {
     #[test]
     fn unmapped_event_blocks_later_sealing_until_durable_enrichment() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 10).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 10).unwrap();
         let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
         let first_sequence = spool
             .append_unmapped_upstream_event(unknown_event(), start)
@@ -1076,7 +1132,8 @@ mod tests {
     #[test]
     fn oversized_event_is_retained_at_the_head_instead_of_silently_dropped() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 10).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 10).unwrap();
         let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
         spool
             .append_upstream_event(pane_status_event(600_000), start)
@@ -1086,7 +1143,13 @@ mod tests {
             .unwrap();
 
         let events = spool.event_records().unwrap();
-        assert!(build_batch(&events[..1], 3).unwrap().body.len() > MAX_BATCH_BODY_BYTES);
+        assert!(
+            build_batch(&events[..1], 3, TEST_INSTALLATION)
+                .unwrap()
+                .body
+                .len()
+                > MAX_BATCH_BODY_BYTES
+        );
         assert!(!spool.flush_due(start + Duration::seconds(5)).unwrap());
         assert!(!spool.flush_due(start + Duration::seconds(6)).unwrap());
         assert!(spool.oldest_batch().unwrap().is_none());
@@ -1107,7 +1170,8 @@ mod tests {
     #[test]
     fn idle_heartbeat_creates_a_normalized_freshness_message() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 20).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 20).unwrap();
         let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
         spool.state.last_upstream_event_at = start;
         assert!(
@@ -1140,7 +1204,8 @@ mod tests {
     #[test]
     fn protocol_19_payload_maps_into_existing_ingest_mutations_without_raw_metadata_leaks() {
         let dir = tempdir().unwrap();
-        let mut spool = Spool::open_with_limit(dir.path().join("spool"), 20).unwrap();
+        let mut spool =
+            Spool::open_with_limit(dir.path().join("spool"), TEST_INSTALLATION, 20).unwrap();
         let mut payload: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/herdr-v0.8.0-workspace-renamed-event.json"
         ))

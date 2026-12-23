@@ -849,6 +849,23 @@ mod tests {
 
     use crate::spool::Spool;
 
+    const TEST_INSTALLATION: &str = "install-test";
+
+    fn test_scope() -> iris_core::IngestScope {
+        iris_core::IngestScope::new("herdr", TEST_INSTALLATION).unwrap()
+    }
+
+    fn test_registry() -> iris_core::IngestScopeRegistry {
+        iris_core::IngestScopeRegistry::new(
+            [iris_core::IngestScopeRegistration {
+                scope: test_scope(),
+                registration_id: "reg-install-test".into(),
+            }],
+            [],
+        )
+        .unwrap()
+    }
+
     const ACK: &str = include_str!("../tests/fixtures/herdr-v0.8.0-subscription-ack.json");
     const STATUS_EVENT: &str =
         include_str!("../tests/fixtures/herdr-v0.8.0-pane-agent-status-event.json");
@@ -1006,7 +1023,7 @@ mod tests {
         let socket_path = dir.path().join("herdr.sock");
         let listener = UnixListener::bind(&socket_path).unwrap();
         let ingest_dir = dir.path().join("ingest");
-        let store = LocalFsIngestStore::new(&ingest_dir);
+        let store = LocalFsIngestStore::new(&ingest_dir, test_registry());
         let initial_workspaces = json!([
             {"workspace_id":"workspace-a", "label":"A", "number":1},
             {"workspace_id":"workspace-b", "label":"B", "number":2},
@@ -1018,13 +1035,19 @@ mod tests {
             .iter()
             .map(|workspace| {
                 IngestMutation::UpsertThread(
-                    iris_providers::herdr::map_workspace_snapshot(workspace, Utc::now()).unwrap(),
+                    iris_providers::herdr::map_workspace_snapshot(
+                        &test_scope(),
+                        workspace,
+                        Utc::now(),
+                    )
+                    .unwrap(),
                 )
             })
             .collect();
         store
             .apply_batch(IngestBatch {
                 source: "herdr".to_owned(),
+                installation_id: TEST_INSTALLATION.to_owned(),
                 replay_key: "seed-workspace-order".to_owned(),
                 mutations: initial_mutations,
                 cursor: None,
@@ -1100,7 +1123,9 @@ mod tests {
             event_stream.shutdown().await.unwrap();
         });
 
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("spool")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("spool"), TEST_INSTALLATION).unwrap(),
+        ));
         assert_eq!(
             consume_subscription(&socket_path, &spool).await.unwrap(),
             SubscriptionEnd::PeerClosed
@@ -1121,7 +1146,9 @@ mod tests {
             .mutations
             .iter()
             .filter_map(|mutation| match mutation {
-                IngestMutation::UpsertThread(thread) => Some(thread.source_id.clone()),
+                IngestMutation::UpsertThread(thread) => thread.metadata["session_id"]
+                    .as_str()
+                    .map(ToOwned::to_owned),
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
@@ -1142,7 +1169,10 @@ mod tests {
             .values()
             .map(|thread| {
                 (
-                    thread["source_id"].as_str().unwrap().to_owned(),
+                    thread["metadata"]["session_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
                     thread["metadata"]["number"].as_u64().unwrap(),
                 )
             })
@@ -1188,7 +1218,7 @@ mod tests {
             .as_object()
             .unwrap()
             .values()
-            .find(|thread| thread["source_id"] == "workspace-c")
+            .find(|thread| thread["metadata"]["session_id"] == "workspace-c")
             .unwrap();
         assert_eq!(workspace_c["title"], "C renamed");
         assert_eq!(
@@ -1402,7 +1432,9 @@ mod tests {
     #[tokio::test]
     async fn durably_captured_unmapped_event_recovers_from_current_startup_snapshots() {
         let dir = tempdir().unwrap();
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         let received_at = Utc::now() - chrono::Duration::seconds(10);
         let raw_event = json!({
             "event": "workspace.renamed",
@@ -1439,7 +1471,9 @@ mod tests {
     #[tokio::test]
     async fn unmapped_source_status_recovery_preserves_event_context_and_omitted_labels() {
         let dir = tempdir().unwrap();
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         let mut source_event = json!({
             "event": "pane.agent_status_changed",
             "data": {
@@ -1514,7 +1548,9 @@ mod tests {
     #[tokio::test]
     async fn startup_recovery_drops_dotted_status_when_workspace_is_missing() {
         let dir = tempdir().unwrap();
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         let mut source_event: Value = serde_json::from_str(STATUS_EVENT).unwrap();
         source_event["data"]["workspace_id"] = json!("workspace-closed");
         sanitize_event_payload(&mut source_event).unwrap();
@@ -1550,7 +1586,9 @@ mod tests {
     #[tokio::test]
     async fn interrupted_status_snapshot_reconciles_to_current_pane_state() {
         let dir = tempdir().unwrap();
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         spool
             .lock()
             .await
@@ -1625,7 +1663,9 @@ mod tests {
         let line = read_line(&mut reader).await.unwrap().unwrap();
         let mut event: Value = serde_json::from_slice(&line).unwrap();
         sanitize_event_payload(&mut event).unwrap();
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         spool
             .lock()
             .await
@@ -1686,7 +1726,9 @@ mod tests {
             event_stream.shutdown().await.unwrap();
         });
 
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         assert_eq!(
             consume_subscription(&socket_path, &spool).await.unwrap(),
             SubscriptionEnd::PeerClosed
@@ -1784,13 +1826,17 @@ mod tests {
         });
 
         let state_dir = dir.path().join("state");
-        let spool = Arc::new(Mutex::new(Spool::open(state_dir.clone()).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(state_dir.clone(), TEST_INSTALLATION).unwrap(),
+        ));
         assert_eq!(
             consume_subscription(&socket_path, &spool).await.unwrap(),
             SubscriptionEnd::PeerClosed
         );
         drop(spool);
-        let spool = Arc::new(Mutex::new(Spool::open(state_dir.clone()).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(state_dir.clone(), TEST_INSTALLATION).unwrap(),
+        ));
         assert_eq!(
             consume_subscription(&socket_path, &spool).await.unwrap(),
             SubscriptionEnd::PeerClosed
@@ -1948,7 +1994,9 @@ mod tests {
             event_stream.shutdown().await.unwrap();
         });
 
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         assert_eq!(
             consume_subscription(&socket_path, &spool).await.unwrap(),
             SubscriptionEnd::PeerClosed
@@ -2035,7 +2083,9 @@ mod tests {
             }
         });
 
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         let subscription_end = consume_subscription(&socket_path, &spool).await.unwrap();
         let pane_list_refreshed = server.await.unwrap();
 
@@ -2054,7 +2104,8 @@ mod tests {
             .iter()
             .rev()
             .find(|mutation| {
-                mutation["kind"] == "upsert_thread" && mutation["source_id"] == "workspace-1"
+                mutation["kind"] == "upsert_thread"
+                    && mutation["metadata"]["session_id"] == "workspace-1"
             })
             .unwrap();
         let pane_count = final_thread["metadata"]["pane_count"].as_u64().unwrap();
@@ -2172,7 +2223,9 @@ mod tests {
             event_stream.shutdown().await.unwrap();
         });
 
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         let subscription_end = consume_subscription(&socket_path, &spool).await.unwrap();
         server.await.unwrap();
 
@@ -2191,7 +2244,8 @@ mod tests {
             .iter()
             .rev()
             .find(|mutation| {
-                mutation["kind"] == "upsert_thread" && mutation["source_id"] == "workspace-1"
+                mutation["kind"] == "upsert_thread"
+                    && mutation["metadata"]["session_id"] == "workspace-1"
             })
             .unwrap();
         let pane_count = final_thread["metadata"]["pane_count"].as_u64().unwrap();
@@ -2381,7 +2435,9 @@ mod tests {
             event_stream.shutdown().await.unwrap();
         });
 
-        let spool = Arc::new(Mutex::new(Spool::open(dir.path().join("state")).unwrap()));
+        let spool = Arc::new(Mutex::new(
+            Spool::open(dir.path().join("state"), TEST_INSTALLATION).unwrap(),
+        ));
         let subscription_end = consume_subscription(&socket_path, &spool).await.unwrap();
         server.await.unwrap();
 
@@ -2400,7 +2456,8 @@ mod tests {
             .iter()
             .rev()
             .find(|mutation| {
-                mutation["kind"] == "upsert_thread" && mutation["source_id"] == "workspace-old"
+                mutation["kind"] == "upsert_thread"
+                    && mutation["metadata"]["session_id"] == "workspace-old"
             })
             .expect(
                 "the previously focused workspace must receive a replacement thread that clears its focus",
@@ -2432,7 +2489,8 @@ mod tests {
             .iter()
             .rev()
             .find(|mutation| {
-                mutation["kind"] == "upsert_thread" && mutation["source_id"] == "workspace-new"
+                mutation["kind"] == "upsert_thread"
+                    && mutation["metadata"]["session_id"] == "workspace-new"
             })
             .expect("the newly focused workspace must receive a replacement thread");
         assert_eq!(current["metadata"]["focused"], json!(true));

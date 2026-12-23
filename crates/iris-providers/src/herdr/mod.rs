@@ -527,8 +527,12 @@ fn normalized_pane_metadata(value: &Value) -> Option<Value> {
 ///
 /// The bridge uses this when replacing partial event-derived thread updates so
 /// storage's replace-on-upsert semantics cannot erase workspace metadata.
-pub fn map_workspace_snapshot(value: &Value, received_at: DateTime<Utc>) -> Option<Thread> {
-    workspace_thread(value, received_at)
+pub fn map_workspace_snapshot(
+    scope: &IngestScope,
+    value: &Value,
+    received_at: DateTime<Utc>,
+) -> Option<Thread> {
+    workspace_thread(scope, value, received_at)
 }
 
 fn workspace_label(data: &Map<String, Value>) -> Option<&str> {
@@ -969,9 +973,12 @@ mod tests {
                 "tokens": {"access": "fixture-only-do-not-forward"}
             }]
         });
-        let thread =
-            map_workspace_snapshot(&test_scope(), &snapshot, Utc.timestamp_opt(1_700_000_000, 0).unwrap())
-                .unwrap();
+        let thread = map_workspace_snapshot(
+            &test_scope(),
+            &snapshot,
+            Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
+        )
+        .unwrap();
         assert_eq!(thread.metadata["panes"][0]["pane_id"], "pane-1");
         assert_eq!(thread.metadata["panes"][0]["tab_id"], "tab-1");
         assert_eq!(thread.metadata["panes"][0]["agent_status"], "working");

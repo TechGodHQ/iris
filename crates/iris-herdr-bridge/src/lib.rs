@@ -26,7 +26,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Run the source reader and durable delivery worker until either fails.
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let spool = Arc::new(Mutex::new(
-        Spool::open(config.state_dir.clone()).context("open durable bridge spool")?,
+        Spool::open(config.state_dir.clone(), config.installation_id.clone())
+            .context("open durable bridge spool")?,
     ));
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)

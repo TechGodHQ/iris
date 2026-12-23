@@ -48,7 +48,15 @@ Create `$HOME/.config/herdr-iris-bridge/env` in a trusted local session. Never c
 
 ```sh
 IRIS_INGEST_TOKEN="<the locally provisioned Iris ingest bearer token>"
+IRIS_INGEST_INSTALLATION_ID="<the installation identifier declared in Iris ingest.scopes>"
 ```
+
+Iris addresses durable ingest state by an operator-declared `(source, installation_id)`
+pair. Declare `source = "herdr"` with this same `installation_id` in the server's
+`[[ingest.scopes]]` table (with a registration ID) before starting the bridge;
+Iris never infers an installation identity, and an undeclared or mismatched pair is
+rejected. The bridge stamps every event and immutable batch with the configured
+identifier.
 
 Then restrict permissions and start the user unit:
 

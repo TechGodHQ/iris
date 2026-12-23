@@ -105,6 +105,8 @@ async fn submit_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_INSTALLATION: &str = "install-test";
     use chrono::Duration as ChronoDuration;
     use serde_json::json;
     use tempfile::tempdir;
@@ -115,7 +117,7 @@ mod tests {
     async fn retries_after_restart_reuse_the_same_identity_and_exact_request_body() {
         let dir = tempdir().unwrap();
         let state_dir = dir.path().join("state");
-        let mut spool = Spool::open(state_dir.clone()).unwrap();
+        let mut spool = Spool::open(state_dir.clone(), TEST_INSTALLATION).unwrap();
         let now = Utc::now();
         spool
             .append_upstream_event(json!({"event":"future_event", "data":{}}), now)
@@ -150,7 +152,7 @@ mod tests {
         assert_eq!(first_request.body, expected_body.as_bytes());
 
         drop(spool);
-        let mut reopened = Spool::open(state_dir).unwrap();
+        let mut reopened = Spool::open(state_dir, TEST_INSTALLATION).unwrap();
         let retry_record = reopened.oldest_batch().unwrap().unwrap();
         assert_eq!(retry_record.body, expected_body);
         assert_eq!(retry_record.sequence, first_record.sequence);
