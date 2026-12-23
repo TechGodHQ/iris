@@ -14,6 +14,7 @@ The bridge refreshes `workspace.list` for each workspace/tab/pane/status event t
 - The bridge persists each event before acknowledging it to its own delivery loop. It converts up to 20 events into one immutable request and flushes when the batch reaches 20 events or its oldest event is five seconds old.
 - Each source frame is projected to an explicit event/data allowlist and durably persisted with `mapping_ready=false` before per-event IPC. Raw titles, paths, terminal details, token maps, arbitrary envelope fields, and unknown payload fields are not stored. After fresh workspace/pane snapshot lookups succeed, the normalized record is atomically rewritten as ready. If a lookup fails, that normalized record blocks later ordered sealing; the next connection resolves it from fresh startup snapshots before subscribing. This avoids relying on Herdr's bounded replay buffer to recover an event already read from the socket.
 - The complete serialized `IngestBatch`, including its stable replay key, is atomically persisted and synced before any HTTP request. Retried/restarted delivery submits the exact same request body and identity, allowing Iris's transactional ingest replay check to make an uncertain HTTP retry idempotent. Only normalized event projections and allowlisted workspace/pane summaries remain in the private spool. The bridge never logs or copies the raw Herdr event into Iris message metadata or the audit record.
+- Sealed batch files carry an explicit `schema_version` and `installation_id`. On open, a sealed batch from before the installation-scoped ingest contract (no schema marker and a body without `installation_id`), one sealed for a different installation scope, or one with an unsupported schema is never submitted: the bridge moves the batch and its index into `<state>/quarantined/` and logs the batch/event counts and the quarantine path. Quarantined batches are excluded from pending counts and retry, so they cannot become a permanent poison head. An unversioned batch whose body already satisfies the current contract is stamped in place instead of quarantined.
 - Herdr v0.8.0 retains at most 512 events. If the bridge is disconnected long enough for older events to rotate out before it reconnects, protocol 19 supplies no resume cursor or loss marker; that upstream offline loss cannot be repaired by this bridge.
 - The local spool is mode `0700`, its files are mode `0600`, and it is bounded to 10,000 queued events (including events in pending batches). On overflow it drops the oldest queued event/batch and logs only the count. An Iris outage longer than the spool can absorb therefore causes explicitly logged local loss.
 - Iris `/ingest` accepts request bodies up to 1 MiB. If one normalized source event alone exceeds that limit, the bridge retains it as the oldest spool record and blocks sealing later events rather than retiring it as a successful audit-only delivery. It emits one content-free warning per process; if the queue eventually reaches its approved 10,000-event bound, normal oldest-first spool eviction applies and logs only the aggregate loss count. Reducing the source event or changing the Iris request limit requires a separately reviewed change.
@@ -57,6 +58,15 @@ pair. Declare `source = "herdr"` with this same `installation_id` in the server'
 Iris never infers an installation identity, and an undeclared or mismatched pair is
 rejected. The bridge stamps every event and immutable batch with the configured
 identifier.
+
+When upgrading an existing bridge installation, reuse the state directory. Sealed
+batches retained by a bridge built before installation-scoped ingest cannot be
+accepted by Iris v1 ingest; the first v1 start moves them to
+`$HOME/.local/state/herdr-iris-bridge/quarantined/` and logs the aggregate loss
+instead of retrying them forever. Inspect the quarantined bodies, then delete the
+directory once the recorded loss is accepted. Unsealed queued events are mapped and
+delivered normally. Changing `IRIS_INGEST_INSTALLATION_ID` on an existing state
+directory quarantines the prior scope's sealed batches in the same way.
 
 Then restrict permissions and start the user unit:
 

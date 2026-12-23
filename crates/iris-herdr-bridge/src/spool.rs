@@ -19,6 +19,11 @@ const MAX_BATCH_BODY_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_AGE: Duration = Duration::seconds(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::hours(1);
 const HEARTBEAT_SESSION_ID: &str = "bridge-heartbeat";
+/// Current sealed-batch file schema. Version 1 records the installation scope
+/// and a body produced by the installation-scoped `IngestBatch` contract.
+const BATCH_SCHEMA_VERSION: u32 = 1;
+/// Subdirectory that holds sealed batches no current Iris server can accept.
+const QUARANTINE_DIRECTORY: &str = "quarantined";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EventRecord {
@@ -42,6 +47,13 @@ pub struct BatchRecord {
     /// Number of source events represented by this batch.
     pub event_count: usize,
     event_sequences: Vec<u64>,
+    /// Sealed-batch file schema version. A missing value (`0`) marks a batch
+    /// written before installation-scoped ingest.
+    #[serde(default)]
+    schema_version: u32,
+    /// Installation identifier stamped into the sealed body.
+    #[serde(default)]
+    installation_id: String,
     /// Exact serialized `IngestBatch` body reused across retries/restarts.
     pub body: String,
 }
@@ -101,9 +113,11 @@ impl Spool {
         };
         let max_on_disk = max_sequence(&directory)?;
         state.next_sequence = state.next_sequence.max(max_on_disk.saturating_add(1));
+        let installation_id = installation_id.into();
+        reconcile_sealed_batches(&directory, &installation_id)?;
         let mut spool = Self {
             directory,
-            installation_id: installation_id.into(),
+            installation_id,
             state,
             max_events,
             blocked_oversized_event: None,
@@ -578,6 +592,8 @@ fn build_batch(
         sequence,
         event_count: events.len(),
         event_sequences,
+        schema_version: BATCH_SCHEMA_VERSION,
+        installation_id: installation_id.to_owned(),
         body,
     })
 }
@@ -700,6 +716,132 @@ fn heartbeat_mutations(
         IngestMutation::UpsertThread(thread),
         IngestMutation::AppendMessage(message),
     ])
+}
+
+/// Compatibility of one on-disk sealed batch with the current ingest contract.
+enum SealedBatchCompatibility {
+    /// Marked with the current schema and the configured installation.
+    Current,
+    /// Unmarked, but its body already satisfies the current contract.
+    Upgrade,
+    /// Cannot be accepted by a current Iris server; must not be retried.
+    Incompatible(&'static str),
+}
+
+/// Drop, stamp, or quarantine sealed batches before delivery can observe them.
+///
+/// A bridge built before installation-scoped ingest sealed `IngestBatch`
+/// bodies without `installation_id`. Iris now rejects those bodies with a 400,
+/// and the delivery loop intentionally retains client-error batches for retry,
+/// so a pre-v1 batch would permanently block every later event. Such batches
+/// are moved aside with an explicit logged loss instead of being submitted.
+fn reconcile_sealed_batches(directory: &Path, installation_id: &str) -> io::Result<()> {
+    let mut quarantined_batches = 0usize;
+    let mut quarantined_events = 0usize;
+    let mut quarantine_directory = None;
+    for (sequence, path) in numbered_paths(directory, "batch-")? {
+        let record: BatchRecord = read_json(&path)?;
+        match sealed_batch_compatibility(&record, installation_id) {
+            SealedBatchCompatibility::Current => {}
+            SealedBatchCompatibility::Upgrade => {
+                let upgraded = BatchRecord {
+                    schema_version: BATCH_SCHEMA_VERSION,
+                    installation_id: installation_id.to_owned(),
+                    sequence: record.sequence,
+                    event_count: record.event_count,
+                    event_sequences: record.event_sequences,
+                    body: record.body,
+                };
+                write_atomic(
+                    &path,
+                    &serde_json::to_vec(&upgraded).map_err(io::Error::other)?,
+                )?;
+                tracing::info!(
+                    batch_sequence = sequence,
+                    event_count = upgraded.event_count,
+                    "stamped compatible unversioned sealed batch as installation-scoped v1"
+                );
+            }
+            SealedBatchCompatibility::Incompatible(reason) => {
+                let target_dir = directory.join(QUARANTINE_DIRECTORY);
+                fs::create_dir_all(&target_dir)?;
+                set_private_directory(&target_dir)?;
+                fs::rename(&path, unique_path(&target_dir, &path))?;
+                let index_path = directory.join(format!("batch-{sequence:020}.index.json"));
+                if index_path.exists() {
+                    fs::rename(&index_path, unique_path(&target_dir, &index_path))?;
+                }
+                tracing::warn!(
+                    batch_sequence = sequence,
+                    event_count = record.event_count,
+                    reason,
+                    "sealed Herdr batch cannot be accepted by the installation-scoped ingest contract; moved aside without delivery"
+                );
+                quarantined_batches += 1;
+                quarantined_events = quarantined_events.saturating_add(record.event_count);
+                quarantine_directory = Some(target_dir);
+            }
+        }
+    }
+    if let Some(target_dir) = quarantine_directory {
+        sync_directory(directory)?;
+        sync_directory(&target_dir)?;
+        tracing::warn!(
+            quarantined_batches,
+            quarantined_events,
+            quarantine_directory = %target_dir.display(),
+            "quarantined sealed batches are excluded from retry and pending counts"
+        );
+    }
+    Ok(())
+}
+
+fn sealed_batch_compatibility(
+    record: &BatchRecord,
+    installation_id: &str,
+) -> SealedBatchCompatibility {
+    if record.schema_version == 0 {
+        return if sealed_body_is_current(record, installation_id) {
+            SealedBatchCompatibility::Upgrade
+        } else {
+            SealedBatchCompatibility::Incompatible(
+                "sealed body predates the installation-scoped ingest contract",
+            )
+        };
+    }
+    if record.schema_version != BATCH_SCHEMA_VERSION {
+        return SealedBatchCompatibility::Incompatible(
+            "sealed batch uses an unsupported schema version",
+        );
+    }
+    if record.installation_id != installation_id {
+        return SealedBatchCompatibility::Incompatible(
+            "sealed batch belongs to a different installation scope",
+        );
+    }
+    SealedBatchCompatibility::Current
+}
+
+fn sealed_body_is_current(record: &BatchRecord, installation_id: &str) -> bool {
+    let Ok(batch) = serde_json::from_str::<IngestBatch>(&record.body) else {
+        return false;
+    };
+    batch.source == "herdr"
+        && batch.installation_id == installation_id
+        && batch.validate_scope().is_ok()
+}
+
+fn unique_path(directory: &Path, source: &Path) -> PathBuf {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("quarantined-batch");
+    let target = directory.join(name);
+    if target.exists() {
+        directory.join(format!("{name}.{}", Uuid::new_v4()))
+    } else {
+        target
+    }
 }
 
 fn numbered_paths(directory: &Path, prefix: &str) -> io::Result<Vec<(u64, PathBuf)>> {
@@ -875,6 +1017,124 @@ mod tests {
         reopened.append_upstream_event(after_reopen, start).unwrap();
         assert!(reopened.flush_due(start + Duration::seconds(5)).unwrap());
         assert_eq!(reopened.pending_event_count(), 21);
+    }
+
+    #[test]
+    fn pre_v1_sealed_batches_are_quarantined_at_open() {
+        let dir = tempdir().unwrap();
+        let spool_dir = dir.path().join("spool");
+        fs::create_dir_all(&spool_dir).unwrap();
+        let legacy_body = json!({
+            "source": "herdr",
+            "replay_key": "herdr:bridge-batch:legacy",
+            "mutations": [],
+            "cursor": null,
+            "audit": null
+        })
+        .to_string();
+        let legacy = json!({
+            "sequence": 1,
+            "event_count": 2,
+            "event_sequences": [1, 2],
+            "body": legacy_body
+        });
+        fs::write(
+            spool_dir.join("batch-00000000000000000001.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let mut spool = Spool::open(spool_dir.clone(), TEST_INSTALLATION).unwrap();
+        assert!(spool.oldest_batch().unwrap().is_none());
+        assert_eq!(spool.pending_event_count(), 0);
+        let quarantined = spool_dir.join(QUARANTINE_DIRECTORY);
+        let moved: BatchRecord =
+            read_json(&quarantined.join("batch-00000000000000000001.json")).unwrap();
+        assert_eq!(moved.body, legacy_body);
+        assert_eq!(moved.event_count, 2);
+
+        let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
+        spool.append_upstream_event(unknown_event(), start).unwrap();
+        assert!(spool.flush_due(start + Duration::seconds(5)).unwrap());
+        let sealed = spool.oldest_batch().unwrap().unwrap();
+        assert_eq!(sealed.schema_version, BATCH_SCHEMA_VERSION);
+        assert_eq!(sealed.installation_id, TEST_INSTALLATION);
+    }
+
+    #[test]
+    fn sealed_batches_from_another_installation_are_quarantined_but_matching_batches_survive() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
+        let events = vec![EventRecord {
+            sequence: 1,
+            event_id: "event-1".to_owned(),
+            received_at: start,
+            mapping_ready: true,
+            payload: unknown_event(),
+        }];
+        let foreign = build_batch(&events, 1, "other-install").unwrap();
+        let current = build_batch(&events, 2, TEST_INSTALLATION).unwrap();
+
+        let dir = tempdir().unwrap();
+        let spool_dir = dir.path().join("spool");
+        fs::create_dir_all(&spool_dir).unwrap();
+        for record in [&foreign, &current] {
+            fs::write(
+                spool_dir.join(format!("batch-{:020}.json", record.sequence)),
+                serde_json::to_vec(record).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let spool = Spool::open(spool_dir.clone(), TEST_INSTALLATION).unwrap();
+        let restored = spool.oldest_batch().unwrap().unwrap();
+        assert_eq!(restored.sequence, current.sequence);
+        assert_eq!(restored.body, current.body);
+        assert_eq!(restored.schema_version, BATCH_SCHEMA_VERSION);
+        assert_eq!(spool.pending_event_count(), current.event_count);
+        let quarantined = spool_dir.join(QUARANTINE_DIRECTORY);
+        assert!(
+            quarantined
+                .join(format!("batch-{:020}.json", foreign.sequence))
+                .exists()
+        );
+        assert!(
+            !spool_dir
+                .join(format!("batch-{:020}.json", foreign.sequence))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn compatible_unversioned_sealed_batches_are_stamped_in_place() {
+        let start = Utc.with_ymd_and_hms(2026, 10, 9, 12, 0, 0).unwrap();
+        let events = vec![EventRecord {
+            sequence: 1,
+            event_id: "event-1".to_owned(),
+            received_at: start,
+            mapping_ready: true,
+            payload: unknown_event(),
+        }];
+        let record = build_batch(&events, 1, TEST_INSTALLATION).unwrap();
+        let body = record.body.clone();
+        let mut unversioned = serde_json::to_value(&record).unwrap();
+        let object = unversioned.as_object_mut().unwrap();
+        object.remove("schema_version");
+        object.remove("installation_id");
+
+        let dir = tempdir().unwrap();
+        let spool_dir = dir.path().join("spool");
+        fs::create_dir_all(&spool_dir).unwrap();
+        let path = spool_dir.join("batch-00000000000000000001.json");
+        fs::write(&path, serde_json::to_vec(&unversioned).unwrap()).unwrap();
+
+        let spool = Spool::open(spool_dir, TEST_INSTALLATION).unwrap();
+        let restored = spool.oldest_batch().unwrap().unwrap();
+        assert_eq!(restored.body, body);
+        assert_eq!(restored.schema_version, BATCH_SCHEMA_VERSION);
+        assert_eq!(restored.installation_id, TEST_INSTALLATION);
+        let raw: Value = read_json(&path).unwrap();
+        assert_eq!(raw["schema_version"], BATCH_SCHEMA_VERSION);
+        assert_eq!(raw["installation_id"], TEST_INSTALLATION);
     }
 
     #[test]
