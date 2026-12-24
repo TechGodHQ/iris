@@ -103,7 +103,20 @@ impl MockProvider {
     /// and never changes the default mock data.
     #[must_use]
     pub fn with_fixture(mut self, instance_id: &str, source: &str) -> Self {
-        self.fixture = Some(fixture_data(instance_id, source));
+        self.fixture = Some(fixture_data(instance_id, source, instance_id));
+        self
+    }
+
+    /// Attaches the deterministic synthetic fixture whose thread and contact
+    /// ids depend on the source instead of the instance id, so same-type
+    /// instances expose the same thread ids with per-instance content.
+    ///
+    /// This reproduces the documented collision where one thread id exists in
+    /// two configured instances of the same provider type. Development/test
+    /// support only; the default mock data is unchanged.
+    #[must_use]
+    pub fn with_shared_thread_fixture(mut self, instance_id: &str, source: &str) -> Self {
+        self.fixture = Some(fixture_data(instance_id, source, source));
         self
     }
 
@@ -350,15 +363,15 @@ fn _ensure_error_variant_exists() -> IrisError {
 
 /// Build the deterministic synthetic fixture used by cross-surface tests.
 ///
-/// Values depend only on the configured instance id and source, so independent
-/// processes (the compiled CLI, an stdio MCP server and the HTTP runtime)
-/// produce exactly the same ids, timestamps and ordering.
-fn fixture_data(instance_id: &str, source: &str) -> FixtureData {
+/// Values depend only on the configured instance id, source and the id
+/// namespace, so independent processes (the compiled CLI, an stdio MCP server
+/// and the HTTP runtime) produce exactly the same ids, timestamps and ordering.
+fn fixture_data(instance_id: &str, source: &str, id_namespace: &str) -> FixtureData {
     let mut contacts = Vec::new();
     for index in 0..3_u32 {
         let id = Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
-            format!("iris-live-list-fixture:{instance_id}:contact:{index}").as_bytes(),
+            format!("iris-live-list-fixture:{id_namespace}:contact:{index}").as_bytes(),
         );
         contacts.push(Contact {
             id,
@@ -376,7 +389,7 @@ fn fixture_data(instance_id: &str, source: &str) -> FixtureData {
     for (thread_index, day) in [16_u32, 15, 14].into_iter().enumerate() {
         let thread_id = Uuid::new_v5(
             &Uuid::NAMESPACE_OID,
-            format!("iris-live-list-fixture:{instance_id}:thread:{thread_index}").as_bytes(),
+            format!("iris-live-list-fixture:{id_namespace}:thread:{thread_index}").as_bytes(),
         );
         let thread_time = Utc
             .with_ymd_and_hms(2026, 7, day, 12, 0, 0)
@@ -393,11 +406,16 @@ fn fixture_data(instance_id: &str, source: &str) -> FixtureData {
             unread_count: None,
             metadata: serde_json::Value::Null,
         });
+        let message_namespace = if id_namespace == instance_id {
+            instance_id.to_owned()
+        } else {
+            format!("{id_namespace}:{instance_id}")
+        };
         for message_index in 0..3_u32 {
             let message_id = Uuid::new_v5(
                 &Uuid::NAMESPACE_OID,
                 format!(
-                    "iris-live-list-fixture:{instance_id}:thread:{thread_index}:message:{message_index}"
+                    "iris-live-list-fixture:{message_namespace}:thread:{thread_index}:message:{message_index}"
                 )
                 .as_bytes(),
             );

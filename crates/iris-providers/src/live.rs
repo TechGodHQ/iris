@@ -182,14 +182,38 @@ impl LiveQueryService {
     }
 
     /// List messages in a thread, resolving the owning provider first.
+    ///
+    /// A `provider_instance` input is an explicit read directive: the named
+    /// instance is used as-is, the thread must be one it lists, and the owner
+    /// cache is neither consulted nor updated. Without it, ownership discovery
+    /// (with the best-effort cache) is unchanged.
     pub async fn list_messages(
         &self,
         thread_id: &str,
         before: Option<DateTime<Utc>>,
         limit: Option<u32>,
+        provider_instance: Option<&str>,
         owner_cache: Option<&dyn ThreadOwnerCache>,
     ) -> Result<Vec<Message>, LiveQueryError> {
-        let provider = self.provider_for_thread(thread_id, owner_cache).await?;
+        let provider =
+            if let Some(provider_instance) = provider_instance {
+                let provider = self.provider_by_instance(provider_instance)?;
+                let threads = provider.list_threads(None).await.map_err(|error| {
+                    LiveQueryError::Provider {
+                        provider_id: provider.id().to_owned(),
+                        source: error,
+                    }
+                })?;
+                if !threads
+                    .iter()
+                    .any(|thread| thread.id.to_string() == thread_id)
+                {
+                    return Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()));
+                }
+                provider
+            } else {
+                self.provider_for_thread(thread_id, owner_cache).await?
+            };
         let mut messages = provider
             .list_messages(thread_id, before, limit)
             .await
@@ -616,7 +640,7 @@ mod tests {
         ]));
 
         let messages = service
-            .list_messages(&owner_thread.to_string(), None, None, None)
+            .list_messages(&owner_thread.to_string(), None, None, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -639,7 +663,7 @@ mod tests {
             Err(LiveQueryError::UnknownProviderInstance(instance)) if instance == "missing"
         ));
         assert!(matches!(
-            service.list_messages("missing", None, None, None).await,
+            service.list_messages("missing", None, None, None, None).await,
             Err(LiveQueryError::ThreadNotFound(thread_id)) if thread_id == "missing"
         ));
     }
@@ -714,7 +738,7 @@ mod tests {
             ..StaticProvider::default()
         }]));
         let messages = service
-            .list_messages(&thread_id.to_string(), None, None, Some(&cache))
+            .list_messages(&thread_id.to_string(), None, None, None, Some(&cache))
             .await
             .unwrap();
         assert_eq!(messages.len(), 1);
@@ -722,5 +746,67 @@ mod tests {
             cache.cached_owner(&thread_id.to_string()),
             Some("a".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn scoped_message_reads_use_the_named_instance_only() {
+        #[derive(Default)]
+        struct Cache(Mutex<BTreeMap<String, String>>);
+        impl ThreadOwnerCache for Cache {
+            fn cached_owner(&self, thread_id: &str) -> Option<String> {
+                self.0.lock().unwrap().get(thread_id).cloned()
+            }
+            fn remember(&self, provider_id: &str, threads: &[Thread]) {
+                let mut owners = self.0.lock().unwrap();
+                for thread in threads {
+                    owners.insert(thread.id.to_string(), provider_id.to_owned());
+                }
+            }
+        }
+
+        let thread_id = Uuid::new_v4();
+        let cache = Cache::default();
+        let service = LiveQueryService::new(providers(vec![
+            StaticProvider {
+                instance_id: "a".to_owned(),
+                threads: vec![thread(thread_id, "email", 16)],
+                messages: vec![message(Uuid::new_v4(), thread_id, "email", 16, "from-a")],
+                ..StaticProvider::default()
+            },
+            StaticProvider {
+                instance_id: "b".to_owned(),
+                threads: vec![thread(thread_id, "email", 16)],
+                messages: vec![message(Uuid::new_v4(), thread_id, "email", 16, "from-b")],
+                ..StaticProvider::default()
+            },
+        ]));
+        let from_b = service
+            .list_messages(&thread_id.to_string(), None, None, Some("b"), Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(from_b[0].body, "from-b");
+        let from_a = service
+            .list_messages(&thread_id.to_string(), None, None, Some("a"), Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(from_a[0].body, "from-a");
+        assert_eq!(
+            cache.cached_owner(&thread_id.to_string()),
+            None,
+            "a scoped read must not write the owner cache"
+        );
+        assert!(matches!(
+            service
+                .list_messages(&thread_id.to_string(), None, None, Some("missing"), Some(&cache))
+                .await,
+            Err(LiveQueryError::UnknownProviderInstance(instance)) if instance == "missing"
+        ));
+        let absent = Uuid::new_v4();
+        assert!(matches!(
+            service
+                .list_messages(&absent.to_string(), None, None, Some("a"), Some(&cache))
+                .await,
+            Err(LiveQueryError::ThreadNotFound(thread_id)) if thread_id == absent.to_string()
+        ));
     }
 }

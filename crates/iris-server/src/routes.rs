@@ -458,7 +458,13 @@ async fn list_messages(
     let q = parse_list_query("list_messages", &input)?;
     let service = LiveQueryService::new(state.providers.clone());
     let messages = service
-        .list_messages(&thread_id, q.before, q.limit, Some(state))
+        .list_messages(
+            &thread_id,
+            q.before,
+            q.limit,
+            q.provider_instance.as_deref(),
+            Some(state),
+        )
         .await
         .map_err(live_query_error)?;
     Ok(Json(messages))
