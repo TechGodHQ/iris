@@ -22,6 +22,11 @@ operations:
         type: string
         required: false
         location: query
+      - name: provider_instance
+        description: Exact configured provider instance id from `GET /providers`; when set, reads this thread only from that instance and never falls back to another.
+        type: string
+        required: false
+        location: query
   - name: list_threads
     description: List conversation threads across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     method: GET

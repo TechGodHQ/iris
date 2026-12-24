@@ -46,7 +46,7 @@ impl GeneratedCommand {
 
     pub fn parameters_json(&self) -> serde_json::Value {
         match self {
-            Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone()}),
+            Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone(), "provider_instance": args.provider_instance.clone()}),
             Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
@@ -70,6 +70,9 @@ pub struct ListMessagesArgs {
     /// Return messages older than this timestamp cursor.
     #[arg(long)]
     pub before: Option<String>,
+    /// Exact configured provider instance id from `GET /providers`; when set, reads this thread only from that instance and never falls back to another.
+    #[arg(long)]
+    pub provider_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
