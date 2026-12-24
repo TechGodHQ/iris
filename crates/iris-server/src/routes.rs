@@ -415,8 +415,12 @@ async fn list_threads(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Thread>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query(&input)?;
-    let cursor = parse_optional_timestamp_cursor(q.cursor.as_deref())?;
-    let limit = if cursor.is_some() { None } else { q.limit };
+    // Both documented cursor forms — a bare RFC3339 timestamp and
+    // `<RFC3339>|<source>|<thread_uuid>` — are parsed by
+    // `threads_after_cursor` after the global merge. Any cursor still
+    // requests unbounded provider pages so the global sort can place
+    // timestamp ties before the cursor is applied.
+    let limit = if q.cursor.is_some() { None } else { q.limit };
     let mut all_threads = Vec::new();
     for (provider, threads) in query_all_providers(state, move |provider| async move {
         provider.list_threads(limit).await
@@ -432,8 +436,8 @@ async fn list_threads(
             .then_with(|| a.source.cmp(&b.source))
             .then_with(|| a.id.cmp(&b.id))
     });
-    if let Some(cursor) = q.cursor {
-        all_threads = threads_after_cursor(all_threads, &cursor)?;
+    if let Some(cursor) = q.cursor.as_deref() {
+        all_threads = threads_after_cursor(all_threads, cursor)?;
     }
     truncate_limit(&mut all_threads, q.limit);
     Ok(Json(all_threads))
@@ -836,18 +840,6 @@ fn truncate_limit<T>(items: &mut Vec<T>, limit: Option<u32>) {
     if let Some(limit) = limit {
         items.truncate(limit as usize);
     }
-}
-
-fn parse_optional_timestamp_cursor(
-    cursor: Option<&str>,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, (StatusCode, Json<ErrorResponse>)> {
-    cursor
-        .map(|value| {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-                .map_err(bad_request)
-        })
-        .transpose()
 }
 
 fn contacts_after_cursor(
@@ -1913,6 +1905,100 @@ mod tests {
             threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
             vec![newest, middle]
         );
+    }
+
+    #[tokio::test]
+    async fn list_threads_accepts_documented_compound_cursor_across_timestamp_ties() {
+        let email = Uuid::new_v4();
+        let sms = Uuid::new_v4();
+        let telegram = Uuid::new_v4();
+        let state = state(vec![FakeProvider::new("mixed", "Mixed").with_threads(
+            vec![
+                thread(telegram, "telegram", 16),
+                thread(email, "email", 16),
+                thread(sms, "sms", 16),
+            ],
+        )]);
+
+        let cursor = format!("2026-07-16T12:00:00Z|email|{email}");
+        let Json(threads) = list_threads(
+            &state,
+            input(&[("cursor", cursor.as_str()), ("limit", "10")]),
+        )
+        .await
+        .expect("documented compound cursor must be accepted");
+
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![sms, telegram],
+            "cursor on the first tied thread must return the remaining ties in sorted order"
+        );
+
+        let Json(page) = list_threads(
+            &state,
+            input(&[("cursor", cursor.as_str()), ("limit", "1")]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![sms],
+            "limit must truncate the cursor-filtered page"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_threads_bare_timestamp_cursor_keeps_existing_filter_behavior() {
+        let oldest = Uuid::new_v4();
+        let middle = Uuid::new_v4();
+        let newest = Uuid::new_v4();
+        let state = state(vec![FakeProvider::new("mixed", "Mixed").with_threads(
+            vec![
+                thread(oldest, "email", 10),
+                thread(newest, "email", 16),
+                thread(middle, "email", 12),
+            ],
+        )]);
+
+        let Json(threads) = list_threads(
+            &state,
+            input(&[("cursor", "2026-07-15T00:00:00Z"), ("limit", "1")]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![middle],
+            "bare cursor keeps only strictly older threads, then applies limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_threads_malformed_or_unknown_cursors_still_return_bad_request() {
+        let state = state(vec![
+            FakeProvider::new("mixed", "Mixed").with_threads(vec![thread(
+                Uuid::new_v4(),
+                "email",
+                16,
+            )]),
+        ]);
+        let missing = format!("2026-07-16T12:00:00Z|email|{}", Uuid::new_v4());
+
+        for cursor in [
+            "not-a-cursor",
+            "2026-07-16T12:00:00Z|email",
+            "2026-07-16T12:00:00Z|email|not-a-uuid",
+            missing.as_str(),
+        ] {
+            let (status, Json(body)) = list_threads(&state, input(&[("cursor", cursor)]))
+                .await
+                .expect_err("cursor must be rejected");
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "cursor: {cursor}");
+            assert_ne!(body.error, "");
+        }
     }
 
     #[tokio::test]
