@@ -20,7 +20,7 @@ use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
     MessageProvider, OutboundMessage, ProviderCapability, RetainedError, Thread,
 };
-use iris_providers::RetainedQueryService;
+use iris_providers::{LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -424,51 +424,17 @@ async fn list_threads(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Thread>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query("list_threads", &input)?;
-    // Both documented cursor forms — a bare RFC3339 timestamp and
-    // `<RFC3339>|<source>|<thread_uuid>` — are parsed by
-    // `threads_after_cursor` after the global merge. Any cursor still
-    // requests unbounded provider pages so the global sort can place
-    // timestamp ties before the cursor is applied.
-    let limit = if q.cursor.is_some() { None } else { q.limit };
-    let mut all_threads = Vec::new();
-    if let Some(provider_instance) = q.provider_instance.as_deref() {
-        let provider = state
-            .providers
-            .iter()
-            .find(|provider| provider.id() == provider_instance)
-            .map(Arc::clone)
-            .ok_or_else(|| {
-                bad_request(format!(
-                    "unknown provider_instance '{provider_instance}': use an exact id from GET /providers"
-                ))
-            })?;
-        let threads = provider
-            .list_threads(limit)
-            .await
-            .map_err(|error| provider_error(provider.id(), &error))?;
-        cache_thread_owners(state, provider.id(), &threads);
-        all_threads.extend(threads);
-    } else {
-        for (provider, threads) in query_all_providers(state, move |provider| async move {
-            provider.list_threads(limit).await
-        })
-        .await?
-        {
-            cache_thread_owners(state, provider.id(), &threads);
-            all_threads.extend(threads);
-        }
-    }
-    all_threads.sort_by(|a, b| {
-        b.last_message_at
-            .cmp(&a.last_message_at)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    if let Some(cursor) = q.cursor.as_deref() {
-        all_threads = threads_after_cursor(all_threads, cursor)?;
-    }
-    truncate_limit(&mut all_threads, q.limit);
-    Ok(Json(all_threads))
+    let service = LiveQueryService::new(state.providers.clone());
+    let threads = service
+        .list_threads(
+            q.limit,
+            q.cursor.as_deref(),
+            q.provider_instance.as_deref(),
+            Some(state),
+        )
+        .await
+        .map_err(live_query_error)?;
+    Ok(Json(threads))
 }
 
 async fn list_contacts(
@@ -476,26 +442,12 @@ async fn list_contacts(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Contact>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query("list_contacts", &input)?;
-    let mut all_contacts = Vec::new();
-    for (_, contacts) in query_all_providers(state, |provider| async move {
-        provider.list_contacts(None).await
-    })
-    .await?
-    {
-        all_contacts.extend(contacts);
-    }
-    all_contacts.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.source_id.cmp(&b.source_id))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    if let Some(cursor) = q.cursor {
-        all_contacts = contacts_after_cursor(all_contacts, &cursor)?;
-    }
-    truncate_limit(&mut all_contacts, q.limit);
-    Ok(Json(all_contacts))
+    let service = LiveQueryService::new(state.providers.clone());
+    let contacts = service
+        .list_contacts(q.limit, q.cursor.as_deref())
+        .await
+        .map_err(live_query_error)?;
+    Ok(Json(contacts))
 }
 
 async fn list_messages(
@@ -504,13 +456,11 @@ async fn list_messages(
 ) -> Result<Json<Vec<Message>>, (StatusCode, Json<ErrorResponse>)> {
     let thread_id = required_path(&input, "thread_id")?;
     let q = parse_list_query("list_messages", &input)?;
-    let provider = provider_for_thread(state, &thread_id).await?;
-    let mut messages = provider
-        .list_messages(&thread_id, q.before, q.limit)
+    let service = LiveQueryService::new(state.providers.clone());
+    let messages = service
+        .list_messages(&thread_id, q.before, q.limit, Some(state))
         .await
-        .map_err(|error| provider_error(provider.id(), &error))?;
-    messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
-    truncate_limit(&mut messages, q.limit);
+        .map_err(live_query_error)?;
     Ok(Json(messages))
 }
 
@@ -783,57 +733,21 @@ async fn provider_for_thread(
     ))
 }
 
-/// Run one read against every provider at the same time and return the
-/// results in provider order.
-///
-/// Each provider's read runs as its own task, so a slow mailbox no longer
-/// holds up the others: with many email instances the request takes about as
-/// long as the slowest provider instead of the sum of all of them. Results
-/// keep provider order and the first failing provider (in that order) still
-/// decides the error, so responses match the earlier one-by-one loop.
-async fn query_all_providers<T, F, Fut>(
-    state: &AppState,
-    read: F,
-) -> Result<Vec<(Arc<dyn MessageProvider>, Vec<T>)>, (StatusCode, Json<ErrorResponse>)>
-where
-    T: Send + 'static,
-    F: Fn(Arc<dyn MessageProvider>) -> Fut,
-    Fut: std::future::Future<Output = iris_core::Result<Vec<T>>> + Send + 'static,
-{
-    let tasks: Vec<_> = state
-        .providers
-        .iter()
-        .map(|provider| {
-            let provider = Arc::clone(provider);
-            (Arc::clone(&provider), tokio::spawn(read(provider)))
-        })
-        .collect();
-    let mut results = Vec::with_capacity(tasks.len());
-    let mut first_error = None;
-    for (provider, task) in tasks {
-        let outcome = task.await.unwrap_or_else(|error| {
-            Err(IrisError::Provider {
-                provider: provider.id().to_string(),
-                message: format!("provider task failed: {error}"),
-            })
-        });
-        match outcome {
-            Ok(items) => results.push((provider, items)),
-            Err(error) => {
-                if first_error.is_none() {
-                    first_error = Some(provider_error(provider.id(), &error));
-                }
-            }
-        }
-    }
-    first_error.map_or_else(|| Ok(results), Err)
-}
-
 fn cache_thread_owners(state: &AppState, provider_id: &str, threads: &[Thread]) {
     if let Ok(mut owners) = state.thread_owners.write() {
         for thread in threads {
             owners.insert(thread.id.to_string(), provider_id.to_string());
         }
+    }
+}
+
+impl ThreadOwnerCache for AppState {
+    fn cached_owner(&self, thread_id: &str) -> Option<String> {
+        cached_thread_owner(self, thread_id)
+    }
+
+    fn remember(&self, provider_id: &str, threads: &[Thread]) {
+        cache_thread_owners(self, provider_id, threads);
     }
 }
 
@@ -864,74 +778,30 @@ fn provider_by_id(
         })
 }
 
-fn truncate_limit<T>(items: &mut Vec<T>, limit: Option<u32>) {
-    if let Some(limit) = limit {
-        items.truncate(limit as usize);
-    }
-}
-
-fn contacts_after_cursor(
-    contacts: Vec<Contact>,
-    cursor: &str,
-) -> Result<Vec<Contact>, (StatusCode, Json<ErrorResponse>)> {
-    let cursor = uuid::Uuid::parse_str(cursor).map_err(bad_request)?;
-    let Some(index) = contacts.iter().position(|contact| contact.id == cursor) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
+fn live_query_error(error: LiveQueryError) -> (StatusCode, Json<ErrorResponse>) {
+    match error {
+        LiveQueryError::Provider {
+            provider_id,
+            source,
+        } => provider_error(&provider_id, &source),
+        LiveQueryError::UnknownProviderInstance(provider_instance) => bad_request(format!(
+            "unknown provider_instance '{provider_instance}': use an exact id from GET /providers"
+        )),
+        LiveQueryError::ThreadNotFound(thread_id) => (
+            StatusCode::NOT_FOUND,
             Json(ErrorResponse {
-                error: format!("contact cursor not found: {cursor}"),
+                error: format!("thread not found: {thread_id}"),
             }),
-        ));
-    };
-    Ok(contacts.into_iter().skip(index + 1).collect())
-}
-
-fn threads_after_cursor(
-    threads: Vec<Thread>,
-    cursor: &str,
-) -> Result<Vec<Thread>, (StatusCode, Json<ErrorResponse>)> {
-    if let Some((timestamp, source, id)) = parse_thread_cursor(cursor)? {
-        let Some(index) = threads.iter().position(|thread| {
-            thread.last_message_at == timestamp && thread.source == source && thread.id == id
-        }) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("thread cursor not found: {cursor}"),
-                }),
-            ));
-        };
-        return Ok(threads.into_iter().skip(index + 1).collect());
+        ),
+        LiveQueryError::ThreadCursorInvalid(message)
+        | LiveQueryError::ContactCursorInvalid(message) => bad_request(message),
+        LiveQueryError::ThreadCursorNotFound(cursor) => {
+            bad_request(format!("thread cursor not found: {cursor}"))
+        }
+        LiveQueryError::ContactCursorNotFound(cursor) => {
+            bad_request(format!("contact cursor not found: {cursor}"))
+        }
     }
-
-    let timestamp = chrono::DateTime::parse_from_rfc3339(cursor)
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-        .map_err(bad_request)?;
-    Ok(threads
-        .into_iter()
-        .filter(|thread| thread.last_message_at < timestamp)
-        .collect())
-}
-
-type ThreadCursor = (chrono::DateTime<chrono::Utc>, String, uuid::Uuid);
-
-fn parse_thread_cursor(
-    cursor: &str,
-) -> Result<Option<ThreadCursor>, (StatusCode, Json<ErrorResponse>)> {
-    let parts: Vec<_> = cursor.split('|').collect();
-    if parts.len() == 1 {
-        return Ok(None);
-    }
-    if parts.len() != 3 {
-        return Err(bad_request(
-            "thread cursor must be RFC3339 or '<RFC3339>|<source>|<uuid>'",
-        ));
-    }
-    let timestamp = chrono::DateTime::parse_from_rfc3339(parts[0])
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-        .map_err(bad_request)?;
-    let id = uuid::Uuid::parse_str(parts[2]).map_err(bad_request)?;
-    Ok(Some((timestamp, parts[1].to_string(), id)))
 }
 
 fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<ErrorResponse>) {

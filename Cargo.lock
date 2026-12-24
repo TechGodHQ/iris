@@ -1034,6 +1034,7 @@ dependencies = [
  "dirs",
  "iris-audit",
  "iris-core",
+ "iris-mcp",
  "iris-providers",
  "iris-server",
  "iris-storage",
