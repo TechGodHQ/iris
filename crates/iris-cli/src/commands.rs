@@ -8,6 +8,7 @@ use iris_core::{
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
 };
+use iris_providers::live::LiveQueryService;
 use iris_providers::retained::{RetainedQueryService, retained_error_json};
 
 use crate::generated;
@@ -137,29 +138,15 @@ fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfigurati
 }
 
 async fn list_threads(args: generated::ListThreadsArgs) -> anyhow::Result<()> {
-    let providers = get_providers(&attachment_store())?;
-    let providers: Vec<_> = match args.provider_instance.as_deref() {
-        Some(provider_instance) => {
-            let matching: Vec<_> = providers
-                .into_iter()
-                .filter(|provider| provider.id() == provider_instance)
-                .collect();
-            if matching.is_empty() {
-                anyhow::bail!(
-                    "unknown provider_instance '{provider_instance}': use an exact id from `iris providers`"
-                );
-            }
-            matching
-        }
-        None => providers,
-    };
-    let mut threads = Vec::new();
-    for provider in providers {
-        threads.extend(provider.list_threads(args.limit).await?);
-    }
-    if let Some(limit) = args.limit {
-        threads.truncate(limit as usize);
-    }
+    let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let threads = service
+        .list_threads(
+            args.limit,
+            args.cursor.as_deref(),
+            args.provider_instance.as_deref(),
+            None,
+        )
+        .await?;
     print_json(&threads)
 }
 
@@ -170,28 +157,18 @@ async fn list_messages(args: generated::ListMessagesArgs) -> anyhow::Result<()> 
         .map(chrono::DateTime::parse_from_rfc3339)
         .transpose()?
         .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
-    let mut messages = Vec::new();
-    for provider in get_providers(&attachment_store())? {
-        messages.extend(
-            provider
-                .list_messages(&args.thread_id, before, args.limit)
-                .await?,
-        );
-    }
-    if let Some(limit) = args.limit {
-        messages.truncate(limit as usize);
-    }
+    let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let messages = service
+        .list_messages(&args.thread_id, before, args.limit, None)
+        .await?;
     print_json(&messages)
 }
 
 async fn list_contacts(args: generated::ListContactsArgs) -> anyhow::Result<()> {
-    let mut contacts = Vec::new();
-    for provider in get_providers(&attachment_store())? {
-        contacts.extend(provider.list_contacts(args.limit).await?);
-    }
-    if let Some(limit) = args.limit {
-        contacts.truncate(limit as usize);
-    }
+    let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let contacts = service
+        .list_contacts(args.limit, args.cursor.as_deref())
+        .await?;
     print_json(&contacts)
 }
 

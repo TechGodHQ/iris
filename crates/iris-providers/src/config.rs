@@ -506,7 +506,17 @@ fn build_provider(
         inner: audit.clone(),
     });
     let built: Arc<dyn MessageProvider> = match provider.provider_type.as_str() {
-        "mock" => Arc::new(MockProvider::with_audit(audit.clone())),
+        "mock" => {
+            let mut mock = MockProvider::with_audit(audit.clone());
+            if provider.credentials.contains_key("fixture") {
+                let source = provider
+                    .credentials
+                    .get("source")
+                    .map_or("mock", String::as_str);
+                mock = mock.with_fixture(&provider.id, source);
+            }
+            Arc::new(mock)
+        }
         "telegram" => Arc::new(
             TelegramProvider::from_credentials(&provider.credentials, attachments.clone())?
                 .with_audit(audit.clone()),

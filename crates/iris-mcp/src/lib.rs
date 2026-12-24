@@ -11,6 +11,7 @@ use iris_core::{
     IngestStore, IrisError, Message, MessageProvider, OutboundMessage, RetainedError, RetainedPage,
     Thread,
 };
+use iris_providers::live::LiveQueryService;
 use iris_providers::retained::{RetainedQueryService, retained_error_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -126,66 +127,23 @@ impl McpServer {
 
     async fn list_threads(&self, arguments: &Value) -> anyhow::Result<Vec<Thread>> {
         let args: ListThreadsArgs = serde_json::from_value(arguments.clone())?;
-        let cursor = args
-            .cursor
-            .as_deref()
-            .map(parse_thread_cursor)
-            .transpose()?;
-        let providers: Vec<_> = match args.provider_instance.as_deref() {
-            Some(provider_instance) => {
-                let matching: Vec<_> = self
-                    .providers
-                    .iter()
-                    .filter(|provider| provider.id() == provider_instance)
-                    .collect();
-                if matching.is_empty() {
-                    anyhow::bail!(
-                        "unknown provider_instance '{provider_instance}': use an exact configured provider instance id"
-                    );
-                }
-                matching
-            }
-            None => self.providers.iter().collect(),
-        };
-        let mut threads = Vec::new();
-        for provider in providers {
-            threads.extend(
-                provider
-                    .list_threads(if cursor.is_some() { None } else { args.limit })
-                    .await?,
-            );
-        }
-        threads.sort_by(|a, b| {
-            b.last_message_at
-                .cmp(&a.last_message_at)
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        if let Some(cursor) = cursor {
-            threads = threads_after_cursor(threads, &cursor)?;
-        }
-        truncate_limit(&mut threads, args.limit);
-        Ok(threads)
+        let service = LiveQueryService::new(self.providers.clone());
+        Ok(service
+            .list_threads(
+                args.limit,
+                args.cursor.as_deref(),
+                args.provider_instance.as_deref(),
+                None,
+            )
+            .await?)
     }
 
     async fn list_contacts(&self, arguments: &Value) -> anyhow::Result<Vec<Contact>> {
         let args: ListContactsArgs = serde_json::from_value(arguments.clone())?;
-        let mut contacts = Vec::new();
-        for provider in &self.providers {
-            contacts.extend(provider.list_contacts(args.limit).await?);
-        }
-        contacts.sort_by(|a, b| {
-            a.display_name
-                .cmp(&b.display_name)
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.source_id.cmp(&b.source_id))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        if let Some(cursor) = args.cursor.as_deref() {
-            contacts = contacts_after_cursor(contacts, cursor)?;
-        }
-        truncate_limit(&mut contacts, args.limit);
-        Ok(contacts)
+        let service = LiveQueryService::new(self.providers.clone());
+        Ok(service
+            .list_contacts(args.limit, args.cursor.as_deref())
+            .await?)
     }
 
     async fn list_messages(&self, arguments: &Value) -> anyhow::Result<Vec<Message>> {
@@ -196,13 +154,10 @@ impl McpServer {
             .map(chrono::DateTime::parse_from_rfc3339)
             .transpose()?
             .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
-        let provider = self.provider_for_thread(&args.thread_id).await?;
-        let mut messages = provider
-            .list_messages(&args.thread_id, before, args.limit)
-            .await?;
-        messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
-        truncate_limit(&mut messages, args.limit);
-        Ok(messages)
+        let service = LiveQueryService::new(self.providers.clone());
+        Ok(service
+            .list_messages(&args.thread_id, before, args.limit, None)
+            .await?)
     }
 
     fn retained_service(&self) -> std::result::Result<RetainedQueryService, IrisError> {
@@ -397,12 +352,6 @@ fn error_response(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn truncate_limit<T>(items: &mut Vec<T>, limit: Option<u32>) {
-    if let Some(limit) = limit {
-        items.truncate(limit as usize);
-    }
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListThreadsArgs {
@@ -429,62 +378,6 @@ struct ListMessagesV2Args {
 struct ListPageArgs {
     limit: Option<u32>,
     cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ThreadCursor {
-    timestamp: chrono::DateTime<chrono::Utc>,
-    source: Option<String>,
-    id: Option<uuid::Uuid>,
-}
-
-fn contacts_after_cursor(contacts: Vec<Contact>, cursor: &str) -> anyhow::Result<Vec<Contact>> {
-    let cursor = uuid::Uuid::parse_str(cursor)?;
-    let Some(index) = contacts.iter().position(|contact| contact.id == cursor) else {
-        anyhow::bail!("contact cursor not found: {cursor}");
-    };
-    Ok(contacts.into_iter().skip(index + 1).collect())
-}
-
-fn threads_after_cursor(
-    threads: Vec<Thread>,
-    cursor: &ThreadCursor,
-) -> anyhow::Result<Vec<Thread>> {
-    let Some(source) = cursor.source.as_deref() else {
-        return Ok(threads
-            .into_iter()
-            .filter(|thread| thread.last_message_at < cursor.timestamp)
-            .collect());
-    };
-    let id = cursor.id.expect("composite cursor includes thread id");
-    let Some(index) = threads.iter().position(|thread| {
-        thread.last_message_at == cursor.timestamp && thread.source == source && thread.id == id
-    }) else {
-        anyhow::bail!(
-            "thread cursor not found: {}|{}|{}",
-            cursor.timestamp.to_rfc3339(),
-            source,
-            id
-        );
-    };
-    Ok(threads.into_iter().skip(index + 1).collect())
-}
-
-fn parse_thread_cursor(cursor: &str) -> anyhow::Result<ThreadCursor> {
-    let parts: Vec<_> = cursor.split('|').collect();
-    match parts.as_slice() {
-        [timestamp] => Ok(ThreadCursor {
-            timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&chrono::Utc),
-            source: None,
-            id: None,
-        }),
-        [timestamp, source, id] => Ok(ThreadCursor {
-            timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&chrono::Utc),
-            source: Some((*source).to_string()),
-            id: Some(uuid::Uuid::parse_str(id)?),
-        }),
-        _ => anyhow::bail!("thread cursor must be RFC3339 or '<RFC3339>|<source>|<uuid>'"),
-    }
 }
 
 #[derive(Debug, Deserialize)]
