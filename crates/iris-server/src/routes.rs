@@ -1997,7 +1997,7 @@ mod tests {
                 .expect_err("cursor must be rejected");
 
             assert_eq!(status, StatusCode::BAD_REQUEST, "cursor: {cursor}");
-            assert!(!body.error.is_empty());
+            assert_ne!(body.error, "");
         }
     }
 
