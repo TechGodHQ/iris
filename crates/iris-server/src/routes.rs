@@ -23,15 +23,24 @@ use iris_core::{
 use iris_providers::RetainedQueryService;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::app::AppState;
+
+/// Generated MCP/operation manifest with the per-operation parameter
+/// locations table. It is the source of truth for which query keys each
+/// operation declares.
+const GENERATED_MCP_MANIFEST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../generated/mcp.json"
+));
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListQuery {
     pub limit: Option<u32>,
     pub before: Option<chrono::DateTime<chrono::Utc>>,
     pub cursor: Option<String>,
+    pub provider_instance: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -414,7 +423,7 @@ async fn list_threads(
     state: &AppState,
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Thread>>, (StatusCode, Json<ErrorResponse>)> {
-    let q = parse_list_query(&input)?;
+    let q = parse_list_query("list_threads", &input)?;
     // Both documented cursor forms — a bare RFC3339 timestamp and
     // `<RFC3339>|<source>|<thread_uuid>` — are parsed by
     // `threads_after_cursor` after the global merge. Any cursor still
@@ -422,13 +431,32 @@ async fn list_threads(
     // timestamp ties before the cursor is applied.
     let limit = if q.cursor.is_some() { None } else { q.limit };
     let mut all_threads = Vec::new();
-    for (provider, threads) in query_all_providers(state, move |provider| async move {
-        provider.list_threads(limit).await
-    })
-    .await?
-    {
+    if let Some(provider_instance) = q.provider_instance.as_deref() {
+        let provider = state
+            .providers
+            .iter()
+            .find(|provider| provider.id() == provider_instance)
+            .map(Arc::clone)
+            .ok_or_else(|| {
+                bad_request(format!(
+                    "unknown provider_instance '{provider_instance}': use an exact id from GET /providers"
+                ))
+            })?;
+        let threads = provider
+            .list_threads(limit)
+            .await
+            .map_err(|error| provider_error(provider.id(), &error))?;
         cache_thread_owners(state, provider.id(), &threads);
         all_threads.extend(threads);
+    } else {
+        for (provider, threads) in query_all_providers(state, move |provider| async move {
+            provider.list_threads(limit).await
+        })
+        .await?
+        {
+            cache_thread_owners(state, provider.id(), &threads);
+            all_threads.extend(threads);
+        }
     }
     all_threads.sort_by(|a, b| {
         b.last_message_at
@@ -447,7 +475,7 @@ async fn list_contacts(
     state: &AppState,
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Contact>>, (StatusCode, Json<ErrorResponse>)> {
-    let q = parse_list_query(&input)?;
+    let q = parse_list_query("list_contacts", &input)?;
     let mut all_contacts = Vec::new();
     for (_, contacts) in query_all_providers(state, |provider| async move {
         provider.list_contacts(None).await
@@ -475,7 +503,7 @@ async fn list_messages(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Message>>, (StatusCode, Json<ErrorResponse>)> {
     let thread_id = required_path(&input, "thread_id")?;
-    let q = parse_list_query(&input)?;
+    let q = parse_list_query("list_messages", &input)?;
     let provider = provider_for_thread(state, &thread_id).await?;
     let mut messages = provider
         .list_messages(&thread_id, q.before, q.limit)
@@ -945,9 +973,62 @@ const fn capability_name(capability: ProviderCapability) -> &'static str {
     }
 }
 
+/// Query parameter names declared for `operation` in the generated
+/// `generated/mcp.json` locations table.
+///
+/// The table is emitted per operation by Hydra; reading it here keeps the
+/// undeclared-key check aligned with the generated contract instead of a
+/// shared hand-maintained list.
+fn generated_query_parameters(operation: &str) -> &'static std::collections::BTreeSet<String> {
+    static QUERY_PARAMETERS: OnceLock<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = OnceLock::new();
+    let parameters = QUERY_PARAMETERS.get_or_init(|| {
+        let manifest: serde_json::Value = serde_json::from_str(GENERATED_MCP_MANIFEST)
+            .expect("generated mcp.json must be valid JSON");
+        let locations = manifest
+            .get("locations")
+            .and_then(serde_json::Value::as_object)
+            .expect("generated mcp.json must carry a locations table");
+        locations
+            .iter()
+            .map(|(operation, declared)| {
+                let query = declared
+                    .as_object()
+                    .expect("generated operation locations must be an object")
+                    .iter()
+                    .filter(|(_, location)| location.as_str() == Some("query"))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                (operation.clone(), query)
+            })
+            .collect()
+    });
+    parameters
+        .get(operation)
+        .unwrap_or_else(|| panic!("generated mcp.json has no locations for {operation}"))
+}
+
+fn validate_declared_query_keys(
+    operation: &str,
+    input: &generated::GeneratedOperationInput,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let declared = generated_query_parameters(operation);
+    for key in input.query.keys() {
+        if !declared.contains(key) {
+            return Err(bad_request(format!(
+                "undeclared query parameter for {operation}: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_list_query(
+    operation: &str,
     input: &generated::GeneratedOperationInput,
 ) -> Result<ListQuery, (StatusCode, Json<ErrorResponse>)> {
+    validate_declared_query_keys(operation, input)?;
     let limit = input
         .query
         .get("limit")
@@ -963,10 +1044,12 @@ fn parse_list_query(
         })
         .transpose()?;
     let cursor = input.query.get("cursor").cloned();
+    let provider_instance = input.query.get("provider_instance").cloned();
     Ok(ListQuery {
         limit,
         before,
         cursor,
+        provider_instance,
     })
 }
 
@@ -2002,6 +2085,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn http_surfaces_discover_and_route_same_type_instances() {
         let ops_thread = Uuid::new_v4();
         let support_thread = Uuid::new_v4();
@@ -2064,6 +2148,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("email.support"), Some("email.ops")]
         );
+        // Scoping to one instance returns that instance's thread even with
+        // limit=1 and even though the other instance holds the newer thread.
+        let scoped = app
+            .clone()
+            .oneshot(
+                Request::get("/threads?limit=1&provider_instance=email.ops")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped.status(), StatusCode::OK);
+        let scoped: Vec<Thread> =
+            serde_json::from_slice(&to_bytes(scoped.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            scoped
+                .iter()
+                .map(|thread| (thread.id, thread.provider_instance.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(ops_thread, Some("email.ops"))]
+        );
         let contacts = app
             .clone()
             .oneshot(Request::get("/contacts").body(Body::empty()).unwrap())
@@ -2101,6 +2207,159 @@ mod tests {
         );
         assert_eq!(ops.recorded_outbound().len(), 1);
         assert!(support.recorded_outbound().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_threads_provider_instance_scopes_pages_and_validates() {
+        let ops_first = Uuid::new_v4();
+        let ops_second = Uuid::new_v4();
+        let ops_third = Uuid::new_v4();
+        let support = Uuid::new_v4();
+        let state = state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Ops Email").with_threads(vec![
+                thread(ops_first, "email", 16),
+                thread(ops_second, "email", 14),
+                thread(ops_third, "email", 12),
+            ]),
+            FakeProvider::new_instance("email.support", "email", "Support Email")
+                .with_threads(vec![thread(support, "email", 20)]),
+            FakeProvider::new_instance("email.empty", "email", "Empty Email"),
+        ]);
+
+        // Unscoped list_threads keeps the global merge and limit order.
+        let Json(unscoped) = list_threads(&state, input(&[("limit", "1")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            unscoped.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![support]
+        );
+
+        // Scoping returns only the named instance up to the limit, even when
+        // another instance holds a newer thread.
+        let Json(scoped) = list_threads(
+            &state,
+            input(&[("provider_instance", "email.ops"), ("limit", "1")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scoped.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_first]
+        );
+        assert_eq!(scoped[0].provider_instance.as_deref(), Some("email.ops"));
+
+        // Paging one instance with limit and cursor returns each of its
+        // threads once and none of another instance.
+        let first_cursor = format!("2026-07-16T12:00:00Z|email|{ops_first}");
+        let Json(page) = list_threads(
+            &state,
+            input(&[
+                ("provider_instance", "email.ops"),
+                ("limit", "1"),
+                ("cursor", first_cursor.as_str()),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_second]
+        );
+        let second_cursor = format!("2026-07-14T12:00:00Z|email|{ops_second}");
+        let Json(page) = list_threads(
+            &state,
+            input(&[
+                ("provider_instance", "email.ops"),
+                ("limit", "1"),
+                ("cursor", second_cursor.as_str()),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_third]
+        );
+        let third_cursor = format!("2026-07-12T12:00:00Z|email|{ops_third}");
+        let Json(page) = list_threads(
+            &state,
+            input(&[
+                ("provider_instance", "email.ops"),
+                ("limit", "1"),
+                ("cursor", third_cursor.as_str()),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.len(), 0);
+
+        // An instance with no threads returns an empty list, not the merge.
+        let Json(empty) = list_threads(&state, input(&[("provider_instance", "email.empty")]))
+            .await
+            .unwrap();
+        assert_eq!(empty.len(), 0);
+
+        // An unknown instance id is a 400 naming the parameter and value.
+        let (status, Json(body)) =
+            list_threads(&state, input(&[("provider_instance", "email.missing")]))
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.error.contains("provider_instance"), "{}", body.error);
+        assert!(body.error.contains("email.missing"), "{}", body.error);
+    }
+
+    #[tokio::test]
+    async fn http_list_operations_reject_undeclared_query_keys() {
+        let thread_id = Uuid::new_v4();
+        let state = state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Ops Email")
+                .with_threads(vec![thread(thread_id, "email", 16)])
+                .with_messages(vec![message(thread_id, "email", 16, "hello")]),
+        ]);
+        let app = router(state);
+
+        let rejected = [
+            ("/threads?bogus_param=1".to_owned(), "bogus_param"),
+            ("/threads?before=2026-07-16T00:00:00Z".to_owned(), "before"),
+            (
+                "/threads?provider_instance=email.ops&bogus_param=1".to_owned(),
+                "bogus_param",
+            ),
+            (
+                "/contacts?provider_instance=email.ops".to_owned(),
+                "provider_instance",
+            ),
+            ("/contacts?before=2026-07-16T00:00:00Z".to_owned(), "before"),
+            (format!("/messages/{thread_id}?cursor=abc"), "cursor"),
+        ];
+        for (uri, key) in rejected {
+            let response = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let error = body["error"].as_str().expect("error text");
+            assert!(error.contains(key), "{uri}: {error}");
+        }
+
+        // Declared query keys keep working on all three list operations.
+        for uri in [
+            "/threads?limit=1".to_owned(),
+            "/contacts?limit=1".to_owned(),
+            format!("/messages/{thread_id}?before=2026-07-17T00:00:00Z"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
     }
 
     #[tokio::test]

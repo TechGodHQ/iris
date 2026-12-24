@@ -47,7 +47,7 @@ impl GeneratedCommand {
     pub fn parameters_json(&self) -> serde_json::Value {
         match self {
             Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone()}),
-            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListThreadsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
@@ -80,6 +80,9 @@ pub struct ListThreadsArgs {
     /// Cursor; use RFC3339 timestamp or `<RFC3339>|<source>|<thread_uuid>` to avoid skipping timestamp ties.
     #[arg(long)]
     pub cursor: Option<String>,
+    /// Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.
+    #[arg(long)]
+    pub provider_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
