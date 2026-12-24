@@ -39,6 +39,11 @@ operations:
         type: string
         required: false
         location: query
+      - name: provider_instance
+        description: Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.
+        type: string
+        required: false
+        location: query
   - name: list_contacts
     description: List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     method: GET

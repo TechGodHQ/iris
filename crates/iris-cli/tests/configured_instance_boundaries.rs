@@ -88,3 +88,59 @@ fn generated_cli_discovers_and_routes_to_named_mock_instances() {
     assert_eq!(entries[0]["event"]["provider"], "mock.ops");
     assert_eq!(entries[0]["event"]["source_id"], "thread-1");
 }
+
+#[test]
+fn generated_cli_list_threads_scopes_to_named_mock_instance() {
+    let temp = tempfile::tempdir().expect("temporary test directory");
+    let config = temp.path().join("iris.toml");
+    let audit = temp.path().join("audit");
+    std::fs::write(
+        &config,
+        "[providers.mock.instances.ops]\n[providers.mock.instances.support]\n",
+    )
+    .expect("write named mock config");
+
+    // list-threads scopes to the named configured instance up to the limit;
+    // another same-type instance is never merged in.
+    for instance in ["mock.ops", "mock.support"] {
+        let listed = run(iris_command(&config, &audit).args([
+            "list-threads",
+            "--limit",
+            "1",
+            "--provider-instance",
+            instance,
+        ]));
+        assert!(
+            listed.status.success(),
+            "scoped list failed for {instance}: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let threads: Vec<serde_json::Value> =
+            serde_json::from_slice(&listed.stdout).expect("list-threads emits JSON");
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert_eq!(threads[0]["provider_instance"], instance);
+    }
+
+    let unscoped = run(iris_command(&config, &audit).args(["list-threads", "--limit", "2"]));
+    assert!(
+        unscoped.status.success(),
+        "unscoped list failed: {}",
+        String::from_utf8_lossy(&unscoped.stderr)
+    );
+    let threads: Vec<serde_json::Value> =
+        serde_json::from_slice(&unscoped.stdout).expect("list-threads emits JSON");
+    assert_eq!(threads.len(), 2, "{threads:?}");
+
+    let unknown = run(iris_command(&config, &audit).args([
+        "list-threads",
+        "--provider-instance",
+        "mock.unknown",
+    ]));
+    assert!(
+        !unknown.status.success(),
+        "unknown provider_instance must fail"
+    );
+    let stderr = String::from_utf8_lossy(&unknown.stderr);
+    assert!(stderr.contains("provider_instance"), "{stderr}");
+    assert!(stderr.contains("mock.unknown"), "{stderr}");
+}

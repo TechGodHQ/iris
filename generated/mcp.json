@@ -31,7 +31,8 @@
     },
     "list_threads": {
       "cursor": "query",
-      "limit": "query"
+      "limit": "query",
+      "provider_instance": "query"
     },
     "list_threads_v2": {
       "cursor": "query",
@@ -84,6 +85,10 @@
           "limit": {
             "description": "Maximum number of threads to return.",
             "type": "integer"
+          },
+          "provider_instance": {
+            "description": "Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.",
+            "type": "string"
           }
         },
         "required": [],

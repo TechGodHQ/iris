@@ -137,8 +137,24 @@ fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfigurati
 }
 
 async fn list_threads(args: generated::ListThreadsArgs) -> anyhow::Result<()> {
+    let providers = get_providers(&attachment_store())?;
+    let providers: Vec<_> = match args.provider_instance.as_deref() {
+        Some(provider_instance) => {
+            let matching: Vec<_> = providers
+                .into_iter()
+                .filter(|provider| provider.id() == provider_instance)
+                .collect();
+            if matching.is_empty() {
+                anyhow::bail!(
+                    "unknown provider_instance '{provider_instance}': use an exact id from `iris providers`"
+                );
+            }
+            matching
+        }
+        None => providers,
+    };
     let mut threads = Vec::new();
-    for provider in get_providers(&attachment_store())? {
+    for provider in providers {
         threads.extend(provider.list_threads(args.limit).await?);
     }
     if let Some(limit) = args.limit {
