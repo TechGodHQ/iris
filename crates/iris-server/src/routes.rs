@@ -2292,13 +2292,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(page.is_empty());
+        assert_eq!(page.len(), 0);
 
         // An instance with no threads returns an empty list, not the merge.
         let Json(empty) = list_threads(&state, input(&[("provider_instance", "email.empty")]))
             .await
             .unwrap();
-        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
 
         // An unknown instance id is a 400 naming the parameter and value.
         let (status, Json(body)) =
