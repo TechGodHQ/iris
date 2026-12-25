@@ -7,6 +7,7 @@
 pub mod config;
 pub mod email;
 pub mod herdr;
+pub mod instagram;
 pub mod live;
 pub mod mock;
 pub mod retained;
