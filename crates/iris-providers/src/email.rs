@@ -557,6 +557,33 @@ fn select_uids(mut uids: Vec<u32>, options: &FetchOptions, max_messages: u32) ->
     uids
 }
 
+/// Group header-only envelopes into listing threads.
+///
+/// `list_threads` and the send-side reply resolution both operate on the same
+/// newest-`max_messages` IMAP window; this helper keeps the listing grouping
+/// rule in one place so a parity fixture can exercise it directly against the
+/// scripted session without a live server.
+fn threads_from_envelopes(messages: Vec<EmailEnvelope>, limit: Option<u32>) -> Vec<Thread> {
+    let mut by_thread = BTreeMap::<String, Thread>::new();
+    for email in messages {
+        let thread = email.to_thread();
+        by_thread
+            .entry(email.thread_key())
+            .and_modify(|existing| {
+                if thread.last_message_at > existing.last_message_at {
+                    existing.last_message_at = thread.last_message_at;
+                }
+                existing.participants.extend(thread.participants.clone());
+                dedupe_contacts(&mut existing.participants);
+            })
+            .or_insert(thread);
+    }
+    let mut threads: Vec<_> = by_thread.into_values().collect();
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
+    threads.truncate(limit.unwrap_or(50) as usize);
+    threads
+}
+
 #[async_trait]
 impl MessageProvider for EmailProvider {
     fn metadata(&self) -> &ProviderMetadata {
@@ -571,23 +598,7 @@ impl MessageProvider for EmailProvider {
                 ..Default::default()
             })
             .await?;
-        let mut by_thread = BTreeMap::<String, Thread>::new();
-        for email in result.messages {
-            let thread = email.to_thread();
-            by_thread
-                .entry(email.thread_key())
-                .and_modify(|existing| {
-                    if thread.last_message_at > existing.last_message_at {
-                        existing.last_message_at = thread.last_message_at;
-                    }
-                    existing.participants.extend(thread.participants.clone());
-                    dedupe_contacts(&mut existing.participants);
-                })
-                .or_insert(thread);
-        }
-        let mut threads: Vec<_> = by_thread.into_values().collect();
-        threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
-        threads.truncate(limit.unwrap_or(50) as usize);
+        let threads = threads_from_envelopes(result.messages, limit);
         self.record(
             AuditAction::Normalize,
             None,
@@ -713,8 +724,19 @@ impl EmailProvider {
                 ..Default::default()
             })
             .await?;
-        let mut messages: Vec<_> = result
-            .messages
+        self.reply_context_from_envelopes(result.messages, thread_id)
+    }
+
+    /// Resolve a reply context from an already-fetched window of envelopes.
+    ///
+    /// This is the exact rule `send_message` applies after the same
+    /// newest-`max_messages` window that `list_threads` reads.
+    fn reply_context_from_envelopes(
+        &self,
+        messages: Vec<EmailEnvelope>,
+        thread_id: &str,
+    ) -> Result<Option<EmailReplyContext>> {
+        let mut messages: Vec<_> = messages
             .into_iter()
             .filter(|email| email.matches_thread(thread_id))
             .collect();
@@ -2499,5 +2521,203 @@ mod tests {
         assert_eq!(from_header.source_id, from_body.source_id);
         assert_eq!(from_header.to_message().id, from_body.to_message().id);
         assert_eq!(from_header.thread_id(), from_body.thread_id());
+    }
+
+    /// Parity fixture for the reported "sending a reply to a listed thread
+    /// returns 404" defect: the mailbox holds more messages than the configured
+    /// `max_messages` window and one listed thread's newest message sits at the
+    /// window edge. Every thread the header-only listing returns must resolve
+    /// reply context from the whole-body send read of the same newest window,
+    /// with the same thread id (no 404), while a thread wholly outside the
+    /// window stays outside it exactly as before.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one deterministic end-to-end window fixture
+    fn send_resolution_matches_listing_past_the_window() {
+        let config = EmailProviderConfig {
+            imap_host: "imap.example.com".into(),
+            smtp_host: "smtp.example.com".into(),
+            username: "alice@example.com".into(),
+            password: "pass".into(),
+            from: "alice@example.com".into(),
+            max_messages: 4,
+            ..EmailProviderConfig::default()
+        };
+        let provider = EmailProvider::new(config, test_store()).expect("provider builds");
+
+        let header = |message_id: &str,
+                      subject: &str,
+                      from: &str,
+                      date: &str,
+                      references: &str|
+         -> Vec<u8> {
+            format!(
+                "Message-ID: <{message_id}>\r\n{references}Subject: {subject}\r\nFrom: {from}\r\nTo: Alice <alice@example.com>\r\nDate: {date}\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        // UIDs 1 and 2 hold the roots of threads a-root and d-root; both fall
+        // outside the four-message window this fixture exercises. a-root still
+        // appears in the window through the References headers of its replies;
+        // d-root has no in-window message and must stay unlisted.
+        let c_root = header(
+            "c-root@example.com",
+            "edge",
+            "Dave <dave@example.com>",
+            "Tue, 14 Jul 2026 10:10:00 +0000",
+            "",
+        );
+        let a_reply = header(
+            "a-reply@example.com",
+            "Re: alpha",
+            "Bob <bob@example.com>",
+            "Tue, 14 Jul 2026 10:15:00 +0000",
+            "References: <a-root@example.com>\r\n",
+        );
+        let b_root = header(
+            "b-root@example.com",
+            "beta",
+            "Carol <carol@example.com>",
+            "Tue, 14 Jul 2026 10:20:00 +0000",
+            "",
+        );
+        let a_reply_two = header(
+            "a-reply2@example.com",
+            "Re: alpha",
+            "Bob <bob@example.com>",
+            "Tue, 14 Jul 2026 10:25:00 +0000",
+            "References: <a-root@example.com> <a-reply@example.com>\r\n",
+        );
+
+        // Six messages, four-message window: UIDs 1 and 2 fall outside it. The
+        // newest (and only) message of the "edge" thread is UID 3, the oldest
+        // UID the window selects.
+        let mut listing_script = mailbox_prelude(b"* SEARCH 1 2 3 4 5 6\r\n");
+        fetch_literal(&mut listing_script, 1, 3, "BODY[HEADER]", &c_root);
+        fetch_literal(&mut listing_script, 2, 4, "BODY[HEADER]", &a_reply);
+        fetch_literal(&mut listing_script, 3, 5, "BODY[HEADER]", &b_root);
+        fetch_literal(&mut listing_script, 4, 6, "BODY[HEADER]", &a_reply_two);
+        listing_script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+
+        let (mut session, listing_written) = scripted_session(listing_script);
+        let window = EmailProvider::fetch_messages_from_session(
+            &mut session,
+            "INBOX",
+            &FetchOptions {
+                limit: None,
+                headers_only: true,
+                ..Default::default()
+            },
+            DEFAULT_PAGE_SIZE,
+            provider.max_messages,
+        )
+        .expect("listing window fetch succeeds");
+        assert_eq!(
+            window.message_uids,
+            vec![3, 4, 5, 6],
+            "listing must read only the newest max_messages UIDs"
+        );
+        let listing_commands = String::from_utf8(listing_written.lock().unwrap().clone()).unwrap();
+        assert!(
+            listing_commands.contains("UID FETCH 3,4,5,6 BODY.PEEK[HEADER]"),
+            "listing must fetch the window headers only: {listing_commands}"
+        );
+
+        let edge_thread_id = window
+            .messages
+            .iter()
+            .find(|message| message.source_id == "c-root@example.com")
+            .expect("edge message in window")
+            .thread_id();
+        let outside_thread_id = uuid_for(b"thread:d-root@example.com");
+        let threads = threads_from_envelopes(window.messages, None);
+        assert_eq!(
+            threads.len(),
+            3,
+            "one thread per thread key in the window: {threads:?}"
+        );
+        assert!(
+            threads.iter().any(|thread| thread.id == edge_thread_id),
+            "a thread whose newest message sits at the window edge must be listed"
+        );
+        assert!(
+            threads.iter().all(|thread| thread.id != outside_thread_id),
+            "a thread wholly outside the window stays outside it"
+        );
+
+        // The send read fetches the same newest window with whole bodies.
+        let full_body = |raw: &[u8], body: &str| -> Vec<u8> {
+            let mut message = raw.to_vec();
+            message.extend_from_slice(body.as_bytes());
+            message
+        };
+        let mut send_script = mailbox_prelude(b"* SEARCH 1 2 3 4 5 6\r\n");
+        fetch_literal(
+            &mut send_script,
+            1,
+            3,
+            "BODY[]",
+            &full_body(&c_root, "edge body\r\n"),
+        );
+        fetch_literal(
+            &mut send_script,
+            2,
+            4,
+            "BODY[]",
+            &full_body(&a_reply, "reply body\r\n"),
+        );
+        fetch_literal(
+            &mut send_script,
+            3,
+            5,
+            "BODY[]",
+            &full_body(&b_root, "beta body\r\n"),
+        );
+        fetch_literal(
+            &mut send_script,
+            4,
+            6,
+            "BODY[]",
+            &full_body(&a_reply_two, "second reply body\r\n"),
+        );
+        send_script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+
+        let (mut session, _written) = scripted_session(send_script);
+        let send_window = EmailProvider::fetch_messages_from_session(
+            &mut session,
+            "INBOX",
+            &FetchOptions {
+                limit: Some(provider.max_messages),
+                ..Default::default()
+            },
+            DEFAULT_PAGE_SIZE,
+            provider.max_messages,
+        )
+        .expect("send window fetch succeeds");
+        assert_eq!(
+            send_window.messages.len(),
+            4,
+            "send must scan the same newest window"
+        );
+        assert_eq!(send_window.message_uids, vec![3, 4, 5, 6]);
+
+        for thread in &threads {
+            let context = provider
+                .reply_context_from_envelopes(send_window.messages.clone(), &thread.id.to_string())
+                .expect("reply context resolution succeeds")
+                .unwrap_or_else(|| {
+                    panic!("listed thread {} must resolve reply context", thread.id)
+                });
+            assert_eq!(
+                context.thread_id, thread.id,
+                "reply context must name the exact listed thread id"
+            );
+        }
+        assert!(
+            provider
+                .reply_context_from_envelopes(send_window.messages, &outside_thread_id.to_string())
+                .expect("outside-window lookup succeeds")
+                .is_none(),
+            "a thread outside the oldest edge must not gain a reply context"
+        );
     }
 }

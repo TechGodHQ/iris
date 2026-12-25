@@ -9,7 +9,7 @@ pub(crate) mod generated {
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, HttpBody, to_bytes},
     extract::{Path, State},
     http::{HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
@@ -382,6 +382,15 @@ pub(crate) async fn execute_generated_operation(
     operation_name: &str,
     input: generated::GeneratedOperationInput,
 ) -> Response {
+    let response = dispatch_generated_operation(state, operation_name, input).await;
+    log_failed_generated_operation(operation_name, response).await
+}
+
+async fn dispatch_generated_operation(
+    state: &AppState,
+    operation_name: &str,
+    input: generated::GeneratedOperationInput,
+) -> Response {
     match operation_name {
         "list_threads" => match list_threads(state, input).await {
             Ok(response) => response.into_response(),
@@ -416,6 +425,92 @@ pub(crate) async fn execute_generated_operation(
             }),
         )
             .into_response(),
+    }
+}
+
+/// Upper bound on the response bytes inspected to recover a declared error
+/// code. Generated-operation error bodies are small JSON objects; a body whose
+/// exact size is unknown or larger is passed through untouched and logged with
+/// a status-derived code.
+const MAX_LOGGED_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// Log exactly one request-level line for every failed generated operation.
+///
+/// The line names the HTTP method, the declared route path, the response status
+/// and a stable error code. It never records request or response bodies,
+/// recipients, addresses or bearer tokens: the response body is inspected only
+/// to recover an already-sanitized machine code (a bare `snake_case` token from
+/// the `error` field); free-text diagnostics fall back to a status-derived code.
+/// Successful responses are returned untouched.
+async fn log_failed_generated_operation(operation_name: &str, response: Response) -> Response {
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    // Buffer only bodies with a known, bounded exact size; anything else is
+    // logged with the status-derived code and passed through untouched.
+    let (error_code, body) = match body.size_hint().exact() {
+        Some(len) if len <= MAX_LOGGED_ERROR_BODY_BYTES as u64 => {
+            let bytes = to_bytes(body, MAX_LOGGED_ERROR_BODY_BYTES)
+                .await
+                .expect("an exact body within the limit fits");
+            (recovered_error_code(status, &bytes), Body::from(bytes))
+        }
+        _ => (status_error_code(status).to_owned(), body),
+    };
+    let (method, path) = generated::GENERATED_ROUTES
+        .iter()
+        .find(|route| route.name == operation_name)
+        .map_or(("UNKNOWN", "unknown"), |route| (route.method, route.path));
+    tracing::error!(
+        method,
+        path,
+        status = status.as_u16(),
+        error_code = %error_code,
+        "generated operation failed"
+    );
+    Response::from_parts(parts, body)
+}
+
+/// Recover a stable machine error code from a failed generated-operation body.
+///
+/// Declared codes (for example `retained_thread_not_found`) are bare
+/// `snake_case` tokens and are safe to log verbatim. Anything else is free text
+/// that can embed user data, so it is replaced by the status-derived code.
+fn recovered_error_code(status: StatusCode, body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.as_str())
+                .map(str::to_owned)
+        })
+        .filter(|code| is_machine_error_code(code))
+        .unwrap_or_else(|| status_error_code(status).to_owned())
+}
+
+fn is_machine_error_code(code: &str) -> bool {
+    let mut bytes = code.bytes();
+    matches!(bytes.next(), Some(first) if first.is_ascii_lowercase())
+        && code.len() <= 64
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+const fn status_error_code(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+        StatusCode::INTERNAL_SERVER_ERROR => "internal_server_error",
+        StatusCode::BAD_GATEWAY => "bad_gateway",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        StatusCode::NOT_IMPLEMENTED => "not_implemented",
+        _ => "http_error",
     }
 }
 
@@ -2359,6 +2454,73 @@ mod tests {
 
         assert_eq!(message.source, "email");
         assert_eq!(message.body, "hello");
+    }
+
+    /// Shared in-memory writer for capturing one test's tracing output.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_send_writes_exactly_one_request_log_line_without_body_details() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || CapturedLogs(writer.clone()))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let app = router(state(vec![FakeProvider::new("email", "Email")]));
+        let unknown_thread = Uuid::new_v4();
+        let request = Request::post(format!("/messages/{unknown_thread}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"body":"SECRET-BODY-MARKER"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        drop(guard);
+
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("generated operation failed"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly one request log line expected: {logs}"
+        );
+        let line = lines[0];
+        assert!(line.contains("method=\"POST\""), "method missing: {line}");
+        assert!(
+            line.contains("path=\"/messages/{thread_id}\""),
+            "route path missing: {line}"
+        );
+        assert!(line.contains("status=404"), "status missing: {line}");
+        assert!(
+            line.contains("error_code=not_found"),
+            "error code missing: {line}"
+        );
+        assert!(
+            !line.contains(&unknown_thread.to_string()),
+            "log must not repeat the requested thread id: {line}"
+        );
+        assert!(
+            !line.contains("SECRET-BODY-MARKER"),
+            "log must not record bodies: {line}"
+        );
     }
 
     #[tokio::test]
