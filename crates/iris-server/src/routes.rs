@@ -1717,6 +1717,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ingest_route_accepts_append_message_mutation_and_idempotent_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let mut batch = ingest_batch("message-event-1");
+        let thread = iris_core::ingested_thread(
+            &test_scope(),
+            "session-bridge",
+            Some("Bridge session".into()),
+            Vec::new(),
+            Utc.with_ymd_and_hms(2026, 7, 3, 12, 0, 0).unwrap(),
+            serde_json::Value::Null,
+        )
+        .unwrap();
+        let sender = iris_core::ingested_contact(
+            &test_scope(),
+            "sender",
+            Some("Sender".into()),
+            None,
+            serde_json::Value::Null,
+        )
+        .unwrap();
+        let message = iris_core::ingested_message(
+            &test_scope(),
+            "session-bridge",
+            "occurrence-1",
+            sender,
+            MessageKind::Text,
+            "bridge message".into(),
+            Vec::new(),
+            Utc.with_ymd_and_hms(2026, 7, 3, 12, 0, 0).unwrap(),
+            false,
+            serde_json::Value::Null,
+        )
+        .unwrap();
+        batch.mutations.push(IngestMutation::UpsertThread(thread));
+        batch.mutations.push(IngestMutation::AppendMessage(message));
+        let body = serde_json::to_vec(&batch).unwrap();
+
+        let applied = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.status(), StatusCode::CREATED);
+
+        let retried = router(ingest_state(store, "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn ingest_route_rejects_unknown_sources_and_unavailable_configuration() {
         let temp = tempfile::tempdir().unwrap();
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
