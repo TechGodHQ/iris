@@ -1,6 +1,7 @@
 //! Local filesystem implementation of Iris's tamper-evident audit trail.
 
 use std::{
+    collections::{HashMap, VecDeque},
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
@@ -31,7 +32,7 @@ impl LocalFsAuditLog {
         }
     }
 
-    async fn read_entries(&self) -> Result<Vec<AuditEntry>> {
+    async fn read_unordered_entries(&self) -> Result<Vec<AuditEntry>> {
         let mut paths = Vec::new();
         collect_jsonl_paths(&self.root, &mut paths).await?;
         let mut unordered: Vec<AuditEntry> = Vec::new();
@@ -44,22 +45,67 @@ impl LocalFsAuditLog {
                 );
             }
         }
+        Ok(unordered)
+    }
 
-        // UUID file names are deliberately opaque, so reconstruct insertion order
-        // from the chain itself rather than relying on directory iteration order.
-        let mut ordered = Vec::with_capacity(unordered.len());
-        let mut expected_previous = None;
-        while let Some(index) = unordered
-            .iter()
-            .position(|entry| entry.prev_hash == expected_previous)
-        {
-            let entry = unordered.remove(index);
-            expected_previous = Some(entry.self_hash.clone());
-            ordered.push(entry);
+    async fn read_entries(&self) -> Result<Vec<AuditEntry>> {
+        Ok(order_chain(self.read_unordered_entries().await?))
+    }
+
+    /// The hash of the newest entry, from the tail marker when it still
+    /// names a stored entry with that hash, otherwise from a full chain read.
+    /// Callers hold both write locks.
+    async fn chain_tail(&self) -> Result<Option<String>> {
+        if let Some(hash) = self.read_tail_marker().await {
+            return Ok(Some(hash));
         }
-        // Preserve malformed/orphaned entries so `verify_chain` can reject them.
-        ordered.extend(unordered);
-        Ok(ordered)
+        Ok(self
+            .read_entries()
+            .await?
+            .last()
+            .map(|entry| entry.self_hash.clone()))
+    }
+
+    async fn read_tail_marker(&self) -> Option<String> {
+        let text = fs::read_to_string(self.root.join(TAIL_MARKER)).await.ok()?;
+        let marker: TailMarker = serde_json::from_str(&text).ok()?;
+        let entry_text = fs::read_to_string(
+            self.root
+                .join(&marker.date)
+                .join(format!("{}.jsonl", marker.id)),
+        )
+        .await
+        .ok()?;
+        let entry: AuditEntry = serde_json::from_str(entry_text.trim()).ok()?;
+        (entry.id == marker.id
+            && entry.self_hash == marker.self_hash
+            && entry_hash(&entry).ok()? == marker.self_hash)
+            .then_some(marker.self_hash)
+    }
+
+    async fn write_tail_marker(&self, date: &str, entry: &AuditEntry) {
+        let marker = TailMarker {
+            id: entry.id,
+            date: date.to_owned(),
+            self_hash: entry.self_hash.clone(),
+        };
+        let root = self.root.clone();
+        let written = match serde_json::to_string(&marker) {
+            Ok(text) => tokio::task::spawn_blocking(move || {
+                let temp = root.join(format!(".{TAIL_MARKER}.tmp"));
+                std::fs::write(&temp, text)?;
+                std::fs::rename(&temp, root.join(TAIL_MARKER))
+            })
+            .await
+            .ok()
+            .and_then(std::result::Result::ok),
+            Err(_) => None,
+        };
+        if written.is_none() {
+            // A missing marker only costs the next writer a full read; a
+            // stale one would fork the chain, so never leave one behind.
+            let _ = fs::remove_file(self.root.join(TAIL_MARKER)).await;
+        }
     }
 
     /// Read a stable snapshot while excluding concurrent writers from every
@@ -103,8 +149,8 @@ impl LocalFsAuditLog {
     ) -> Result<(AuditEntry, RecordOutcome)> {
         let _guard = self.write_lock.lock().await;
         let _file_lock = self.acquire_write_lock().await?;
-        let entries = self.read_entries().await?;
         if let Some((provider, source_id)) = key {
+            let entries = self.read_unordered_entries().await?;
             let duplicate = entries.iter().any(|entry| {
                 entry.event.provider == provider
                     && entry.event.source_id.as_deref() == Some(source_id)
@@ -121,7 +167,7 @@ impl LocalFsAuditLog {
                 ));
             }
         }
-        let previous = entries.last().map(|entry| entry.self_hash.clone());
+        let previous = self.chain_tail().await?;
         let mut entry = AuditEntry {
             id: uuid::Uuid::new_v4(),
             event,
@@ -135,7 +181,11 @@ impl LocalFsAuditLog {
         let mut line =
             serde_json::to_string(&entry).map_err(|e| IrisError::Serialization(e.to_string()))?;
         line.push('\n');
+        // Drop the marker first: if the entry lands but the new marker does
+        // not, the next writer must not chain onto the old tail.
+        let _ = fs::remove_file(self.root.join(TAIL_MARKER)).await;
         write_entry_atomically(dir, entry.id, line).await?;
+        self.write_tail_marker(&date, &entry).await;
         Ok((entry, RecordOutcome::Inserted))
     }
 }
@@ -262,6 +312,55 @@ async fn collect_jsonl_paths(root: &Path, paths: &mut Vec<PathBuf>) -> Result<()
         }
     }
     Ok(())
+}
+
+/// File under the audit root naming the newest entry, so appends do not have
+/// to re-read the whole log. Not a `.jsonl` file, so readers skip it.
+const TAIL_MARKER: &str = ".iris-audit.tail";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TailMarker {
+    id: uuid::Uuid,
+    date: String,
+    self_hash: String,
+}
+
+/// Rebuild insertion order from the hash chain in linear time. UUID file
+/// names are deliberately opaque, so directory order says nothing. Forked or
+/// orphaned entries keep their read order after the chain so `verify_chain`
+/// can reject them.
+fn order_chain(unordered: Vec<AuditEntry>) -> Vec<AuditEntry> {
+    let mut by_previous: HashMap<Option<String>, VecDeque<usize>> = HashMap::new();
+    for (index, entry) in unordered.iter().enumerate() {
+        by_previous
+            .entry(entry.prev_hash.clone())
+            .or_default()
+            .push_back(index);
+    }
+    let mut used = vec![false; unordered.len()];
+    let mut order = Vec::with_capacity(unordered.len());
+    let mut expected_previous: Option<String> = None;
+    while let Some(index) = by_previous
+        .get_mut(&expected_previous)
+        .and_then(VecDeque::pop_front)
+    {
+        used[index] = true;
+        order.push(index);
+        expected_previous = Some(unordered[index].self_hash.clone());
+    }
+    let mut slots: Vec<Option<AuditEntry>> = unordered.into_iter().map(Some).collect();
+    let mut ordered: Vec<AuditEntry> = order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect();
+    ordered.extend(
+        slots
+            .into_iter()
+            .zip(used)
+            .filter(|(_, used)| !used)
+            .filter_map(|(entry, _)| entry),
+    );
+    ordered
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -426,5 +525,55 @@ mod tests {
         second_entry.unwrap();
         assert!(first.verify_chain().await.unwrap());
         assert_eq!(first.query(&AuditFilter::default()).await.unwrap().len(), 2);
+    }
+    #[tokio::test]
+    async fn appends_chain_from_the_tail_marker_and_recover_without_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = LocalFsAuditLog::new(temp.path());
+        let first = log
+            .record(event(AuditAction::Normalize, "one"))
+            .await
+            .unwrap();
+        assert!(temp.path().join(super::TAIL_MARKER).exists());
+        let second = log.record(event(AuditAction::Send, "two")).await.unwrap();
+        assert_eq!(second.prev_hash.as_deref(), Some(first.self_hash.as_str()));
+
+        // Without the marker the next append falls back to a full read.
+        std::fs::remove_file(temp.path().join(super::TAIL_MARKER)).unwrap();
+        let third = log
+            .record(event(AuditAction::Normalize, "three"))
+            .await
+            .unwrap();
+        assert_eq!(third.prev_hash.as_deref(), Some(second.self_hash.as_str()));
+
+        // A marker naming an entry whose hash no longer matches is ignored.
+        std::fs::write(
+            temp.path().join(super::TAIL_MARKER),
+            serde_json::json!({"id": first.id, "date": "2026-08-13", "self_hash": "forged"})
+                .to_string(),
+        )
+        .unwrap();
+        let fourth = log.record(event(AuditAction::Send, "four")).await.unwrap();
+        assert_eq!(fourth.prev_hash.as_deref(), Some(third.self_hash.as_str()));
+
+        assert_eq!(log.query(&AuditFilter::default()).await.unwrap().len(), 4);
+        assert!(log.verify_chain().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn orders_a_long_chain_regardless_of_file_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = LocalFsAuditLog::new(temp.path());
+        let mut recorded = Vec::new();
+        for index in 0..40 {
+            recorded.push(
+                log.record(event(AuditAction::Normalize, &format!("entry-{index}")))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let read = log.query(&AuditFilter::default()).await.unwrap();
+        assert_eq!(read, recorded);
+        assert!(log.verify_chain().await.unwrap());
     }
 }

@@ -6,25 +6,27 @@
 
 use chrono::{DateTime, Utc};
 use iris_core::{
-    AuditAction, AuditEvent, Contact, IngestBatch, IngestMutation, IrisError, Message, MessageKind,
-    Result, Thread,
+    AuditAction, AuditEvent, Contact, IngestBatch, IngestMutation, IngestScope, IrisError, Message,
+    MessageKind, Result, Thread, ingested_contact, ingested_message, ingested_thread,
+    ingested_thread_id,
 };
 use serde_json::{Map, Value, json};
-use uuid::Uuid;
 
 const SOURCE: &str = "herdr";
-const UUID_NAMESPACE: Uuid = Uuid::from_u128(0xc8a4_bec7_f33d_4fb0_93e1_c45e_0dd2_5cf7);
 
 /// A Herdr event paired with bridge-owned replay identity and receipt time.
 ///
 /// Protocol 19 event payloads do not contain an event ID or timestamp. The
 /// bridge must attach both before submitting an event so persistence can dedupe
 /// replayed spool entries without treating a later identical status update as a
-/// duplicate.
+/// duplicate. It must also attach the source-installation identifier that names
+/// this bridge; no installation is ever inferred from the payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HerdrEvent<'a> {
     /// Stable bridge event ID used as the idempotency key.
     pub event_id: &'a str,
+    /// Stable configured source-installation identifier for this bridge.
+    pub installation_id: &'a str,
     /// Protocol-19 `{ event, data }` JSON payload.
     pub payload: &'a Value,
     /// Time the bridge received the event.
@@ -37,7 +39,10 @@ pub enum HerdrIntent {
     /// Create or update a workspace-backed Iris thread.
     UpsertThread(Thread),
     /// Mark a workspace-backed thread as archived.
-    ArchiveThread { thread_id: Uuid, source_id: String },
+    ArchiveThread {
+        thread_id: uuid::Uuid,
+        session_id: String,
+    },
     /// Create or update a detected agent contact.
     UpsertContact(Contact),
     /// Append an agent-status system message.
@@ -59,7 +64,7 @@ pub struct HerdrMapping {
 ///
 /// Unknown future event kinds and malformed payloads are deliberately dropped,
 /// never panicked. Known event kinds with the fields required by their mapping
-/// are converted into deterministic UUIDv5-backed Iris models.
+/// are converted into v1 installation-scoped Iris models.
 #[allow(clippy::map_unwrap_or, clippy::too_many_lines)]
 pub fn map_event(event: &HerdrEvent<'_>) -> HerdrMapping {
     if event.event_id.trim().is_empty() {
@@ -68,6 +73,12 @@ pub fn map_event(event: &HerdrEvent<'_>) -> HerdrMapping {
             intents: dropped("unknown", "missing bridge event_id"),
         };
     }
+    let Ok(scope) = event_scope(event) else {
+        return HerdrMapping {
+            dedupe_key: format!("herdr:{}", event.event_id),
+            intents: dropped("unknown", "missing installation_id"),
+        };
+    };
     let data = event.payload.get("data").and_then(Value::as_object);
     let kind = event
         .payload
@@ -84,25 +95,27 @@ pub fn map_event(event: &HerdrEvent<'_>) -> HerdrMapping {
     let intents = match (kind.as_str(), data) {
         ("workspace_created" | "workspace_updated" | "workspace_metadata_updated", Some(data)) => {
             data.get("workspace")
-                .and_then(|workspace| workspace_thread(workspace, event.received_at))
+                .and_then(|workspace| workspace_thread(&scope, workspace, event.received_at))
                 .map(|thread| vec![HerdrIntent::UpsertThread(thread)])
                 .unwrap_or_else(|| dropped(&kind, "missing workspace identity"))
         }
         ("workspace_renamed", Some(data)) => workspace_id(data)
-            .map(|id| {
-                vec![HerdrIntent::UpsertThread(thread_with_metadata(
+            .and_then(|id| {
+                thread_with_metadata(
+                    &scope,
                     id,
                     data.get("label").and_then(Value::as_str),
                     event.received_at,
                     json!({"event": kind}),
-                ))]
+                )
             })
+            .map(|thread| vec![HerdrIntent::UpsertThread(thread)])
             .unwrap_or_else(|| dropped(&kind, "missing workspace_id")),
         ("workspace_closed", Some(data)) => workspace_id(data)
             .map(|id| {
                 vec![HerdrIntent::ArchiveThread {
-                    thread_id: thread_uuid(id),
-                    source_id: id.to_owned(),
+                    thread_id: ingested_thread_id(&scope, id),
+                    session_id: id.to_owned(),
                 }]
             })
             .unwrap_or_else(|| dropped(&kind, "missing workspace_id")),
@@ -112,13 +125,15 @@ pub fn map_event(event: &HerdrEvent<'_>) -> HerdrMapping {
                 dropped(&kind, "missing workspace identity")
             } else {
                 ids.into_iter()
-                    .map(|id| {
-                        HerdrIntent::UpsertThread(thread_with_metadata(
+                    .filter_map(|id| {
+                        thread_with_metadata(
+                            &scope,
                             id,
                             None,
                             event.received_at,
                             json!({"event": kind, "data": canonical_value(&Value::Object(data.clone()))}),
-                        ))
+                        )
+                        .map(HerdrIntent::UpsertThread)
                     })
                     .collect()
             }
@@ -127,16 +142,18 @@ pub fn map_event(event: &HerdrEvent<'_>) -> HerdrMapping {
             "tab_created" | "tab_closed" | "tab_renamed" | "tab_moved" | "tab_focused",
             Some(data),
         ) => workspace_id_from_tab_event(data)
-            .map(|id| {
-                vec![HerdrIntent::UpsertThread(thread_with_metadata(
+            .and_then(|id| {
+                thread_with_metadata(
+                    &scope,
                     id,
                     None,
                     event.received_at,
                     json!({"event": kind, "data": canonical_value(&Value::Object(data.clone()))}),
-                ))]
+                )
             })
+            .map(|thread| vec![HerdrIntent::UpsertThread(thread)])
             .unwrap_or_else(|| dropped(&kind, "missing workspace_id")),
-        ("pane_moved", Some(data)) => map_pane_moved(&kind, data, event.received_at),
+        ("pane_moved", Some(data)) => map_pane_moved(&scope, &kind, data, event.received_at),
         (
             "pane_created"
             | "pane_updated"
@@ -145,16 +162,18 @@ pub fn map_event(event: &HerdrEvent<'_>) -> HerdrMapping {
             | "pane_agent_detected",
             Some(data),
         ) => workspace_id_from_pane_event(data)
-            .map(|id| {
-                vec![HerdrIntent::UpsertThread(thread_with_metadata(
+            .and_then(|id| {
+                thread_with_metadata(
+                    &scope,
                     id,
                     None,
                     event.received_at,
                     json!({"event": kind, "data": canonical_value(&Value::Object(data.clone()))}),
-                ))]
+                )
             })
+            .map(|thread| vec![HerdrIntent::UpsertThread(thread)])
             .unwrap_or_else(|| dropped(&kind, "missing workspace_id")),
-        ("pane_agent_status_changed", Some(data)) => map_agent_status(&kind, data, event),
+        ("pane_agent_status_changed", Some(data)) => map_agent_status(&scope, &kind, data, event),
         (
             "worktree_created"
             | "worktree_opened"
@@ -185,6 +204,7 @@ pub fn map_ingest_batch(event: &HerdrEvent<'_>) -> Result<IngestBatch> {
             "Herdr ingest event requires a non-empty bridge event_id".into(),
         ));
     }
+    let scope = event_scope(event)?;
     let mapping = map_event(event);
     let dropped_count = mapping
         .intents
@@ -197,9 +217,10 @@ pub fn map_ingest_batch(event: &HerdrEvent<'_>) -> Result<IngestBatch> {
         .filter_map(|intent| match intent {
             HerdrIntent::UpsertContact(contact) => Some(IngestMutation::UpsertContact(contact)),
             HerdrIntent::UpsertThread(thread) => Some(IngestMutation::UpsertThread(thread)),
-            HerdrIntent::ArchiveThread { source_id, .. } => Some(IngestMutation::ArchiveThread {
-                source: SOURCE.to_owned(),
-                source_id,
+            HerdrIntent::ArchiveThread { session_id, .. } => Some(IngestMutation::ArchiveThread {
+                source: scope.source.clone(),
+                installation_id: scope.installation_id.clone(),
+                session_id,
             }),
             HerdrIntent::AppendMessage(message) => Some(IngestMutation::AppendMessage(message)),
             HerdrIntent::Dropped { .. } => None,
@@ -208,7 +229,8 @@ pub fn map_ingest_batch(event: &HerdrEvent<'_>) -> Result<IngestBatch> {
     let mutation_count = mutations.len();
 
     Ok(IngestBatch {
-        source: SOURCE.to_owned(),
+        source: scope.source,
+        installation_id: scope.installation_id,
         replay_key: mapping.dedupe_key.clone(),
         mutations,
         cursor: None,
@@ -222,7 +244,12 @@ pub fn map_ingest_batch(event: &HerdrEvent<'_>) -> Result<IngestBatch> {
     })
 }
 
+fn event_scope(event: &HerdrEvent<'_>) -> Result<IngestScope> {
+    IngestScope::new(SOURCE, event.installation_id)
+}
+
 fn map_agent_status(
+    scope: &IngestScope,
     kind: &str,
     data: &Map<String, Value>,
     event: &HerdrEvent<'_>,
@@ -246,65 +273,75 @@ fn map_agent_status(
         .get("host")
         .and_then(Value::as_str)
         .unwrap_or("unknown-host");
-    let contact = agent_contact(agent, host);
+    let Ok(contact) = agent_contact(scope, agent, host) else {
+        return dropped(kind, "missing agent identity");
+    };
     let labels = sorted_object(data.get("state_labels").and_then(Value::as_object));
     let body = format!("{agent}: {status}{}", labels_suffix(&labels));
-    let message_source_id = event.event_id.to_owned();
-    let message = Message {
-        id: message_uuid(&message_source_id),
-        thread_id: thread_uuid(workspace_id),
-        source: SOURCE.to_owned(),
-        source_id: message_source_id,
-        sender: contact.clone(),
-        kind: MessageKind::System,
+    let Ok(message) = ingested_message(
+        scope,
+        workspace_id,
+        event.event_id,
+        contact.clone(),
+        MessageKind::System,
         body,
-        attachments: Vec::new(),
-        timestamp: event.received_at,
-        is_outbound: false,
-        metadata: json!({
+        Vec::new(),
+        event.received_at,
+        false,
+        json!({
             "event": kind,
             "pane_id": pane_id,
             "agent_status": status,
             "state_labels": labels,
             "data": canonical_value(&Value::Object(data.clone())),
         }),
+    ) else {
+        return dropped(kind, "missing message identity");
+    };
+    let Some(thread) = thread_with_metadata(
+        scope,
+        workspace_id,
+        None,
+        event.received_at,
+        json!({"event": kind, "data": canonical_value(&Value::Object(data.clone()))}),
+    ) else {
+        return dropped(kind, "missing workspace identity");
     };
     vec![
         HerdrIntent::UpsertContact(contact),
-        HerdrIntent::UpsertThread(thread_with_metadata(
-            workspace_id,
-            None,
-            event.received_at,
-            json!({"event": kind, "data": canonical_value(&Value::Object(data.clone()))}),
-        )),
+        HerdrIntent::UpsertThread(thread),
         HerdrIntent::AppendMessage(message),
     ]
 }
 
 fn map_pane_moved(
+    scope: &IngestScope,
     kind: &str,
     data: &Map<String, Value>,
     received_at: DateTime<Utc>,
 ) -> Vec<HerdrIntent> {
     let mut intents = Vec::new();
     if let Some(workspace) = data.get("created_workspace")
-        && let Some(thread) = workspace_thread(workspace, received_at)
+        && let Some(thread) = workspace_thread(scope, workspace, received_at)
     {
         intents.push(HerdrIntent::UpsertThread(thread));
     }
     if let Some(closed_workspace_id) = data.get("closed_workspace_id").and_then(Value::as_str) {
         intents.push(HerdrIntent::ArchiveThread {
-            thread_id: thread_uuid(closed_workspace_id),
-            source_id: closed_workspace_id.to_owned(),
+            thread_id: ingested_thread_id(scope, closed_workspace_id),
+            session_id: closed_workspace_id.to_owned(),
         });
     }
-    if let Some(workspace_id) = workspace_id_from_pane_event(data) {
-        intents.push(HerdrIntent::UpsertThread(thread_with_metadata(
+    if let Some(workspace_id) = workspace_id_from_pane_event(data)
+        && let Some(thread) = thread_with_metadata(
+            scope,
             workspace_id,
             None,
             received_at,
             json!({"event": kind, "data": canonical_value(&Value::Object(data.clone()))}),
-        )));
+        )
+    {
+        intents.push(HerdrIntent::UpsertThread(thread));
     }
     if intents.is_empty() {
         dropped(kind, "missing workspace identity")
@@ -313,47 +350,49 @@ fn map_pane_moved(
     }
 }
 
-fn workspace_thread(value: &Value, received_at: DateTime<Utc>) -> Option<Thread> {
+fn workspace_thread(
+    scope: &IngestScope,
+    value: &Value,
+    received_at: DateTime<Utc>,
+) -> Option<Thread> {
     let workspace = value.as_object()?;
     let id = workspace_id(workspace)?;
-    Some(thread_with_metadata(
+    thread_with_metadata(
+        scope,
         id,
         workspace.get("label").and_then(Value::as_str),
         received_at,
         Value::Object(sorted_object(Some(workspace))),
-    ))
+    )
 }
 
 fn thread_with_metadata(
+    scope: &IngestScope,
     id: &str,
     title: Option<&str>,
     at: DateTime<Utc>,
     metadata: Value,
-) -> Thread {
-    Thread {
-        id: thread_uuid(id),
-        source: SOURCE.to_owned(),
-        provider_instance: None,
-        source_id: id.to_owned(),
-        title: title.map(ToOwned::to_owned),
-        participants: Vec::new(),
-        last_message_at: at,
-        unread_count: None,
+) -> Option<Thread> {
+    ingested_thread(
+        scope,
+        id,
+        title.map(ToOwned::to_owned),
+        Vec::new(),
+        at,
         metadata,
-    }
+    )
+    .ok()
 }
 
-fn agent_contact(agent: &str, host: &str) -> Contact {
-    let source_id = format!("{host}:{agent}");
-    Contact {
-        id: contact_uuid(&source_id),
-        source: SOURCE.to_owned(),
-        provider_instance: None,
-        source_id,
-        display_name: Some(agent.to_owned()),
-        avatar_url: None,
-        metadata: json!({"host": host, "agent": agent}),
-    }
+fn agent_contact(scope: &IngestScope, agent: &str, host: &str) -> Result<Contact> {
+    let actor_id = format!("{host}:{agent}");
+    ingested_contact(
+        scope,
+        &actor_id,
+        Some(agent.to_owned()),
+        None,
+        json!({"host": host, "agent": agent}),
+    )
 }
 
 fn workspace_id(data: &Map<String, Value>) -> Option<&str> {
@@ -446,28 +485,21 @@ fn dropped(kind: &str, reason: &'static str) -> Vec<HerdrIntent> {
     }]
 }
 
-fn thread_uuid(source_id: &str) -> Uuid {
-    Uuid::new_v5(&UUID_NAMESPACE, format!("thread:{source_id}").as_bytes())
-}
-
-fn contact_uuid(source_id: &str) -> Uuid {
-    Uuid::new_v5(&UUID_NAMESPACE, format!("contact:{source_id}").as_bytes())
-}
-
-fn message_uuid(source_id: &str) -> Uuid {
-    Uuid::new_v5(&UUID_NAMESPACE, format!("message:{source_id}").as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone;
     use serde_json::json;
 
+    fn test_scope() -> IngestScope {
+        IngestScope::new(SOURCE, "install-test").unwrap()
+    }
+
     #[allow(clippy::needless_pass_by_value)]
     fn map(id: &str, event: &str, data: Value) -> HerdrMapping {
         map_event(&HerdrEvent {
             event_id: id,
+            installation_id: "install-test",
             payload: &json!({"event": event, "data": data}),
             received_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
         })
@@ -487,12 +519,14 @@ mod tests {
         });
         let batch = map_ingest_batch(&HerdrEvent {
             event_id: "bridge-event-1",
+            installation_id: "install-test",
             payload: &payload,
             received_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
         })
         .unwrap();
 
         assert_eq!(batch.source, "herdr");
+        assert_eq!(batch.installation_id, "install-test");
         assert_eq!(batch.replay_key, "herdr:bridge-event-1");
         assert_eq!(
             batch
@@ -514,6 +548,7 @@ mod tests {
             batch.mutations[2],
             IngestMutation::AppendMessage(_)
         ));
+        batch.validate_scope().unwrap();
     }
 
     #[test]
@@ -521,6 +556,7 @@ mod tests {
         let payload = json!({"event": "pane_output_changed", "data": {}});
         let batch = map_ingest_batch(&HerdrEvent {
             event_id: "bridge-event-2",
+            installation_id: "install-test",
             payload: &payload,
             received_at: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
         })
@@ -541,6 +577,21 @@ mod tests {
         assert!(matches!(
             map_ingest_batch(&HerdrEvent {
                 event_id: " ",
+                installation_id: "install-test",
+                payload: &payload,
+                received_at: Utc::now(),
+            }),
+            Err(IrisError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn ingest_batch_rejects_missing_installation_identity() {
+        let payload = json!({"event": "pane_output_changed", "data": {}});
+        assert!(matches!(
+            map_ingest_batch(&HerdrEvent {
+                event_id: "evt-1",
+                installation_id: " ",
                 payload: &payload,
                 received_at: Utc::now(),
             }),
@@ -564,9 +615,15 @@ mod tests {
             panic!("message intent")
         };
         assert_eq!(message.body, "codex: working (branch=main, task=COD-438)");
-        assert_eq!(message.sender.source_id, "unknown-host:codex");
-        assert_eq!(message.source_id, "evt-1");
-        assert_eq!(message.thread_id, thread_uuid("workspace-1"));
+        assert_eq!(message.sender.metadata["actor_id"], "unknown-host:codex");
+        assert_eq!(
+            message.source_id,
+            iris_core::ingested_message_source_id(&test_scope(), "workspace-1", "evt-1")
+        );
+        assert_eq!(
+            message.thread_id,
+            ingested_thread_id(&test_scope(), "workspace-1")
+        );
     }
 
     #[test]
@@ -585,6 +642,7 @@ mod tests {
         let fallback_payload = json!({"data":{"type":"pane_agent_status_changed","workspace_id":"w","pane_id":"p","agent_status":"idle"}});
         let fallback = map_event(&HerdrEvent {
             event_id: "evt-fallback",
+            installation_id: "install-test",
             payload: &fallback_payload,
             received_at: Utc::now(),
         });
@@ -594,6 +652,7 @@ mod tests {
         ));
         let empty = map_event(&HerdrEvent {
             event_id: " ",
+            installation_id: "install-test",
             payload: &fallback_payload,
             received_at: Utc::now(),
         });
@@ -617,13 +676,13 @@ mod tests {
             }),
         );
         assert!(
-            matches!(&mapping.intents[0], HerdrIntent::UpsertThread(thread) if thread.source_id == "new")
+            matches!(&mapping.intents[0], HerdrIntent::UpsertThread(thread) if thread.metadata["session_id"] == "new")
         );
         assert!(
-            matches!(&mapping.intents[1], HerdrIntent::ArchiveThread { source_id, .. } if source_id == "old")
+            matches!(&mapping.intents[1], HerdrIntent::ArchiveThread { session_id, .. } if session_id == "old")
         );
         assert!(
-            matches!(&mapping.intents[2], HerdrIntent::UpsertThread(thread) if thread.source_id == "current")
+            matches!(&mapping.intents[2], HerdrIntent::UpsertThread(thread) if thread.metadata["session_id"] == "current")
         );
     }
 
@@ -768,6 +827,7 @@ mod tests {
         ] {
             let mapping = map_event(&HerdrEvent {
                 event_id: "evt",
+                installation_id: "install-test",
                 payload: &payload,
                 received_at: Utc::now(),
             });

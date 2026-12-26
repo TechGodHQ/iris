@@ -22,6 +22,11 @@ operations:
         type: string
         required: false
         location: query
+      - name: provider_instance
+        description: Exact configured provider instance id from `GET /providers`; when set, reads this thread only from that instance and never falls back to another.
+        type: string
+        required: false
+        location: query
   - name: list_threads
     description: List conversation threads across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     method: GET
@@ -36,6 +41,11 @@ operations:
         location: query
       - name: cursor
         description: Cursor; use RFC3339 timestamp or `<RFC3339>|<source>|<thread_uuid>` to avoid skipping timestamp ties.
+        type: string
+        required: false
+        location: query
+      - name: provider_instance
+        description: Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.
         type: string
         required: false
         location: query
@@ -56,6 +66,62 @@ operations:
         type: string
         required: false
         location: query
+  - name: list_messages_v2
+    description: List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
+    method: GET
+    path: /v2/messages/{thread_id}
+    read: true
+    output_type: RetainedPage<Message>
+    parameters:
+      - name: thread_id
+        description: Exact canonical retained thread ID.
+        type: string
+        required: true
+        location: path
+      - name: limit
+        description: Maximum number of retained messages to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+      - name: cursor
+        description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+        type: string
+        required: false
+        location: query
+  - name: list_threads_v2
+    description: List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    method: GET
+    path: /v2/threads
+    read: true
+    output_type: RetainedPage<Thread>
+    parameters:
+      - name: limit
+        description: Maximum number of retained threads to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+      - name: cursor
+        description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+        type: string
+        required: false
+        location: query
+  - name: list_contacts_v2
+    description: List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    method: GET
+    path: /v2/contacts
+    read: true
+    output_type: RetainedPage<Contact>
+    parameters:
+      - name: limit
+        description: Maximum number of retained contacts to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+      - name: cursor
+        description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+        type: string
+        required: false
+        location: query
   - name: send_message
     description: >-
       Send a message to a thread through the owning provider. For the email
@@ -63,7 +129,10 @@ operations:
       thread; percent-encode the address in the HTTP path (for example `%40`
       for `@`) and pass `subject` for the new email. Replies to an existing
       email thread keep the provider's existing `Re: ...` subject and ignore
-      `subject`. Providers without a subject concept ignore it.
+      `subject`. Providers without a subject concept ignore it. Pass `html`
+      to include an HTML alternative for the email provider; providers
+      without an HTML body concept ignore it, and the HTML body is never
+      persisted in the returned message or the send audit.
     method: POST
     path: /messages/{thread_id}
     read: false
@@ -85,6 +154,17 @@ operations:
           only when `thread_id` is a mailbox address; replies to an existing
           email thread ignore it, and providers without a subject concept
           ignore it. Omit it to keep the `Iris message` fallback subject.
+        type: string
+        required: false
+        location: body
+      - name: html
+        description: >-
+          Optional HTML body for the email provider. When non-empty, the
+          email provider sends `multipart/alternative` with the plain-text
+          `body` first and this HTML part second; with attachments the
+          alternative is nested as the first part of `multipart/mixed`.
+          Providers without an HTML body concept ignore it. The HTML body is
+          not persisted in the returned message or the send audit.
         type: string
         required: false
         location: body

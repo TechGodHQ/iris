@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
 use iris_core::outbound::{ResolvedAttachment, enforce_capability, resolve_attachments};
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
@@ -33,6 +33,18 @@ pub struct MockProvider {
     audit: Option<Arc<dyn AuditLog>>,
     store: Option<Arc<dyn iris_core::AttachmentStore>>,
     outbound: std::sync::Mutex<Vec<RecordedSend>>,
+    fixture: Option<FixtureData>,
+}
+
+/// Deterministic synthetic data for cross-surface acceptance tests.
+///
+/// Enabled only by an explicit `fixture` credential in the mock provider
+/// configuration; the default mock behavior is unchanged.
+#[derive(Debug, Clone)]
+struct FixtureData {
+    threads: Vec<Thread>,
+    contacts: Vec<Contact>,
+    messages: Vec<Message>,
 }
 
 /// A deterministic record of one outbound send, for round-trip tests.
@@ -45,6 +57,9 @@ pub struct RecordedSend {
     /// Optional subject supplied by the caller; the mock has no subject
     /// concept of its own but records it for surface pass-through tests.
     pub subject: Option<String>,
+    /// Optional HTML body supplied by the caller; recorded for surface
+    /// pass-through tests even though the mock has no HTML concept.
+    pub html: Option<String>,
     /// Resolved attachments in dispatch order.
     pub attachments: Vec<ResolvedAttachment>,
 }
@@ -58,6 +73,7 @@ impl MockProvider {
             audit: None,
             store: None,
             outbound: std::sync::Mutex::new(Vec::new()),
+            fixture: None,
         }
     }
 
@@ -76,7 +92,32 @@ impl MockProvider {
             audit: Some(audit),
             store: None,
             outbound: std::sync::Mutex::new(Vec::new()),
+            fixture: None,
         }
+    }
+
+    /// Attaches the deterministic synthetic fixture used by cross-surface
+    /// acceptance tests.
+    ///
+    /// This is development/test support only; it is enabled by configuration
+    /// and never changes the default mock data.
+    #[must_use]
+    pub fn with_fixture(mut self, instance_id: &str, source: &str) -> Self {
+        self.fixture = Some(fixture_data(instance_id, source, instance_id));
+        self
+    }
+
+    /// Attaches the deterministic synthetic fixture whose thread and contact
+    /// ids depend on the source instead of the instance id, so same-type
+    /// instances expose the same thread ids with per-instance content.
+    ///
+    /// This reproduces the documented collision where one thread id exists in
+    /// two configured instances of the same provider type. Development/test
+    /// support only; the default mock data is unchanged.
+    #[must_use]
+    pub fn with_shared_thread_fixture(mut self, instance_id: &str, source: &str) -> Self {
+        self.fixture = Some(fixture_data(instance_id, source, source));
+        self
     }
 
     /// Attaches a store used to resolve stored outbound attachment references.
@@ -136,17 +177,22 @@ impl MessageProvider for MockProvider {
     }
 
     async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
-        let threads = vec![Thread {
-            id: Uuid::new_v4(),
-            source: "mock".into(),
-            provider_instance: None,
-            source_id: "thread-1".into(),
-            title: Some("Test Conversation".into()),
-            participants: vec![],
-            last_message_at: Utc::now(),
-            unread_count: Some(0),
-            metadata: serde_json::Value::Null,
-        }];
+        let threads = self.fixture.as_ref().map_or_else(
+            || {
+                vec![Thread {
+                    id: Uuid::new_v4(),
+                    source: "mock".into(),
+                    provider_instance: None,
+                    source_id: "thread-1".into(),
+                    title: Some("Test Conversation".into()),
+                    participants: vec![],
+                    last_message_at: Utc::now(),
+                    unread_count: Some(0),
+                    metadata: serde_json::Value::Null,
+                }]
+            },
+            |fixture| fixture.threads.clone(),
+        );
         let threads: Vec<_> = threads
             .into_iter()
             .take(limit.unwrap_or(50) as usize)
@@ -163,30 +209,50 @@ impl MessageProvider for MockProvider {
     async fn list_messages(
         &self,
         thread_id: &str,
-        _before: Option<chrono::DateTime<Utc>>,
+        before: Option<chrono::DateTime<Utc>>,
         limit: Option<u32>,
     ) -> Result<Vec<Message>> {
-        let messages = vec![Message {
-            id: Uuid::new_v4(),
-            thread_id: Uuid::new_v4(),
-            source: "mock".into(),
-            source_id: format!("{thread_id}-msg-1"),
-            sender: Contact {
+        let messages = match &self.fixture {
+            Some(fixture) => {
+                if !fixture
+                    .threads
+                    .iter()
+                    .any(|thread| thread.id.to_string() == thread_id)
+                {
+                    return Err(IrisError::NotFound(format!(
+                        "thread not found: {thread_id}"
+                    )));
+                }
+                fixture
+                    .messages
+                    .iter()
+                    .filter(|message| message.thread_id.to_string() == thread_id)
+                    .filter(|message| before.is_none_or(|before| message.timestamp < before))
+                    .cloned()
+                    .collect()
+            }
+            None => vec![Message {
                 id: Uuid::new_v4(),
+                thread_id: Uuid::new_v4(),
                 source: "mock".into(),
-                provider_instance: None,
-                source_id: "user-1".into(),
-                display_name: Some("Test User".into()),
-                avatar_url: None,
+                source_id: format!("{thread_id}-msg-1"),
+                sender: Contact {
+                    id: Uuid::new_v4(),
+                    source: "mock".into(),
+                    provider_instance: None,
+                    source_id: "user-1".into(),
+                    display_name: Some("Test User".into()),
+                    avatar_url: None,
+                    metadata: serde_json::Value::Null,
+                },
+                kind: MessageKind::Text,
+                body: "Hello from the mock provider!".into(),
+                attachments: vec![],
+                timestamp: Utc::now(),
+                is_outbound: false,
                 metadata: serde_json::Value::Null,
-            },
-            kind: MessageKind::Text,
-            body: "Hello from the mock provider!".into(),
-            attachments: vec![],
-            timestamp: Utc::now(),
-            is_outbound: false,
-            metadata: serde_json::Value::Null,
-        }];
+            }],
+        };
         let messages: Vec<_> = messages
             .into_iter()
             .take(limit.unwrap_or(50) as usize)
@@ -200,16 +266,25 @@ impl MessageProvider for MockProvider {
         Ok(messages)
     }
 
-    async fn list_contacts(&self, _limit: Option<u32>) -> Result<Vec<Contact>> {
-        let contacts = vec![Contact {
-            id: Uuid::new_v4(),
-            source: "mock".into(),
-            provider_instance: None,
-            source_id: "user-1".into(),
-            display_name: Some("Test User".into()),
-            avatar_url: None,
-            metadata: serde_json::Value::Null,
-        }];
+    async fn list_contacts(&self, limit: Option<u32>) -> Result<Vec<Contact>> {
+        let contacts = self.fixture.as_ref().map_or_else(
+            || {
+                vec![Contact {
+                    id: Uuid::new_v4(),
+                    source: "mock".into(),
+                    provider_instance: None,
+                    source_id: "user-1".into(),
+                    display_name: Some("Test User".into()),
+                    avatar_url: None,
+                    metadata: serde_json::Value::Null,
+                }]
+            },
+            |fixture| fixture.contacts.clone(),
+        );
+        let contacts: Vec<_> = contacts
+            .into_iter()
+            .take(limit.unwrap_or(50) as usize)
+            .collect();
         self.record(
             AuditAction::Normalize,
             None,
@@ -263,6 +338,7 @@ impl MessageProvider for MockProvider {
                 thread_id: thread_id.to_owned(),
                 body: message.body.clone(),
                 subject: message.subject.clone(),
+                html: message.html.clone(),
                 attachments: resolved,
             });
         self.record(
@@ -283,6 +359,87 @@ impl MessageProvider for MockProvider {
 #[allow(clippy::needless_pass_by_value)]
 fn _ensure_error_variant_exists() -> IrisError {
     IrisError::ProviderNotFound("unused".into())
+}
+
+/// Build the deterministic synthetic fixture used by cross-surface tests.
+///
+/// Values depend only on the configured instance id, source and the id
+/// namespace, so independent processes (the compiled CLI, an stdio MCP server
+/// and the HTTP runtime) produce exactly the same ids, timestamps and ordering.
+fn fixture_data(instance_id: &str, source: &str, id_namespace: &str) -> FixtureData {
+    let mut contacts = Vec::new();
+    for index in 0..3_u32 {
+        let id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("iris-live-list-fixture:{id_namespace}:contact:{index}").as_bytes(),
+        );
+        contacts.push(Contact {
+            id,
+            source: source.to_owned(),
+            provider_instance: Some(instance_id.to_owned()),
+            source_id: format!("{instance_id}-contact-{index}"),
+            display_name: Some(format!("Contact {index} {instance_id}")),
+            avatar_url: None,
+            metadata: serde_json::Value::Null,
+        });
+    }
+
+    let mut threads = Vec::new();
+    let mut messages = Vec::new();
+    for (thread_index, day) in [16_u32, 15, 14].into_iter().enumerate() {
+        let thread_id = Uuid::new_v5(
+            &Uuid::NAMESPACE_OID,
+            format!("iris-live-list-fixture:{id_namespace}:thread:{thread_index}").as_bytes(),
+        );
+        let thread_time = Utc
+            .with_ymd_and_hms(2026, 7, day, 12, 0, 0)
+            .single()
+            .expect("fixture timestamp is valid");
+        threads.push(Thread {
+            id: thread_id,
+            source: source.to_owned(),
+            provider_instance: Some(instance_id.to_owned()),
+            source_id: format!("{instance_id}-thread-{thread_index}"),
+            title: Some(format!("Thread {thread_index} {instance_id}")),
+            participants: vec![contacts[0].clone()],
+            last_message_at: thread_time,
+            unread_count: None,
+            metadata: serde_json::Value::Null,
+        });
+        let message_namespace = if id_namespace == instance_id {
+            instance_id.to_owned()
+        } else {
+            format!("{id_namespace}:{instance_id}")
+        };
+        for message_index in 0..3_u32 {
+            let message_id = Uuid::new_v5(
+                &Uuid::NAMESPACE_OID,
+                format!(
+                    "iris-live-list-fixture:{message_namespace}:thread:{thread_index}:message:{message_index}"
+                )
+                .as_bytes(),
+            );
+            messages.push(Message {
+                id: message_id,
+                thread_id,
+                source: source.to_owned(),
+                source_id: format!("{instance_id}-thread-{thread_index}-message-{message_index}"),
+                sender: contacts[0].clone(),
+                kind: MessageKind::Text,
+                body: format!("{instance_id} thread {thread_index} message {message_index}"),
+                attachments: Vec::new(),
+                timestamp: thread_time - chrono::Duration::hours(3 - i64::from(message_index)),
+                is_outbound: false,
+                metadata: serde_json::Value::Null,
+            });
+        }
+    }
+
+    FixtureData {
+        threads,
+        contacts,
+        messages,
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +565,7 @@ mod tests {
                 &OutboundMessage {
                     body: "see files".to_owned(),
                     subject: None,
+                    html: None,
                     attachments: vec![
                         OutboundAttachment::Bytes {
                             mime_type: "image/png".to_owned(),
@@ -458,6 +616,7 @@ mod tests {
                 &OutboundMessage {
                     body: String::new(),
                     subject: None,
+                    html: None,
                     attachments: vec![OutboundAttachment::Stored(Uuid::new_v4())],
                 },
             )
@@ -484,6 +643,7 @@ mod tests {
                 &OutboundMessage {
                     body: "inline only".to_owned(),
                     subject: None,
+                    html: None,
                     attachments: vec![OutboundAttachment::Bytes {
                         mime_type: "image/png".to_owned(),
                         filename: Some("inline.png".to_owned()),

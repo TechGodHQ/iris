@@ -1,6 +1,6 @@
 //! HTTP route definitions.
 
-mod generated {
+pub(crate) mod generated {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../generated/http.rs"
@@ -9,28 +9,38 @@ mod generated {
 
 use axum::{
     Router,
-    body::{Body, to_bytes},
+    body::{Body, HttpBody, to_bytes},
     extract::{Path, State},
-    http::{Request, StatusCode, header},
+    http::{HeaderValue, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::get,
 };
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundMessage, ProviderCapability, Thread,
+    MessageProvider, OutboundMessage, ProviderCapability, RetainedError, Thread,
 };
+use iris_providers::{LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::app::AppState;
+
+/// Generated MCP/operation manifest with the per-operation parameter
+/// locations table. It is the source of truth for which query keys each
+/// operation declares.
+const GENERATED_MCP_MANIFEST: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../generated/mcp.json"
+));
 
 #[derive(Debug, Default, Deserialize)]
 pub struct ListQuery {
     pub limit: Option<u32>,
     pub before: Option<chrono::DateTime<chrono::Utc>>,
     pub cursor: Option<String>,
+    pub provider_instance: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -49,6 +59,9 @@ pub struct SendMessageRequest {
     /// Optional subject for a new email thread; ignored by providers without a
     /// subject concept and by replies to an existing email thread.
     pub subject: Option<String>,
+    /// Optional HTML body for the email provider; ignored by providers without
+    /// an HTML body concept and never persisted in the returned message.
+    pub html: Option<String>,
     pub provider: Option<String>,
     /// Optional attachments as the closed inline/stored union; decoded by
     /// [`iris_core::decode_attachments`] before dispatch.
@@ -72,6 +85,16 @@ pub struct ProviderResponse {
 }
 
 pub fn router(state: AppState) -> Router {
+    router_with_cors(state, Vec::new())
+}
+
+/// Build the public router with an exact-origin CORS allowlist.
+///
+/// An empty allowlist keeps today's behavior exactly: no CORS layer and no
+/// request-header changes. A non-empty allowlist adds tower-http's `CorsLayer`
+/// outside `api_auth` so tokenless preflight requests are answered before
+/// authentication, plus an outer hook that sets the contracted 204 status.
+pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<HeaderValue>) -> Router {
     debug_assert_ne!(generated::GENERATED_ROUTES, []);
     let generated = generated::generated_router()
         .layer(middleware::from_fn_with_state(state.clone(), ingest_auth));
@@ -91,9 +114,36 @@ pub fn router(state: AppState) -> Router {
             .any(|route| route.name == "subscribe_events" && route.path == "/v1/events"),
         "generated SSE metadata must cover the runtime-bound subscribe_events route"
     );
-    router
-        .layer(middleware::from_fn_with_state(state.clone(), api_auth))
-        .with_state(state)
+    // Mount the generated MCP tools over Streamable HTTP on the same listener.
+    // This sits inside the outer `api_auth` layer below, so `/mcp` is covered
+    // by the same IRIS_API_TOKEN check as every REST endpoint.
+    let mcp: Router<AppState> = crate::mcp::mcp_http_router(state.clone())
+        .expect("committed generated MCP manifest and static Origin policy must be valid")
+        .with_state(());
+    let router = router.nest("/mcp", mcp);
+    let router = router.layer(middleware::from_fn_with_state(state.clone(), api_auth));
+    let router = if cors_allowed_origins.is_empty() {
+        router
+    } else {
+        router
+            .layer(crate::cors::layer(cors_allowed_origins))
+            .layer(middleware::from_fn(preflight_no_content))
+    };
+    router.with_state(state)
+}
+
+/// Correct tower-http's synthesized CORS preflight response to 204.
+///
+/// tower-http 0.6 returns 200 for a preflight it has answered. This hook runs
+/// outside the CORS layer and `api_auth`, so it only adjusts that response and
+/// never observes an authenticated normal request as an OPTIONS preflight.
+async fn preflight_no_content(request: Request<Body>, next: Next) -> Response {
+    let is_preflight = request.method() == Method::OPTIONS;
+    let mut response = next.run(request).await;
+    if is_preflight && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::NO_CONTENT;
+    }
+    response
 }
 
 /// Authenticate every HTTP endpoint except the liveness probe.
@@ -332,6 +382,15 @@ pub(crate) async fn execute_generated_operation(
     operation_name: &str,
     input: generated::GeneratedOperationInput,
 ) -> Response {
+    let response = dispatch_generated_operation(state, operation_name, input).await;
+    log_failed_generated_operation(operation_name, response).await
+}
+
+async fn dispatch_generated_operation(
+    state: &AppState,
+    operation_name: &str,
+    input: generated::GeneratedOperationInput,
+) -> Response {
     match operation_name {
         "list_threads" => match list_threads(state, input).await {
             Ok(response) => response.into_response(),
@@ -345,6 +404,9 @@ pub(crate) async fn execute_generated_operation(
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
         },
+        "list_messages_v2" => list_messages_v2(state, input).await,
+        "list_threads_v2" => list_threads_v2(state, input).await,
+        "list_contacts_v2" => list_contacts_v2(state, input).await,
         "send_message" => match send_message(state, input).await {
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
@@ -366,59 +428,121 @@ pub(crate) async fn execute_generated_operation(
     }
 }
 
+/// Upper bound on the response bytes inspected to recover a declared error
+/// code. Generated-operation error bodies are small JSON objects; a body whose
+/// exact size is unknown or larger is passed through untouched and logged with
+/// a status-derived code.
+const MAX_LOGGED_ERROR_BODY_BYTES: usize = 8 * 1024;
+
+/// Log exactly one request-level line for every failed generated operation.
+///
+/// The line names the HTTP method, the declared route path, the response status
+/// and a stable error code. It never records request or response bodies,
+/// recipients, addresses or bearer tokens: the response body is inspected only
+/// to recover an already-sanitized machine code (a bare `snake_case` token from
+/// the `error` field); free-text diagnostics fall back to a status-derived code.
+/// Successful responses are returned untouched.
+async fn log_failed_generated_operation(operation_name: &str, response: Response) -> Response {
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    // Buffer only bodies with a known, bounded exact size; anything else is
+    // logged with the status-derived code and passed through untouched.
+    let (error_code, body) = match body.size_hint().exact() {
+        Some(len) if len <= MAX_LOGGED_ERROR_BODY_BYTES as u64 => {
+            let bytes = to_bytes(body, MAX_LOGGED_ERROR_BODY_BYTES)
+                .await
+                .expect("an exact body within the limit fits");
+            (recovered_error_code(status, &bytes), Body::from(bytes))
+        }
+        _ => (status_error_code(status).to_owned(), body),
+    };
+    let (method, path) = generated::GENERATED_ROUTES
+        .iter()
+        .find(|route| route.name == operation_name)
+        .map_or(("UNKNOWN", "unknown"), |route| (route.method, route.path));
+    tracing::error!(
+        method,
+        path,
+        status = status.as_u16(),
+        error_code = %error_code,
+        "generated operation failed"
+    );
+    Response::from_parts(parts, body)
+}
+
+/// Recover a stable machine error code from a failed generated-operation body.
+///
+/// Declared codes (for example `retained_thread_not_found`) are bare
+/// `snake_case` tokens and are safe to log verbatim. Anything else is free text
+/// that can embed user data, so it is replaced by the status-derived code.
+fn recovered_error_code(status: StatusCode, body: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|error| error.as_str())
+                .map(str::to_owned)
+        })
+        .filter(|code| is_machine_error_code(code))
+        .unwrap_or_else(|| status_error_code(status).to_owned())
+}
+
+fn is_machine_error_code(code: &str) -> bool {
+    let mut bytes = code.bytes();
+    matches!(bytes.next(), Some(first) if first.is_ascii_lowercase())
+        && code.len() <= 64
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+const fn status_error_code(status: StatusCode) -> &'static str {
+    match status {
+        StatusCode::BAD_REQUEST => "bad_request",
+        StatusCode::UNAUTHORIZED => "unauthorized",
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not_found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::UNPROCESSABLE_ENTITY => "unprocessable_entity",
+        StatusCode::INTERNAL_SERVER_ERROR => "internal_server_error",
+        StatusCode::BAD_GATEWAY => "bad_gateway",
+        StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+        StatusCode::NOT_IMPLEMENTED => "not_implemented",
+        _ => "http_error",
+    }
+}
+
 async fn list_threads(
     state: &AppState,
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Thread>>, (StatusCode, Json<ErrorResponse>)> {
-    let q = parse_list_query(&input)?;
-    let cursor = parse_optional_timestamp_cursor(q.cursor.as_deref())?;
-    let mut all_threads = Vec::new();
-    for provider in &state.providers {
-        let threads = provider
-            .list_threads(if cursor.is_some() { None } else { q.limit })
-            .await
-            .map_err(|error| provider_error(provider.id(), &error))?;
-        cache_thread_owners(state, provider.id(), &threads);
-        all_threads.extend(threads);
-    }
-    all_threads.sort_by(|a, b| {
-        b.last_message_at
-            .cmp(&a.last_message_at)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    if let Some(cursor) = q.cursor {
-        all_threads = threads_after_cursor(all_threads, &cursor)?;
-    }
-    truncate_limit(&mut all_threads, q.limit);
-    Ok(Json(all_threads))
+    let q = parse_list_query("list_threads", &input)?;
+    let service = LiveQueryService::new(state.providers.clone());
+    let threads = service
+        .list_threads(
+            q.limit,
+            q.cursor.as_deref(),
+            q.provider_instance.as_deref(),
+            Some(state),
+        )
+        .await
+        .map_err(live_query_error)?;
+    Ok(Json(threads))
 }
 
 async fn list_contacts(
     state: &AppState,
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Contact>>, (StatusCode, Json<ErrorResponse>)> {
-    let q = parse_list_query(&input)?;
-    let mut all_contacts = Vec::new();
-    for provider in &state.providers {
-        let contacts = provider
-            .list_contacts(None)
-            .await
-            .map_err(|error| provider_error(provider.id(), &error))?;
-        all_contacts.extend(contacts);
-    }
-    all_contacts.sort_by(|a, b| {
-        a.display_name
-            .cmp(&b.display_name)
-            .then_with(|| a.source.cmp(&b.source))
-            .then_with(|| a.source_id.cmp(&b.source_id))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    if let Some(cursor) = q.cursor {
-        all_contacts = contacts_after_cursor(all_contacts, &cursor)?;
-    }
-    truncate_limit(&mut all_contacts, q.limit);
-    Ok(Json(all_contacts))
+    let q = parse_list_query("list_contacts", &input)?;
+    let service = LiveQueryService::new(state.providers.clone());
+    let contacts = service
+        .list_contacts(q.limit, q.cursor.as_deref())
+        .await
+        .map_err(live_query_error)?;
+    Ok(Json(contacts))
 }
 
 async fn list_messages(
@@ -426,15 +550,131 @@ async fn list_messages(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Message>>, (StatusCode, Json<ErrorResponse>)> {
     let thread_id = required_path(&input, "thread_id")?;
-    let q = parse_list_query(&input)?;
-    let provider = provider_for_thread(state, &thread_id).await?;
-    let mut messages = provider
-        .list_messages(&thread_id, q.before, q.limit)
+    let q = parse_list_query("list_messages", &input)?;
+    let service = LiveQueryService::new(state.providers.clone());
+    let messages = service
+        .list_messages(
+            &thread_id,
+            q.before,
+            q.limit,
+            q.provider_instance.as_deref(),
+            Some(state),
+        )
         .await
-        .map_err(|error| provider_error(provider.id(), &error))?;
-    messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
-    truncate_limit(&mut messages, q.limit);
+        .map_err(live_query_error)?;
     Ok(Json(messages))
+}
+
+async fn list_messages_v2(state: &AppState, input: generated::GeneratedOperationInput) -> Response {
+    let Some(thread_id) = input.path.get("thread_id").cloned() else {
+        return retained_error_response(&IrisError::Retained(RetainedError::QueryInvalid(
+            "missing path parameter: thread_id".to_owned(),
+        )));
+    };
+    let (limit, cursor) = match retained_query_params(&input) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let service = match retained_service(state) {
+        Ok(service) => service,
+        Err(response) => return *response,
+    };
+    match service.list_messages(&thread_id, limit, cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => retained_error_response(&error),
+    }
+}
+
+async fn list_threads_v2(state: &AppState, input: generated::GeneratedOperationInput) -> Response {
+    let (limit, cursor) = match retained_query_params(&input) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let service = match retained_service(state) {
+        Ok(service) => service,
+        Err(response) => return *response,
+    };
+    match service.list_threads(limit, cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => retained_error_response(&error),
+    }
+}
+
+async fn list_contacts_v2(state: &AppState, input: generated::GeneratedOperationInput) -> Response {
+    let (limit, cursor) = match retained_query_params(&input) {
+        Ok(params) => params,
+        Err(response) => return *response,
+    };
+    let service = match retained_service(state) {
+        Ok(service) => service,
+        Err(response) => return *response,
+    };
+    match service.list_contacts(limit, cursor).await {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => retained_error_response(&error),
+    }
+}
+
+fn retained_query_params(
+    input: &generated::GeneratedOperationInput,
+) -> Result<(Option<u32>, Option<String>), Box<Response>> {
+    let limit = input
+        .query
+        .get("limit")
+        .map(|value| {
+            value.parse::<u32>().map_err(|_| {
+                Box::new(retained_error_response(&IrisError::Retained(
+                    RetainedError::QueryInvalid(
+                        "limit must be an integer between 1 and 200".to_owned(),
+                    ),
+                )))
+            })
+        })
+        .transpose()?;
+    let cursor = input.query.get("cursor").cloned();
+    Ok((limit, cursor))
+}
+
+fn retained_service(state: &AppState) -> Result<RetainedQueryService, Box<Response>> {
+    let Some(store) = state.ingest.as_ref() else {
+        return Err(Box::new(retained_error_response(&IrisError::Retained(
+            RetainedError::StoreUnavailable("ingest service is not configured".to_owned()),
+        ))));
+    };
+    Ok(RetainedQueryService::new(store.clone()))
+}
+
+fn retained_error_response(error: &IrisError) -> Response {
+    let (status, body) = match error {
+        IrisError::Retained(RetainedError::CursorInvalid(message)) => (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "retained_cursor_invalid", "message": message}),
+        ),
+        IrisError::Retained(RetainedError::CursorExpired) => (
+            StatusCode::CONFLICT,
+            serde_json::json!({"error": "retained_cursor_expired"}),
+        ),
+        IrisError::Retained(RetainedError::StoreUnavailable(message)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "retained_store_unavailable", "message": message}),
+        ),
+        IrisError::Retained(RetainedError::QueryInvalid(message)) => (
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({"error": "retained_query_invalid", "message": message}),
+        ),
+        IrisError::RetainedThreadNotFound(thread_id) => (
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "retained_thread_not_found", "thread_id": thread_id}),
+        ),
+        other => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": "retained_store_unavailable",
+                "message": other.to_string(),
+            }),
+        ),
+    };
+    (status, Json(body)).into_response()
 }
 
 async fn send_message(
@@ -449,6 +689,7 @@ async fn send_message(
     let outbound = OutboundMessage {
         body: request.body,
         subject: request.subject,
+        html: request.html,
         attachments,
     };
     let provider = match provider_id.as_deref() {
@@ -478,6 +719,9 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
         return bad_request(format!("ingest source is not configured: {}", batch.source))
             .into_response();
     }
+    if let Err(error) = store.scope_registration(&batch.scope()) {
+        return bad_request(error.to_string()).into_response();
+    }
     match store.apply_batch(batch).await {
         Ok(IngestOutcome::Applied { committed_at }) => (
             StatusCode::CREATED,
@@ -493,6 +737,25 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
             StatusCode::CONFLICT,
             Json(ErrorResponse {
                 error: "replay key conflicts with an existing batch".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(IngestOutcome::AlreadyPresent) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"outcome": "already_present"})),
+        )
+            .into_response(),
+        Ok(IngestOutcome::ArchivedThread) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "batch would change an archived thread".to_string(),
+            }),
+        )
+            .into_response(),
+        Ok(IngestOutcome::MessageConflict) => (
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: "message identity conflicts with an existing stored payload".to_string(),
             }),
         )
             .into_response(),
@@ -579,6 +842,16 @@ fn cache_thread_owners(state: &AppState, provider_id: &str, threads: &[Thread]) 
     }
 }
 
+impl ThreadOwnerCache for AppState {
+    fn cached_owner(&self, thread_id: &str) -> Option<String> {
+        cached_thread_owner(self, thread_id)
+    }
+
+    fn remember(&self, provider_id: &str, threads: &[Thread]) {
+        cache_thread_owners(self, provider_id, threads);
+    }
+}
+
 fn cached_thread_owner(state: &AppState, thread_id: &str) -> Option<String> {
     state
         .thread_owners
@@ -606,92 +879,40 @@ fn provider_by_id(
         })
 }
 
-fn truncate_limit<T>(items: &mut Vec<T>, limit: Option<u32>) {
-    if let Some(limit) = limit {
-        items.truncate(limit as usize);
-    }
-}
-
-fn parse_optional_timestamp_cursor(
-    cursor: Option<&str>,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, (StatusCode, Json<ErrorResponse>)> {
-    cursor
-        .map(|value| {
-            chrono::DateTime::parse_from_rfc3339(value)
-                .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-                .map_err(bad_request)
-        })
-        .transpose()
-}
-
-fn contacts_after_cursor(
-    contacts: Vec<Contact>,
-    cursor: &str,
-) -> Result<Vec<Contact>, (StatusCode, Json<ErrorResponse>)> {
-    let cursor = uuid::Uuid::parse_str(cursor).map_err(bad_request)?;
-    let Some(index) = contacts.iter().position(|contact| contact.id == cursor) else {
-        return Err((
-            StatusCode::BAD_REQUEST,
+fn live_query_error(error: LiveQueryError) -> (StatusCode, Json<ErrorResponse>) {
+    match error {
+        LiveQueryError::Provider {
+            provider_id,
+            source,
+        } => provider_error(&provider_id, &source),
+        LiveQueryError::UnknownProviderInstance(provider_instance) => bad_request(format!(
+            "unknown provider_instance '{provider_instance}': use an exact id from GET /providers"
+        )),
+        LiveQueryError::ThreadNotFound(thread_id) => (
+            StatusCode::NOT_FOUND,
             Json(ErrorResponse {
-                error: format!("contact cursor not found: {cursor}"),
+                error: format!("thread not found: {thread_id}"),
             }),
-        ));
-    };
-    Ok(contacts.into_iter().skip(index + 1).collect())
-}
-
-fn threads_after_cursor(
-    threads: Vec<Thread>,
-    cursor: &str,
-) -> Result<Vec<Thread>, (StatusCode, Json<ErrorResponse>)> {
-    if let Some((timestamp, source, id)) = parse_thread_cursor(cursor)? {
-        let Some(index) = threads.iter().position(|thread| {
-            thread.last_message_at == timestamp && thread.source == source && thread.id == id
-        }) else {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    error: format!("thread cursor not found: {cursor}"),
-                }),
-            ));
-        };
-        return Ok(threads.into_iter().skip(index + 1).collect());
+        ),
+        LiveQueryError::ThreadCursorInvalid(message)
+        | LiveQueryError::ContactCursorInvalid(message) => bad_request(message),
+        LiveQueryError::ThreadCursorNotFound(cursor) => {
+            bad_request(format!("thread cursor not found: {cursor}"))
+        }
+        LiveQueryError::ContactCursorNotFound(cursor) => {
+            bad_request(format!("contact cursor not found: {cursor}"))
+        }
     }
-
-    let timestamp = chrono::DateTime::parse_from_rfc3339(cursor)
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-        .map_err(bad_request)?;
-    Ok(threads
-        .into_iter()
-        .filter(|thread| thread.last_message_at < timestamp)
-        .collect())
-}
-
-type ThreadCursor = (chrono::DateTime<chrono::Utc>, String, uuid::Uuid);
-
-fn parse_thread_cursor(
-    cursor: &str,
-) -> Result<Option<ThreadCursor>, (StatusCode, Json<ErrorResponse>)> {
-    let parts: Vec<_> = cursor.split('|').collect();
-    if parts.len() == 1 {
-        return Ok(None);
-    }
-    if parts.len() != 3 {
-        return Err(bad_request(
-            "thread cursor must be RFC3339 or '<RFC3339>|<source>|<uuid>'",
-        ));
-    }
-    let timestamp = chrono::DateTime::parse_from_rfc3339(parts[0])
-        .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
-        .map_err(bad_request)?;
-    let id = uuid::Uuid::parse_str(parts[2]).map_err(bad_request)?;
-    Ok(Some((timestamp, parts[1].to_string(), id)))
 }
 
 fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<ErrorResponse>) {
     let status = match error {
-        IrisError::ProviderNotFound(_) | IrisError::NotFound(_) => StatusCode::NOT_FOUND,
-        IrisError::UnsupportedCapability { .. } => StatusCode::BAD_REQUEST,
+        IrisError::ProviderNotFound(_)
+        | IrisError::NotFound(_)
+        | IrisError::RetainedThreadNotFound(_) => StatusCode::NOT_FOUND,
+        IrisError::UnsupportedCapability { .. }
+        | IrisError::Retained(_)
+        | IrisError::ScopeRegistrationConflict { .. } => StatusCode::BAD_REQUEST,
         IrisError::RealtimeUnavailable { .. } | IrisError::SlowConsumer => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
@@ -723,9 +944,62 @@ const fn capability_name(capability: ProviderCapability) -> &'static str {
     }
 }
 
+/// Query parameter names declared for `operation` in the generated
+/// `generated/mcp.json` locations table.
+///
+/// The table is emitted per operation by Hydra; reading it here keeps the
+/// undeclared-key check aligned with the generated contract instead of a
+/// shared hand-maintained list.
+fn generated_query_parameters(operation: &str) -> &'static std::collections::BTreeSet<String> {
+    static QUERY_PARAMETERS: OnceLock<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = OnceLock::new();
+    let parameters = QUERY_PARAMETERS.get_or_init(|| {
+        let manifest: serde_json::Value = serde_json::from_str(GENERATED_MCP_MANIFEST)
+            .expect("generated mcp.json must be valid JSON");
+        let locations = manifest
+            .get("locations")
+            .and_then(serde_json::Value::as_object)
+            .expect("generated mcp.json must carry a locations table");
+        locations
+            .iter()
+            .map(|(operation, declared)| {
+                let query = declared
+                    .as_object()
+                    .expect("generated operation locations must be an object")
+                    .iter()
+                    .filter(|(_, location)| location.as_str() == Some("query"))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                (operation.clone(), query)
+            })
+            .collect()
+    });
+    parameters
+        .get(operation)
+        .unwrap_or_else(|| panic!("generated mcp.json has no locations for {operation}"))
+}
+
+fn validate_declared_query_keys(
+    operation: &str,
+    input: &generated::GeneratedOperationInput,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let declared = generated_query_parameters(operation);
+    for key in input.query.keys() {
+        if !declared.contains(key) {
+            return Err(bad_request(format!(
+                "undeclared query parameter for {operation}: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_list_query(
+    operation: &str,
     input: &generated::GeneratedOperationInput,
 ) -> Result<ListQuery, (StatusCode, Json<ErrorResponse>)> {
+    validate_declared_query_keys(operation, input)?;
     let limit = input
         .query
         .get("limit")
@@ -741,10 +1015,12 @@ fn parse_list_query(
         })
         .transpose()?;
     let cursor = input.query.get("cursor").cloned();
+    let provider_instance = input.query.get("provider_instance").cloned();
     Ok(ListQuery {
         limit,
         before,
         cursor,
+        provider_instance,
     })
 }
 
@@ -779,8 +1055,8 @@ mod tests {
     use chrono::{TimeZone, Utc};
     use iris_core::{
         AttachmentContent, AttachmentRef, AttachmentStore, AuditAction, AuditEvent, AuditLog,
-        IngestBatch, IngestCursor, IngestOutcome, IngestStore, IrisError, MessageKind,
-        ProviderMetadata, RealtimeState, RealtimeStatus,
+        IngestBatch, IngestCursor, IngestMutation, IngestOutcome, IngestStore, IrisError,
+        MessageKind, ProviderMetadata, RealtimeState, RealtimeStatus,
     };
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
@@ -917,6 +1193,9 @@ mod tests {
         fail_operation: Option<&'static str>,
         realtime_status: RealtimeStatus,
         outbound: std::sync::Mutex<Vec<(String, iris_core::OutboundMessage)>>,
+        /// When set, list reads wait here until every provider sharing the
+        /// barrier has started, which only finishes if reads run at once.
+        barrier: Option<Arc<tokio::sync::Barrier>>,
     }
 
     impl FakeProvider {
@@ -947,6 +1226,18 @@ mod tests {
                 fail_operation: None,
                 realtime_status: RealtimeStatus::inactive(),
                 outbound: std::sync::Mutex::new(Vec::new()),
+                barrier: None,
+            }
+        }
+
+        fn with_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
+            self.barrier = Some(barrier);
+            self
+        }
+
+        async fn wait_for_peers(&self) {
+            if let Some(barrier) = &self.barrier {
+                barrier.wait().await;
             }
         }
 
@@ -1005,6 +1296,7 @@ mod tests {
         }
 
         async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+            self.wait_for_peers().await;
             self.maybe_fail("list_threads")?;
             let mut threads = self.threads.clone();
             for thread in &mut threads {
@@ -1044,6 +1336,7 @@ mod tests {
         }
 
         async fn list_contacts(&self, limit: Option<u32>) -> iris_core::Result<Vec<Contact>> {
+            self.wait_for_peers().await;
             self.maybe_fail("list_contacts")?;
             let mut contacts = self.contacts.clone();
             for contact in &mut contacts {
@@ -1154,6 +1447,25 @@ mod tests {
         }
     }
 
+    fn test_scope() -> iris_core::IngestScope {
+        iris_core::IngestScope::new("alpha", "install-routes").unwrap()
+    }
+
+    fn test_registry() -> iris_core::IngestScopeRegistry {
+        iris_core::IngestScopeRegistry::new(
+            [iris_core::IngestScopeRegistration {
+                scope: test_scope(),
+                registration_id: "reg-routes".into(),
+            }],
+            [],
+        )
+        .unwrap()
+    }
+
+    fn ingest_store(path: impl Into<std::path::PathBuf>) -> iris_storage::LocalFsIngestStore {
+        iris_storage::LocalFsIngestStore::new(path, test_registry())
+    }
+
     fn contact(source: &str, source_id: &str, name: &str) -> Contact {
         Contact {
             id: Uuid::new_v4(),
@@ -1185,10 +1497,12 @@ mod tests {
     fn ingest_batch(replay_key: &str) -> IngestBatch {
         IngestBatch {
             source: "alpha".to_owned(),
+            installation_id: "install-routes".to_owned(),
             replay_key: replay_key.to_owned(),
             mutations: Vec::new(),
             cursor: Some(IngestCursor {
                 source: "alpha".to_owned(),
+                installation_id: "install-routes".to_owned(),
                 value: "42".to_owned(),
             }),
             audit: Some(AuditEvent {
@@ -1202,7 +1516,15 @@ mod tests {
     }
 
     fn ingest_state(store: Arc<dyn IngestStore>, secret: &str) -> AppState {
-        let mut state = state(Vec::new());
+        ingest_state_with_providers(Vec::new(), store, secret)
+    }
+
+    fn ingest_state_with_providers(
+        providers: Vec<FakeProvider>,
+        store: Arc<dyn IngestStore>,
+        secret: &str,
+    ) -> AppState {
+        let mut state = state(providers);
         state.ingest = Some(store);
         state.ingest_sources.insert("alpha".to_owned());
         state
@@ -1211,11 +1533,124 @@ mod tests {
         state
     }
 
+    const RETAINED_THREAD_A: Uuid = Uuid::from_u128(0x913cbb28_cb80_5f5a_a5b2_5c1214e62a7c);
+    const RETAINED_THREAD_B: Uuid = Uuid::from_u128(0xfefec945_dabc_5783_8e8d_8a0bea28cd47);
+    const RETAINED_CONTACT: Uuid = Uuid::from_u128(0x4d48dcb9_6326_5bfa_a237_92c9bc6aa753);
+    const RETAINED_MESSAGE_ONE: Uuid = Uuid::from_u128(0xc32a3d34_fc41_5db5_842a_84929bd91953);
+    const RETAINED_MESSAGE_TWO: Uuid = Uuid::from_u128(0x8dbd5bee_168c_5aa2_b59f_6978bd620287);
+    const RETAINED_MESSAGE_THREE: Uuid = Uuid::from_u128(0x0cd4e460_fc34_5ac1_a287_59669f29c879);
+    const RETAINED_MESSAGE_FOUR: Uuid = Uuid::from_u128(0x678cfd79_a9cf_583c_83d4_894bbfe391a9);
+
+    fn retained_thread(id: Uuid, seconds: i64) -> Thread {
+        let session_id = match id {
+            RETAINED_THREAD_A => "chat-7",
+            RETAINED_THREAD_B => "chat-8",
+            other => panic!("no synthetic retained thread for {other}"),
+        };
+        iris_core::ingested_thread(
+            &test_scope(),
+            session_id,
+            Some(session_id.into()),
+            Vec::new(),
+            Utc.timestamp_opt(seconds, 0).unwrap(),
+            serde_json::Value::Null,
+        )
+        .unwrap()
+    }
+
+    fn retained_contact(id: Uuid, source_id: &str) -> Contact {
+        assert_eq!(id, RETAINED_CONTACT);
+        iris_core::ingested_contact(
+            &test_scope(),
+            source_id,
+            Some(source_id.into()),
+            None,
+            serde_json::Value::Null,
+        )
+        .unwrap()
+    }
+
+    fn retained_message(id: Uuid, thread_id: Uuid, body: &str, seconds: i64) -> Message {
+        let (session_id, occurrence_id) = if id == RETAINED_MESSAGE_ONE {
+            ("chat-7", "m-1")
+        } else if id == RETAINED_MESSAGE_TWO {
+            ("chat-7", "m-2")
+        } else if id == RETAINED_MESSAGE_THREE {
+            ("chat-7", "m-3")
+        } else if id == RETAINED_MESSAGE_FOUR {
+            ("chat-7", "m-4")
+        } else {
+            panic!("no synthetic retained occurrence for {id}")
+        };
+        assert_eq!(
+            iris_core::ingested_thread_id(&test_scope(), session_id),
+            thread_id
+        );
+        iris_core::ingested_message(
+            &test_scope(),
+            session_id,
+            occurrence_id,
+            retained_contact(RETAINED_CONTACT, "actor-42"),
+            MessageKind::Text,
+            body.into(),
+            Vec::new(),
+            Utc.timestamp_opt(seconds, 0).unwrap(),
+            false,
+            serde_json::Value::Null,
+        )
+        .unwrap()
+    }
+
+    fn provider_message(id: Uuid, thread_id: Uuid, body: &str, seconds: i64) -> Message {
+        Message {
+            id,
+            thread_id,
+            source: "alpha".into(),
+            source_id: id.to_string(),
+            sender: Contact {
+                id: RETAINED_CONTACT,
+                source: "alpha".into(),
+                provider_instance: Some("alpha.primary".into()),
+                source_id: "actor-42".into(),
+                display_name: Some("actor-42".into()),
+                avatar_url: None,
+                metadata: serde_json::Value::Null,
+            },
+            kind: MessageKind::Text,
+            body: body.into(),
+            attachments: Vec::new(),
+            timestamp: Utc.timestamp_opt(seconds, 0).unwrap(),
+            is_outbound: false,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    fn retained_batch(replay_key: &str, mutations: Vec<IngestMutation>) -> IngestBatch {
+        IngestBatch {
+            source: "alpha".into(),
+            installation_id: "install-routes".into(),
+            replay_key: replay_key.into(),
+            mutations,
+            cursor: None,
+            audit: None,
+        }
+    }
+
+    async fn retained_call(app: Router, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        if status.is_client_error() || status.is_server_error() {
+            eprintln!("retained_call error: {status} {value}");
+        }
+        (status, value)
+    }
+
     #[tokio::test]
     async fn ingest_route_authenticates_before_writing_and_preserves_replay_semantics() {
         let temp = tempfile::tempdir().unwrap();
-        let store: Arc<dyn IngestStore> =
-            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
         let batch = ingest_batch("event-1");
         let body = serde_json::to_vec(&batch).unwrap();
 
@@ -1263,6 +1698,7 @@ mod tests {
         let mut conflict = batch;
         conflict.cursor = Some(IngestCursor {
             source: "alpha".to_owned(),
+            installation_id: "install-routes".to_owned(),
             value: "different".to_owned(),
         });
         let conflict_response = router(ingest_state(store, "secret"))
@@ -1283,8 +1719,7 @@ mod tests {
     #[tokio::test]
     async fn ingest_route_rejects_unknown_sources_and_unavailable_configuration() {
         let temp = tempfile::tempdir().unwrap();
-        let store: Arc<dyn IngestStore> =
-            Arc::new(iris_storage::LocalFsIngestStore::new(temp.path()));
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
         let body = serde_json::to_vec(&ingest_batch("event-2")).unwrap();
         let mut unknown = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
         unknown["source"] = serde_json::json!("unknown");
@@ -1428,6 +1863,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_threads_reads_every_provider_at_the_same_time() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let state = state(vec![
+            FakeProvider::new_instance("email", "email", "Email")
+                .with_threads(vec![thread(ids[0], "email", 10)])
+                .with_barrier(Arc::clone(&barrier)),
+            FakeProvider::new_instance("email.ops", "email", "Ops")
+                .with_threads(vec![thread(ids[1], "email", 12)])
+                .with_barrier(Arc::clone(&barrier)),
+            FakeProvider::new_instance("email.support", "email", "Support")
+                .with_threads(vec![thread(ids[2], "email", 11)])
+                .with_barrier(Arc::clone(&barrier)),
+        ]);
+
+        // One-by-one reads would wait at the barrier forever.
+        let Json(threads) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            list_threads(&state, input(&[])),
+        )
+        .await
+        .expect("providers must be read at the same time")
+        .unwrap();
+
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[2], ids[0]]
+        );
+        assert_eq!(
+            cached_thread_owner(&state, &ids[1].to_string()).as_deref(),
+            Some("email.ops")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_contacts_reads_every_provider_at_the_same_time() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let state = state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Ops")
+                .with_contacts(vec![contact("email", "ops", "Operations")])
+                .with_barrier(Arc::clone(&barrier)),
+            FakeProvider::new_instance("email.support", "email", "Support")
+                .with_contacts(vec![contact("email", "support", "Support")])
+                .with_barrier(Arc::clone(&barrier)),
+        ]);
+
+        let Json(contacts) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            list_contacts(&state, input(&[])),
+        )
+        .await
+        .expect("providers must be read at the same time")
+        .unwrap();
+
+        assert_eq!(contacts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_threads_reports_the_first_failing_provider_in_order() {
+        let state = state(vec![
+            FakeProvider::new_instance("email", "email", "Email").with_threads(vec![thread(
+                Uuid::new_v4(),
+                "email",
+                10,
+            )]),
+            FakeProvider::new_instance("email.ops", "email", "Ops").failing("list_threads"),
+            FakeProvider::new_instance("email.support", "email", "Support").failing("list_threads"),
+        ]);
+
+        let (status, Json(body)) = list_threads(&state, input(&[])).await.unwrap_err();
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.error.contains("email.ops"), "{}", body.error);
+    }
+
+    #[tokio::test]
     async fn list_threads_merges_sorts_and_applies_global_limit() {
         let oldest = Uuid::new_v4();
         let newest = Uuid::new_v4();
@@ -1451,6 +1962,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_threads_accepts_documented_compound_cursor_across_timestamp_ties() {
+        let email = Uuid::new_v4();
+        let sms = Uuid::new_v4();
+        let telegram = Uuid::new_v4();
+        let state = state(vec![FakeProvider::new("mixed", "Mixed").with_threads(
+            vec![
+                thread(telegram, "telegram", 16),
+                thread(email, "email", 16),
+                thread(sms, "sms", 16),
+            ],
+        )]);
+
+        let cursor = format!("2026-07-16T12:00:00Z|email|{email}");
+        let Json(threads) = list_threads(
+            &state,
+            input(&[("cursor", cursor.as_str()), ("limit", "10")]),
+        )
+        .await
+        .expect("documented compound cursor must be accepted");
+
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![sms, telegram],
+            "cursor on the first tied thread must return the remaining ties in sorted order"
+        );
+
+        let Json(page) = list_threads(
+            &state,
+            input(&[("cursor", cursor.as_str()), ("limit", "1")]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![sms],
+            "limit must truncate the cursor-filtered page"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_threads_bare_timestamp_cursor_keeps_existing_filter_behavior() {
+        let oldest = Uuid::new_v4();
+        let middle = Uuid::new_v4();
+        let newest = Uuid::new_v4();
+        let state = state(vec![FakeProvider::new("mixed", "Mixed").with_threads(
+            vec![
+                thread(oldest, "email", 10),
+                thread(newest, "email", 16),
+                thread(middle, "email", 12),
+            ],
+        )]);
+
+        let Json(threads) = list_threads(
+            &state,
+            input(&[("cursor", "2026-07-15T00:00:00Z"), ("limit", "1")]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![middle],
+            "bare cursor keeps only strictly older threads, then applies limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_threads_malformed_or_unknown_cursors_still_return_bad_request() {
+        let state = state(vec![
+            FakeProvider::new("mixed", "Mixed").with_threads(vec![thread(
+                Uuid::new_v4(),
+                "email",
+                16,
+            )]),
+        ]);
+        let missing = format!("2026-07-16T12:00:00Z|email|{}", Uuid::new_v4());
+
+        for cursor in [
+            "not-a-cursor",
+            "2026-07-16T12:00:00Z|email",
+            "2026-07-16T12:00:00Z|email|not-a-uuid",
+            missing.as_str(),
+        ] {
+            let (status, Json(body)) = list_threads(&state, input(&[("cursor", cursor)]))
+                .await
+                .expect_err("cursor must be rejected");
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "cursor: {cursor}");
+            assert_ne!(body.error, "");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn http_surfaces_discover_and_route_same_type_instances() {
         let ops_thread = Uuid::new_v4();
         let support_thread = Uuid::new_v4();
@@ -1513,6 +2119,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("email.support"), Some("email.ops")]
         );
+        // Scoping to one instance returns that instance's thread even with
+        // limit=1 and even though the other instance holds the newer thread.
+        let scoped = app
+            .clone()
+            .oneshot(
+                Request::get("/threads?limit=1&provider_instance=email.ops")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scoped.status(), StatusCode::OK);
+        let scoped: Vec<Thread> =
+            serde_json::from_slice(&to_bytes(scoped.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            scoped
+                .iter()
+                .map(|thread| (thread.id, thread.provider_instance.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![(ops_thread, Some("email.ops"))]
+        );
         let contacts = app
             .clone()
             .oneshot(Request::get("/contacts").body(Body::empty()).unwrap())
@@ -1550,6 +2178,159 @@ mod tests {
         );
         assert_eq!(ops.recorded_outbound().len(), 1);
         assert!(support.recorded_outbound().is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_threads_provider_instance_scopes_pages_and_validates() {
+        let ops_first = Uuid::new_v4();
+        let ops_second = Uuid::new_v4();
+        let ops_third = Uuid::new_v4();
+        let support = Uuid::new_v4();
+        let state = state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Ops Email").with_threads(vec![
+                thread(ops_first, "email", 16),
+                thread(ops_second, "email", 14),
+                thread(ops_third, "email", 12),
+            ]),
+            FakeProvider::new_instance("email.support", "email", "Support Email")
+                .with_threads(vec![thread(support, "email", 20)]),
+            FakeProvider::new_instance("email.empty", "email", "Empty Email"),
+        ]);
+
+        // Unscoped list_threads keeps the global merge and limit order.
+        let Json(unscoped) = list_threads(&state, input(&[("limit", "1")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            unscoped.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![support]
+        );
+
+        // Scoping returns only the named instance up to the limit, even when
+        // another instance holds a newer thread.
+        let Json(scoped) = list_threads(
+            &state,
+            input(&[("provider_instance", "email.ops"), ("limit", "1")]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scoped.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_first]
+        );
+        assert_eq!(scoped[0].provider_instance.as_deref(), Some("email.ops"));
+
+        // Paging one instance with limit and cursor returns each of its
+        // threads once and none of another instance.
+        let first_cursor = format!("2026-07-16T12:00:00Z|email|{ops_first}");
+        let Json(page) = list_threads(
+            &state,
+            input(&[
+                ("provider_instance", "email.ops"),
+                ("limit", "1"),
+                ("cursor", first_cursor.as_str()),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_second]
+        );
+        let second_cursor = format!("2026-07-14T12:00:00Z|email|{ops_second}");
+        let Json(page) = list_threads(
+            &state,
+            input(&[
+                ("provider_instance", "email.ops"),
+                ("limit", "1"),
+                ("cursor", second_cursor.as_str()),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_third]
+        );
+        let third_cursor = format!("2026-07-12T12:00:00Z|email|{ops_third}");
+        let Json(page) = list_threads(
+            &state,
+            input(&[
+                ("provider_instance", "email.ops"),
+                ("limit", "1"),
+                ("cursor", third_cursor.as_str()),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.len(), 0);
+
+        // An instance with no threads returns an empty list, not the merge.
+        let Json(empty) = list_threads(&state, input(&[("provider_instance", "email.empty")]))
+            .await
+            .unwrap();
+        assert_eq!(empty.len(), 0);
+
+        // An unknown instance id is a 400 naming the parameter and value.
+        let (status, Json(body)) =
+            list_threads(&state, input(&[("provider_instance", "email.missing")]))
+                .await
+                .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.error.contains("provider_instance"), "{}", body.error);
+        assert!(body.error.contains("email.missing"), "{}", body.error);
+    }
+
+    #[tokio::test]
+    async fn http_list_operations_reject_undeclared_query_keys() {
+        let thread_id = Uuid::new_v4();
+        let state = state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Ops Email")
+                .with_threads(vec![thread(thread_id, "email", 16)])
+                .with_messages(vec![message(thread_id, "email", 16, "hello")]),
+        ]);
+        let app = router(state);
+
+        let rejected = [
+            ("/threads?bogus_param=1".to_owned(), "bogus_param"),
+            ("/threads?before=2026-07-16T00:00:00Z".to_owned(), "before"),
+            (
+                "/threads?provider_instance=email.ops&bogus_param=1".to_owned(),
+                "bogus_param",
+            ),
+            (
+                "/contacts?provider_instance=email.ops".to_owned(),
+                "provider_instance",
+            ),
+            ("/contacts?before=2026-07-16T00:00:00Z".to_owned(), "before"),
+            (format!("/messages/{thread_id}?cursor=abc"), "cursor"),
+        ];
+        for (uri, key) in rejected {
+            let response = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let error = body["error"].as_str().expect("error text");
+            assert!(error.contains(key), "{uri}: {error}");
+        }
+
+        // Declared query keys keep working on all three list operations.
+        for uri in [
+            "/threads?limit=1".to_owned(),
+            "/contacts?limit=1".to_owned(),
+            format!("/messages/{thread_id}?before=2026-07-17T00:00:00Z"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        }
     }
 
     #[tokio::test]
@@ -1675,6 +2456,73 @@ mod tests {
         assert_eq!(message.body, "hello");
     }
 
+    /// Shared in-memory writer for capturing one test's tracing output.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_send_writes_exactly_one_request_log_line_without_body_details() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || CapturedLogs(writer.clone()))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let app = router(state(vec![FakeProvider::new("email", "Email")]));
+        let unknown_thread = Uuid::new_v4();
+        let request = Request::post(format!("/messages/{unknown_thread}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"body":"SECRET-BODY-MARKER"}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        drop(guard);
+
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("generated operation failed"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly one request log line expected: {logs}"
+        );
+        let line = lines[0];
+        assert!(line.contains("method=\"POST\""), "method missing: {line}");
+        assert!(
+            line.contains("path=\"/messages/{thread_id}\""),
+            "route path missing: {line}"
+        );
+        assert!(line.contains("status=404"), "status missing: {line}");
+        assert!(
+            line.contains("error_code=not_found"),
+            "error code missing: {line}"
+        );
+        assert!(
+            !line.contains(&unknown_thread.to_string()),
+            "log must not repeat the requested thread id: {line}"
+        );
+        assert!(
+            !line.contains("SECRET-BODY-MARKER"),
+            "log must not record bodies: {line}"
+        );
+    }
+
     #[tokio::test]
     async fn send_message_route_passes_subject_to_provider() {
         let thread_id = Uuid::new_v4();
@@ -1711,6 +2559,45 @@ mod tests {
         assert_eq!(
             sends[0].1.subject.as_deref(),
             Some("Nightly fleet digest failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_route_passes_html_to_provider() {
+        let thread_id = Uuid::new_v4();
+        let fake = Arc::new(
+            FakeProvider::new("email", "Email").with_threads(vec![thread(thread_id, "email", 16)]),
+        );
+        let state = AppState {
+            providers: vec![fake.clone() as Arc<dyn MessageProvider>],
+            thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachments: Arc::new(NullStore),
+            audit: Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-server-test-audit",
+            )),
+            ingest: None,
+            ingest_sources: std::collections::BTreeSet::new(),
+            ingest_secrets: std::collections::BTreeMap::new(),
+            sse: crate::sse::SseSettings::default(),
+            replay_broker: crate::replay_broker::ReplayBroker::new(),
+            api_token: None,
+        };
+        let app = router(state);
+        let request = Request::post(format!("/messages/{thread_id}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"body":"fleet digest failed","html":"<p>fleet digest failed</p>"}"#,
+            ))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let sends = fake.recorded_outbound();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(
+            sends[0].1.html.as_deref(),
+            Some("<p>fleet digest failed</p>")
         );
     }
 
@@ -2042,5 +2929,308 @@ mod tests {
         assert!(!value.contains('\r') && !value.contains('\n'));
         assert!(value.contains("evil"));
         assert!(value.contains("file"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn retained_v2_http_pages_are_provider_free_and_mutation_stable() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let thread_id = Uuid::from_u128(0x913cbb28_cb80_5f5a_a5b2_5c1214e62a7c);
+        let thread_b = Uuid::from_u128(0xfefec945_dabc_5783_8e8d_8a0bea28cd47);
+        let message_one = Uuid::from_u128(0xc32a3d34_fc41_5db5_842a_84929bd91953);
+        let message_two = Uuid::from_u128(0x8dbd5bee_168c_5aa2_b59f_6978bd620287);
+        let message_three = Uuid::from_u128(0x0cd4e460_fc34_5ac1_a287_59669f29c879);
+        let contact_id = Uuid::from_u128(0x4d48dcb9_6326_5bfa_a237_92c9bc6aa753);
+        let app = router(ingest_state_with_providers(
+            vec![
+                FakeProvider::new("alpha", "Alpha")
+                    .failing("list_threads")
+                    .failing("list_messages"),
+            ],
+            store.clone(),
+            "secret",
+        ));
+
+        let seed = retained_batch(
+            "event-1",
+            vec![
+                IngestMutation::UpsertContact(retained_contact(contact_id, "actor-42")),
+                IngestMutation::UpsertThread(retained_thread(thread_id, 10)),
+                IngestMutation::AppendMessage(retained_message(
+                    message_one,
+                    thread_id,
+                    "same body",
+                    10,
+                )),
+                IngestMutation::AppendMessage(retained_message(
+                    message_two,
+                    thread_id,
+                    "second",
+                    20,
+                )),
+                IngestMutation::AppendMessage(retained_message(
+                    message_three,
+                    thread_id,
+                    "third",
+                    30,
+                )),
+                IngestMutation::UpsertThread(retained_thread(thread_b, 40)),
+            ],
+        );
+        let (status, _) = retained_call(
+            app.clone(),
+            Request::post("/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, first) = retained_call(
+            app.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=2"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["items"].as_array().unwrap().len(), 2);
+        assert_eq!(first["items"][0]["id"], message_one.to_string());
+        assert_eq!(first["snapshot"]["commit_generation"], 1);
+        assert_eq!(first["coverage"]["status"], "partial");
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+        let next = retained_batch(
+            "event-2",
+            vec![IngestMutation::AppendMessage(retained_message(
+                Uuid::from_u128(0x678cfd79_a9cf_583c_83d4_894bbfe391a9),
+                thread_id,
+                "fourth",
+                40,
+            ))],
+        );
+        let (status, _) = retained_call(
+            app.clone(),
+            Request::post("/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(serde_json::to_vec(&next).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, second) = retained_call(
+            app.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=2&cursor={cursor}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["items"].as_array().unwrap().len(), 1);
+        assert_eq!(second["items"][0]["id"], message_three.to_string());
+        assert_eq!(second["snapshot"]["commit_generation"], 1);
+        assert_eq!(second["next_cursor"], serde_json::Value::Null);
+
+        let (status, fresh) = retained_call(
+            app.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=10"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fresh["items"].as_array().unwrap().len(), 4);
+        assert_eq!(fresh["snapshot"]["commit_generation"], 2);
+
+        let (status, threads) = retained_call(
+            app.clone(),
+            Request::get("/v2/threads").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(threads["items"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            threads["items"][0]["id"],
+            thread_b.to_string(),
+            "threads order by descending last_message_at"
+        );
+
+        let (status, contacts) = retained_call(
+            app,
+            Request::get("/v2/contacts").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(contacts["items"].as_array().unwrap().len(), 1);
+        assert_eq!(contacts["items"][0]["id"], contact_id.to_string());
+    }
+
+    #[tokio::test]
+    async fn retained_v1_operations_remain_provider_only_arrays() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let thread_id = Uuid::from_u128(0x913cbb28_cb80_5f5a_a5b2_5c1214e62a7c);
+        let seed = retained_batch(
+            "event-1",
+            vec![
+                IngestMutation::UpsertThread(retained_thread(thread_id, 10)),
+                IngestMutation::AppendMessage(retained_message(
+                    Uuid::from_u128(0xc32a3d34_fc41_5db5_842a_84929bd91953),
+                    thread_id,
+                    "retained body",
+                    10,
+                )),
+            ],
+        );
+        store.apply_batch(seed).await.unwrap();
+        let app = router(ingest_state_with_providers(
+            vec![
+                FakeProvider::new("alpha", "Alpha")
+                    .with_threads(vec![retained_thread(thread_id, 10)])
+                    .with_messages(vec![provider_message(
+                        Uuid::from_u128(0xaaaaaaaa_bbbb_cccc_dddd_eeeeeeeeeeee),
+                        thread_id,
+                        "provider body",
+                        10,
+                    )]),
+            ],
+            store,
+            "secret",
+        ));
+        let (status, v1) = retained_call(
+            app,
+            Request::get(format!("/messages/{thread_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(v1.is_array(), "v1 must keep its provider array contract");
+        assert_eq!(v1[0]["body"], "provider body");
+    }
+
+    #[tokio::test]
+    async fn retained_v2_errors_and_coverage_are_structured() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let app = router(ingest_state(store, "secret"));
+        let (status, empty) = retained_call(
+            app.clone(),
+            Request::get("/v2/threads").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["coverage"]["status"], "not_acquired");
+        assert_eq!(empty["coverage"]["reason"], "not_yet_synchronized");
+
+        let (status, missing) = retained_call(
+            app.clone(),
+            Request::get("/v2/messages/00000000-0000-0000-0000-000000000001")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing["error"], "retained_thread_not_found");
+
+        let (status, invalid_limit) = retained_call(
+            app.clone(),
+            Request::get("/v2/threads?limit=0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_limit["error"], "retained_query_invalid");
+
+        let (status, invalid_cursor) = retained_call(
+            app,
+            Request::get("/v2/threads?cursor=zzz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(invalid_cursor["error"], "retained_cursor_invalid");
+
+        let mut no_store = ingest_state(Arc::new(ingest_store(temp.path().join("nope"))), "secret");
+        no_store.ingest = None;
+        let (status, unavailable) = retained_call(
+            router(no_store),
+            Request::get("/v2/threads").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavailable["error"], "retained_store_unavailable");
+    }
+
+    #[tokio::test]
+    async fn retained_v2_restart_resumes_and_expired_cursor_is_409() {
+        let temp = tempfile::tempdir().unwrap();
+        let thread_id = Uuid::from_u128(0x913cbb28_cb80_5f5a_a5b2_5c1214e62a7c);
+        let message_one = Uuid::from_u128(0xc32a3d34_fc41_5db5_842a_84929bd91953);
+        let message_two = Uuid::from_u128(0x8dbd5bee_168c_5aa2_b59f_6978bd620287);
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let app = router(ingest_state(store, "secret"));
+        let seed = retained_batch(
+            "event-1",
+            vec![
+                IngestMutation::UpsertThread(retained_thread(thread_id, 10)),
+                IngestMutation::AppendMessage(retained_message(message_one, thread_id, "one", 10)),
+                IngestMutation::AppendMessage(retained_message(message_two, thread_id, "two", 20)),
+            ],
+        );
+        let (status, _) = retained_call(
+            app.clone(),
+            Request::post("/ingest")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, first) = retained_call(
+            app,
+            Request::get(format!("/v2/messages/{thread_id}?limit=1"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+        let restarted_store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let restarted = router(ingest_state(restarted_store, "secret"));
+        let (status, second) = retained_call(
+            restarted.clone(),
+            Request::get(format!("/v2/messages/{thread_id}?limit=1&cursor={cursor}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second["items"][0]["id"], message_two.to_string());
+
+        let snapshots_path = temp.path().join("retained-snapshots.json");
+        let mut snapshots: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&snapshots_path).unwrap()).unwrap();
+        snapshots["records"][&cursor]["expires_at"] = serde_json::json!("2000-01-01T00:00:00Z");
+        std::fs::write(&snapshots_path, serde_json::to_vec(&snapshots).unwrap()).unwrap();
+
+        let (status, expired) = retained_call(
+            restarted,
+            Request::get(format!("/v2/messages/{thread_id}?limit=1&cursor={cursor}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(expired["error"], "retained_cursor_expired");
     }
 }

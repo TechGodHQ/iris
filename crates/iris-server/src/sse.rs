@@ -126,12 +126,40 @@ pub(crate) async fn subscribe_events(
         return replay_cursor_expired_response(oldest_cursor);
     }
 
-    let subscription = match select_subscription(&state, &query, cursor).await {
+    let (subscription, inbox) = match select_subscription(&state, &query, cursor).await {
         Ok(subscription) => subscription,
         Err(status) => return *status,
     };
 
-    let body_stream = spawn_sse_pipeline(subscription, state.sse.heartbeat_interval);
+    // Read the durable generation only after the live registration is active.
+    // A commit that lands from now on is queued for this subscriber, while any
+    // earlier commit is inside the durable snapshot the consumer opens next.
+    let ready_generation = if inbox {
+        let Some(store) = state.ingest.as_ref() else {
+            return json_status(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({ "error": "inbox_unavailable" }),
+            );
+        };
+        match store.current_commit_generation().await {
+            Ok(generation) => Some(generation),
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "cannot read durable commit generation for SSE registration"
+                );
+                return json_status(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({ "error": "inbox_unavailable" }),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let body_stream =
+        spawn_sse_pipeline(subscription, state.sse.heartbeat_interval, ready_generation);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
@@ -150,10 +178,10 @@ async fn select_subscription(
     state: &AppState,
     query: &SubscribeEventsQuery,
     cursor: Option<ReplayCursor>,
-) -> std::result::Result<BrokerSubscription, Box<Response>> {
-    let providers = match query.provider.as_deref() {
-        Some(provider_id) => select_filtered(state, provider_id)?,
-        None => select_aggregate(state),
+) -> std::result::Result<(BrokerSubscription, bool), Box<Response>> {
+    let (providers, inbox) = match query.provider.as_deref() {
+        Some(provider_id) => (select_filtered(state, provider_id)?, false),
+        None => (select_aggregate(state), state.ingest.is_some()),
     };
     let filter = ReplayFilter {
         provider_id: query.provider.clone(),
@@ -161,7 +189,7 @@ async fn select_subscription(
     };
     let result = state
         .replay_broker
-        .subscribe_many(providers, filter, cursor)
+        .subscribe_many_with_inbox(providers, filter, cursor, inbox)
         .await;
     let result = match result {
         Ok(result) => result,
@@ -185,7 +213,7 @@ async fn select_subscription(
             &json!({ "error": "no_realtime_provider" }),
         )));
     };
-    Ok(subscription)
+    Ok((subscription, inbox))
 }
 
 /// Select the single capability-positive branch of a provider-filtered request.
@@ -241,11 +269,15 @@ fn json_status(status: StatusCode, body: &serde_json::Value) -> Response {
 /// The broker owns one bounded queue for the whole selected provider set. That
 /// is important for aggregate replay: independent per-provider branch tasks
 /// could concatenate snapshots correctly while still reordering live frames.
-fn spawn_sse_pipeline(subscription: BrokerSubscription, heartbeat: Duration) -> SseBodyStream {
+fn spawn_sse_pipeline(
+    subscription: BrokerSubscription,
+    heartbeat: Duration,
+    ready_generation: Option<u64>,
+) -> SseBodyStream {
     let (frame_tx, frame_rx) = mpsc::channel::<WireFrame>(256);
     let driver_tx = frame_tx.clone();
     tokio::spawn(async move {
-        run_subscription(subscription, driver_tx).await;
+        run_subscription(subscription, driver_tx, ready_generation).await;
     });
     drop(frame_tx);
 
@@ -263,10 +295,33 @@ fn spawn_sse_pipeline(subscription: BrokerSubscription, heartbeat: Duration) -> 
 // This state machine keeps replay, sequence-watermarked terminal draining, and
 // bounded live delivery together so their ordering invariants are auditable.
 #[allow(clippy::too_many_lines)]
-async fn run_subscription(subscription: BrokerSubscription, frame_tx: mpsc::Sender<WireFrame>) {
+async fn run_subscription(
+    subscription: BrokerSubscription,
+    frame_tx: mpsc::Sender<WireFrame>,
+    ready_generation: Option<u64>,
+) {
     let (replay, mut live, terminal, mut terminal_events, _registration) =
         subscription.into_parts();
     let mut slow_terminal = terminal.clone();
+    if let Some(generation) = ready_generation {
+        // Registration is already active (the broker subscription owns the
+        // live queue), so `ready` truthfully describes the handoff boundary.
+        match send_subscription_frame(
+            &frame_tx,
+            WireFrame(render_ready_frame(generation)),
+            &mut slow_terminal,
+        )
+        .await
+        {
+            BranchSend::Sent => {}
+            BranchSend::SlowConsumer => {
+                report_slow_consumer(&frame_tx, "sse");
+                return;
+            }
+            BranchSend::Closed => return,
+        }
+    }
+    let mut inbox_overflow = false;
     for event in replay {
         match send_subscription_frame(
             &frame_tx,
@@ -290,14 +345,20 @@ async fn run_subscription(subscription: BrokerSubscription, frame_tx: mpsc::Send
     let mut terminal_events_closed = false;
     loop {
         while let Ok(signal) = terminal_events.try_recv() {
-            if let SubscriberTerminal::UpstreamError {
-                provider,
-                error,
-                through_sequence,
-            } = signal
-            {
-                pending_terminal_errors.push_back((provider, error, through_sequence));
+            match signal {
+                SubscriberTerminal::UpstreamError {
+                    provider,
+                    error,
+                    through_sequence,
+                } => pending_terminal_errors.push_back((provider, error, through_sequence)),
+                SubscriberTerminal::InboxOverflow => inbox_overflow = true,
+                SubscriberTerminal::Open | SubscriberTerminal::SlowConsumer => {}
             }
+        }
+
+        if inbox_overflow {
+            finish_inbox_overflow(&frame_tx, &mut live, &mut slow_terminal).await;
+            return;
         }
 
         if let Some(signal) = pending_terminal_errors.front().cloned() {
@@ -393,6 +454,7 @@ async fn run_subscription(subscription: BrokerSubscription, frame_tx: mpsc::Send
                     error,
                     through_sequence,
                 }) => pending_terminal_errors.push_back((provider, error, through_sequence)),
+                Some(SubscriberTerminal::InboxOverflow) => inbox_overflow = true,
                 Some(SubscriberTerminal::Open | SubscriberTerminal::SlowConsumer) => {}
                 None => {
                     terminal_events_closed = true;
@@ -402,13 +464,15 @@ async fn run_subscription(subscription: BrokerSubscription, frame_tx: mpsc::Send
                 None => live_closed = true,
                 Some(BrokerEvent::Message(event)) => {
                     while let Ok(signal) = terminal_events.try_recv() {
-                        if let SubscriberTerminal::UpstreamError {
-                            provider,
-                            error,
-                            through_sequence,
-                        } = signal
-                        {
-                            pending_terminal_errors.push_back((provider, error, through_sequence));
+                        match signal {
+                            SubscriberTerminal::UpstreamError {
+                                provider,
+                                error,
+                                through_sequence,
+                            } => pending_terminal_errors
+                                .push_back((provider, error, through_sequence)),
+                            SubscriberTerminal::InboxOverflow => inbox_overflow = true,
+                            SubscriberTerminal::Open | SubscriberTerminal::SlowConsumer => {}
                         }
                     }
                     if pending_terminal_errors.front().is_some_and(|signal| {
@@ -486,12 +550,40 @@ async fn wait_for_slow_consumer(terminal: &mut tokio::sync::watch::Receiver<Subs
             // currently being forwarded is not preempted and lost. Keep
             // observing the watch, however: an aggregate can report one
             // provider's error and later be evicted for slow consumption.
-            SubscriberTerminal::UpstreamError { .. } | SubscriberTerminal::Open => {}
+            SubscriberTerminal::UpstreamError { .. }
+            | SubscriberTerminal::InboxOverflow
+            | SubscriberTerminal::Open => {}
         }
         if terminal.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
     }
+}
+
+/// Drain messages the broker already accepted, then emit the terminal
+/// `inbox_live_buffer_overflow` control record and close the handoff.
+///
+/// The overflow reason arrives out-of-band through the terminal channel, so a
+/// full bounded data queue cannot consume the only overflow signal. Messages
+/// already accepted before the overflow remain deliverable; a consumer that
+/// receives the control record marks recovery degraded and repeats the
+/// subscribe-then-snapshot protocol.
+async fn finish_inbox_overflow(
+    frame_tx: &mpsc::Sender<WireFrame>,
+    live: &mut mpsc::Receiver<BrokerEvent>,
+    terminal: &mut tokio::sync::watch::Receiver<SubscriberTerminal>,
+) {
+    while let Ok(BrokerEvent::Message(event)) = live.try_recv() {
+        match send_subscription_frame(frame_tx, WireFrame(render_message_frame(&event)), terminal)
+            .await
+        {
+            BranchSend::Sent => {}
+            BranchSend::SlowConsumer | BranchSend::Closed => return,
+        }
+    }
+    let _ = frame_tx
+        .send(WireFrame(render_inbox_overflow_frame()))
+        .await;
 }
 
 /// Report a slow consumer when the wire still has capacity, then always let the
@@ -563,6 +655,26 @@ fn render_message_frame(event: &RetainedMessage) -> String {
     format!(
         "event: message\nid: {}\ndata: {data}\n\n",
         event.cursor.as_wire_value()
+    )
+}
+
+/// Render the buffered-live `ready` control record.
+///
+/// `registration_generation` is the durable commit generation read while the
+/// broker registration was becoming active; the consumer's next durable
+/// snapshot must be at least this generation.
+fn render_ready_frame(registration_generation: u64) -> String {
+    format!(
+        "event: control\ndata: {}\n\n",
+        json!({ "kind": "ready", "registration_generation": registration_generation })
+    )
+}
+
+/// Render the terminal overflow control record for a dropped handoff queue.
+fn render_inbox_overflow_frame() -> String {
+    format!(
+        "event: control\ndata: {}\n\n",
+        json!({ "kind": "inbox_live_buffer_overflow" })
     )
 }
 

@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use crate::{AttachmentContent, AttachmentStore, IrisError, Result};
 
-/// A structured outbound message: body text, optional subject, and optional
-/// attachments.
+/// A structured outbound message: body text, optional subject, optional HTML
+/// alternative, and optional attachments.
 #[derive(Debug, Clone)]
 pub struct OutboundMessage {
     /// Primary text body. May be empty when attachments carry the content.
@@ -21,6 +21,9 @@ pub struct OutboundMessage {
     /// Optional subject for channels that have one (currently new email
     /// threads). Providers without a subject concept ignore it.
     pub subject: Option<String>,
+    /// Optional HTML body for channels that support one (currently the email
+    /// provider). Providers without an HTML body concept ignore it.
+    pub html: Option<String>,
     /// Attachments to dispatch, in user-provided order.
     pub attachments: Vec<OutboundAttachment>,
 }
@@ -32,6 +35,7 @@ impl OutboundMessage {
         Self {
             body: body.into(),
             subject: None,
+            html: None,
             attachments: Vec::new(),
         }
     }
@@ -250,6 +254,7 @@ mod tests {
     async fn inline_attachment_requires_non_empty_mime() {
         let message = OutboundMessage {
             subject: None,
+            html: None,
             body: String::new(),
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "  ".to_owned(),
@@ -271,6 +276,7 @@ mod tests {
     async fn inline_attachment_requires_non_empty_bytes() {
         let message = OutboundMessage {
             subject: None,
+            html: None,
             body: String::new(),
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "image/png".to_owned(),
@@ -293,6 +299,7 @@ mod tests {
         let missing = Uuid::new_v4();
         let message = OutboundMessage {
             subject: None,
+            html: None,
             body: String::new(),
             attachments: vec![OutboundAttachment::Stored(missing)],
         };
@@ -315,6 +322,7 @@ mod tests {
         )]);
         let message = OutboundMessage {
             subject: None,
+            html: None,
             body: "see files".to_owned(),
             attachments: vec![
                 OutboundAttachment::Bytes {
@@ -337,6 +345,7 @@ mod tests {
     fn capability_gating_rejects_attachments_without_support() {
         let message = OutboundMessage {
             subject: None,
+            html: None,
             body: String::new(),
             attachments: vec![OutboundAttachment::Stored(Uuid::new_v4())],
         };
@@ -358,6 +367,7 @@ mod tests {
     fn capability_gating_passes_attachments_with_support() {
         let message = OutboundMessage {
             subject: None,
+            html: None,
             body: String::new(),
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "image/png".to_owned(),
