@@ -35,13 +35,13 @@ referred to by the TR identifiers.
   predecessor: none (specification gate G1).
   satisfies: TR-1..TR-15 (review gate).
 
-- [ ] T2 Add provider-free principal types to the core crate: a principal context
+- [x] T2 Add provider-free principal types to the core crate: a principal context
   carrying a stable principal identity and grants, plus grant validation for exactly
   the five reader operations. No I/O, no clocks, no provider access.
   predecessor: T1.
   satisfies: TR-1, TR-3, TR-4.
 
-- [ ] T3 Add the pure cursor binding encoder and comparator for contract version,
+- [x] T3 Add the pure cursor binding encoder and comparator for contract version,
   operation, principal identity, instance identity, instance incarnation and
   canonical query binding, with the fixed rejection ordering and no I/O.
   predecessor: T2.

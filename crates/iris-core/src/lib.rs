@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod error;
+pub mod forward_cursor;
 pub mod ingest;
 pub mod model;
 pub mod outbound;
@@ -13,10 +14,15 @@ pub mod provider;
 pub mod realtime;
 pub mod retained;
 pub mod storage;
+pub mod trusted_context;
 pub mod wire;
 
 pub use audit::{AuditAction, AuditEntry, AuditEvent, AuditFilter, AuditLog, RecordOutcome};
 pub use error::{IrisError, Result};
+pub use forward_cursor::{
+    BindingField, FORWARD_CURSOR_BINDING_VERSION, ForwardCursorBinding, ForwardCursorError,
+    ForwardPollOperation, MAX_BINDING_FIELD_BYTES,
+};
 pub use ingest::{
     INGEST_SCOPE_SCHEMA_VERSION, INGESTED_INBOX_V1_NAMESPACE, IngestBatch, IngestCursor,
     IngestMutation, IngestOutcome, IngestScope, IngestScopeRegistration, IngestScopeRegistry,
@@ -43,6 +49,11 @@ pub use retained::{
     compare_threads, message_bounds,
 };
 pub use storage::{AttachmentContent, AttachmentRef, AttachmentStore};
+pub use trusted_context::{
+    AuthorizationError, CredentialEpoch, CredentialRejection, IdentityError, MAX_IDENTITY_BYTES,
+    PrincipalContext, PrincipalId, PrincipalResolution, ProviderInstanceId, ReaderGrants,
+    ReaderOperation,
+};
 pub use wire::{
     FALLBACK_MIME_TYPE, PlannedAttachment, decode_attachments, infer_mime_type, plan_attachments,
 };
