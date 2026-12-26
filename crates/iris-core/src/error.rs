@@ -42,6 +42,16 @@ pub enum IrisError {
     #[error("configuration error: {0}")]
     Config(String),
 
+    /// A durable ingest scope is already bound to a different trusted
+    /// registration identifier.
+    #[error("ingest scope registration conflict for '{scope_source}/{installation_id}'")]
+    ScopeRegistrationConflict {
+        /// Source namespace of the conflicting scope.
+        scope_source: String,
+        /// Installation identifier of the conflicting scope.
+        installation_id: String,
+    },
+
     /// Network or transport error.
     #[error("transport error: {0}")]
     Transport(String),
@@ -53,6 +63,14 @@ pub enum IrisError {
     /// Storage error (file I/O, disk full, etc.).
     #[error("storage error: {0}")]
     Storage(String),
+
+    /// A retained thread is absent from the durable thread-owner index.
+    #[error("retained thread not found: {0}")]
+    RetainedThreadNotFound(String),
+
+    /// A structured retained-history error.
+    #[error(transparent)]
+    Retained(#[from] crate::retained::RetainedError),
 }
 
 /// Convenience Result alias.

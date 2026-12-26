@@ -18,6 +18,13 @@ use tokio_stream::StreamExt;
 pub const REPLAY_RETENTION_CAPACITY: usize = 512;
 const LIVE_QUEUE_CAPACITY: usize = 256;
 
+/// Broker source identity used for durable committed-ingest records.
+///
+/// This is deliberately not a configured provider ID: it names the generic
+/// inbox publication branch of the one server broker. A `provider` query filter
+/// never selects it; only an unfiltered aggregate subscription includes it.
+pub const INBOX_EVENT_SOURCE: &str = "ingest";
+
 /// Private server-owned replay state.
 ///
 /// A broker has one random incarnation for its process lifetime. Sequence
@@ -61,6 +68,10 @@ struct Subscriber {
 pub enum SubscriberTerminal {
     Open,
     SlowConsumer,
+    /// The bounded live handoff queue for committed-ingest records was
+    /// exhausted. This is an out-of-band terminal reason so a full data queue
+    /// cannot silently consume the only overflow signal.
+    InboxOverflow,
     UpstreamError {
         provider: String,
         error: IrisError,
@@ -466,6 +477,23 @@ impl ReplayBroker {
         filter: ReplayFilter,
         after: Option<ReplayCursor>,
     ) -> Result<SubscribeManyResult, RegisterError> {
+        self.subscribe_many_with_inbox(providers, filter, after, false)
+            .await
+    }
+
+    /// Register one HTTP subscriber over a selected provider set plus the
+    /// optional generic committed-ingest branch.
+    ///
+    /// An inbox-enabled aggregate registers and returns a subscription even
+    /// when no configured provider can establish; the live queue then carries
+    /// only durable committed-ingest records.
+    pub async fn subscribe_many_with_inbox(
+        &self,
+        providers: Vec<Arc<dyn MessageProvider>>,
+        filter: ReplayFilter,
+        after: Option<ReplayCursor>,
+        inbox: bool,
+    ) -> Result<SubscribeManyResult, RegisterError> {
         loop {
             let mut prepared = Vec::new();
             let mut failures = Vec::new();
@@ -476,14 +504,14 @@ impl ReplayBroker {
                 }
             }
 
-            if prepared.is_empty() {
+            if prepared.is_empty() && !inbox {
                 return Ok(SubscribeManyResult {
                     subscription: None,
                     failures,
                 });
             }
 
-            match self.commit_many(prepared, filter.clone(), after) {
+            match self.commit_many(prepared, filter.clone(), after, inbox) {
                 CommitMany::Retry => {}
                 CommitMany::Expired(error) => return Err(error),
                 CommitMany::Committed {
@@ -607,14 +635,18 @@ impl ReplayBroker {
         prepared: Vec<PreparedProvider>,
         filter: ReplayFilter,
         after: Option<ReplayCursor>,
+        inbox: bool,
     ) -> CommitMany {
-        let provider_ids: Vec<String> = prepared
+        let mut provider_ids: Vec<String> = prepared
             .iter()
             .map(|prepared| match prepared {
                 PreparedProvider::Existing(demand) => demand.provider_id.clone(),
                 PreparedProvider::New { provider_id, .. } => provider_id.clone(),
             })
             .collect();
+        if inbox {
+            provider_ids.push(INBOX_EVENT_SOURCE.to_owned());
+        }
         let (subscription, new_controls) =
             match self.commit_prepared(&prepared, &provider_ids, filter, after) {
                 Ok(committed) => committed,
@@ -852,10 +884,17 @@ impl ReplayBroker {
             // A branch can be blocked while forwarding an earlier frame to a
             // slow HTTP body. Tell that branch to stop before dropping its
             // queue sender; otherwise its registration can keep the upstream
-            // task alive after its bounded queue is full.
-            let _ = subscriber
-                .terminal
-                .send_replace(SubscriberTerminal::SlowConsumer);
+            // task alive after its bounded queue is full. A committed-ingest
+            // overflow keeps its distinct terminal reason: the consumer must
+            // be able to observe `inbox_live_buffer_overflow` rather than a
+            // generic slow-consumer close.
+            let signal = if event.provider_id == INBOX_EVENT_SOURCE {
+                SubscriberTerminal::InboxOverflow
+            } else {
+                SubscriberTerminal::SlowConsumer
+            };
+            let _ = subscriber.terminal.send_replace(signal.clone());
+            let _ = subscriber.terminal_events.send(signal);
             false
         });
         event

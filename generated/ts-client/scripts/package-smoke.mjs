@@ -31,7 +31,23 @@ try {
     packageRoot,
   );
   const packResult = JSON.parse(packJson);
-  const tarball = join(scratch, packResult[0].filename);
+  // npm <= 11 returns a one-element array; npm >= 12 returns an object keyed
+  // by package name for a single-package pack.
+  const packEntries = Array.isArray(packResult)
+    ? packResult
+    : packResult && typeof packResult === "object"
+      ? Object.values(packResult)
+      : [];
+  const packedTarball = packEntries.find(
+    (entry) =>
+      entry && typeof entry.filename === "string" && entry.filename.length > 0,
+  );
+  if (!packedTarball) {
+    throw new Error(
+      `npm pack --json returned no tarball filename (expected an array or a package-keyed object with a non-empty "filename"); output:\n${packJson}`,
+    );
+  }
+  const tarball = join(scratch, packedTarball.filename);
   const consumer = join(scratch, "consumer");
   const dependencyPath = relative(consumer, tarball).replaceAll("\\", "/");
   await mkdir(consumer, { recursive: true });

@@ -25,6 +25,9 @@ pub const GENERATED_ROUTES: &[GeneratedRoute] = &[
     GeneratedRoute { name: "list_messages", method: "GET", path: "/messages/{thread_id}" },
     GeneratedRoute { name: "list_threads", method: "GET", path: "/threads" },
     GeneratedRoute { name: "list_contacts", method: "GET", path: "/contacts" },
+    GeneratedRoute { name: "list_messages_v2", method: "GET", path: "/v2/messages/{thread_id}" },
+    GeneratedRoute { name: "list_threads_v2", method: "GET", path: "/v2/threads" },
+    GeneratedRoute { name: "list_contacts_v2", method: "GET", path: "/v2/contacts" },
     GeneratedRoute { name: "send_message", method: "POST", path: "/messages/{thread_id}" },
     GeneratedRoute { name: "audit_query", method: "GET", path: "/audit" },
     GeneratedRoute { name: "ingest_batch", method: "POST", path: "/ingest" },
@@ -35,6 +38,9 @@ pub fn generated_router() -> Router<crate::app::AppState> {
         .route("/messages/{thread_id}", get(list_messages))
         .route("/threads", get(list_threads))
         .route("/contacts", get(list_contacts))
+        .route("/v2/messages/{thread_id}", get(list_messages_v2))
+        .route("/v2/threads", get(list_threads_v2))
+        .route("/v2/contacts", get(list_contacts_v2))
         .route("/messages/{thread_id}", post(send_message))
         .route("/audit", get(audit_query))
         .route("/ingest", post(ingest_batch))
@@ -164,6 +170,55 @@ async fn list_contacts(
     super::execute_generated_operation(
         &state,
         "list_contacts",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query,
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn list_messages_v2(
+    State(state): State<crate::app::AppState>,
+    Path(path): Path<BTreeMap<String, String>>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    super::execute_generated_operation(
+        &state,
+        "list_messages_v2",
+        GeneratedOperationInput {
+            path,
+            query,
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn list_threads_v2(
+    State(state): State<crate::app::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    super::execute_generated_operation(
+        &state,
+        "list_threads_v2",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query,
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn list_contacts_v2(
+    State(state): State<crate::app::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    super::execute_generated_operation(
+        &state,
+        "list_contacts_v2",
         GeneratedOperationInput {
             path: BTreeMap::new(),
             query,

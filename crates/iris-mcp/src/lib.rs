@@ -8,8 +8,11 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, AuditLog, Contact, IngestBatch, IngestOutcome,
-    IngestStore, IrisError, Message, MessageProvider, OutboundMessage, Thread,
+    IngestStore, IrisError, Message, MessageProvider, OutboundMessage, RetainedError, RetainedPage,
+    Thread,
 };
+use iris_providers::live::LiveQueryService;
+use iris_providers::retained::{RetainedQueryService, retained_error_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -101,6 +104,18 @@ impl McpServer {
             "list_threads" => serde_json::to_value(self.list_threads(&request.arguments).await?)?,
             "list_contacts" => serde_json::to_value(self.list_contacts(&request.arguments).await?)?,
             "list_messages" => serde_json::to_value(self.list_messages(&request.arguments).await?)?,
+            "list_messages_v2" => match self.list_messages_v2(&request.arguments).await {
+                Ok(page) => json!(page),
+                Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
+            },
+            "list_threads_v2" => match self.list_threads_v2(&request.arguments).await {
+                Ok(page) => json!(page),
+                Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
+            },
+            "list_contacts_v2" => match self.list_contacts_v2(&request.arguments).await {
+                Ok(page) => json!(page),
+                Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
+            },
             "send_message" => serde_json::to_value(self.send_message(&request.arguments).await?)?,
             "audit_query" => serde_json::to_value(self.audit_query(&request.arguments).await?)?,
             "ingest_batch" => serde_json::to_value(self.ingest_batch(&request.arguments).await?)?,
@@ -111,51 +126,24 @@ impl McpServer {
     }
 
     async fn list_threads(&self, arguments: &Value) -> anyhow::Result<Vec<Thread>> {
-        let args: ListArgs = serde_json::from_value(arguments.clone())?;
-        let cursor = args
-            .cursor
-            .as_deref()
-            .map(parse_thread_cursor)
-            .transpose()?;
-        let mut threads = Vec::new();
-        for provider in &self.providers {
-            threads.extend(
-                provider
-                    .list_threads(if cursor.is_some() { None } else { args.limit })
-                    .await?,
-            );
-        }
-        threads.sort_by(|a, b| {
-            b.last_message_at
-                .cmp(&a.last_message_at)
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        if let Some(cursor) = cursor {
-            threads = threads_after_cursor(threads, &cursor)?;
-        }
-        truncate_limit(&mut threads, args.limit);
-        Ok(threads)
+        let args: ListThreadsArgs = serde_json::from_value(arguments.clone())?;
+        let service = LiveQueryService::new(self.providers.clone());
+        Ok(service
+            .list_threads(
+                args.limit,
+                args.cursor.as_deref(),
+                args.provider_instance.as_deref(),
+                None,
+            )
+            .await?)
     }
 
     async fn list_contacts(&self, arguments: &Value) -> anyhow::Result<Vec<Contact>> {
-        let args: ListArgs = serde_json::from_value(arguments.clone())?;
-        let mut contacts = Vec::new();
-        for provider in &self.providers {
-            contacts.extend(provider.list_contacts(args.limit).await?);
-        }
-        contacts.sort_by(|a, b| {
-            a.display_name
-                .cmp(&b.display_name)
-                .then_with(|| a.source.cmp(&b.source))
-                .then_with(|| a.source_id.cmp(&b.source_id))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        if let Some(cursor) = args.cursor.as_deref() {
-            contacts = contacts_after_cursor(contacts, cursor)?;
-        }
-        truncate_limit(&mut contacts, args.limit);
-        Ok(contacts)
+        let args: ListContactsArgs = serde_json::from_value(arguments.clone())?;
+        let service = LiveQueryService::new(self.providers.clone());
+        Ok(service
+            .list_contacts(args.limit, args.cursor.as_deref())
+            .await?)
     }
 
     async fn list_messages(&self, arguments: &Value) -> anyhow::Result<Vec<Message>> {
@@ -166,13 +154,59 @@ impl McpServer {
             .map(chrono::DateTime::parse_from_rfc3339)
             .transpose()?
             .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
-        let provider = self.provider_for_thread(&args.thread_id).await?;
-        let mut messages = provider
-            .list_messages(&args.thread_id, before, args.limit)
-            .await?;
-        messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
-        truncate_limit(&mut messages, args.limit);
-        Ok(messages)
+        let service = LiveQueryService::new(self.providers.clone());
+        Ok(service
+            .list_messages(
+                &args.thread_id,
+                before,
+                args.limit,
+                args.provider_instance.as_deref(),
+                None,
+            )
+            .await?)
+    }
+
+    fn retained_service(&self) -> std::result::Result<RetainedQueryService, IrisError> {
+        let Some(store) = self.ingest.as_ref() else {
+            return Err(RetainedError::StoreUnavailable(
+                "ingest service is not configured".to_owned(),
+            )
+            .into());
+        };
+        Ok(RetainedQueryService::new(store.clone()))
+    }
+
+    async fn list_messages_v2(
+        &self,
+        arguments: &Value,
+    ) -> std::result::Result<RetainedPage<Message>, IrisError> {
+        let args: ListMessagesV2Args = serde_json::from_value(arguments.clone())
+            .map_err(|error| RetainedError::QueryInvalid(error.to_string()))?;
+        self.retained_service()?
+            .list_messages(&args.thread_id, args.limit, args.cursor)
+            .await
+    }
+
+    async fn list_threads_v2(
+        &self,
+        arguments: &Value,
+    ) -> std::result::Result<RetainedPage<Thread>, IrisError> {
+        let args: ListPageArgs = serde_json::from_value(arguments.clone())
+            .map_err(|error| RetainedError::QueryInvalid(error.to_string()))?;
+        self.retained_service()?
+            .list_threads(args.limit, args.cursor)
+            .await
+    }
+
+    async fn list_contacts_v2(
+        &self,
+        arguments: &Value,
+    ) -> std::result::Result<RetainedPage<Contact>, IrisError> {
+        let args: ListPageArgs = serde_json::from_value(arguments.clone())
+            .map_err(|error| RetainedError::QueryInvalid(error.to_string()))?;
+        self.retained_service()?
+            .list_contacts(args.limit, args.cursor)
+            .await
     }
 
     async fn send_message(&self, arguments: &Value) -> anyhow::Result<Message> {
@@ -181,6 +215,7 @@ impl McpServer {
         let outbound = OutboundMessage {
             body: args.body,
             subject: args.subject,
+            html: args.html,
             attachments,
         };
         // An explicit configured instance is authoritative: callers discover it
@@ -210,6 +245,7 @@ impl McpServer {
             .ingest
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("ingest service is not configured"))?;
+        store.scope_registration(&batch.scope())?;
         Ok(match store.apply_batch(batch).await? {
             IngestOutcome::Applied { committed_at } => {
                 json!({"outcome": "applied", "committed_at": committed_at})
@@ -219,6 +255,15 @@ impl McpServer {
             }
             IngestOutcome::ReplayConflict => {
                 anyhow::bail!("replay key conflicts with an existing batch")
+            }
+            IngestOutcome::AlreadyPresent => {
+                json!({"outcome": "already_present"})
+            }
+            IngestOutcome::ArchivedThread => {
+                anyhow::bail!("batch would change an archived thread")
+            }
+            IngestOutcome::MessageConflict => {
+                anyhow::bail!("message identity conflicts with an existing stored payload")
             }
         })
     }
@@ -313,72 +358,32 @@ fn error_response(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn truncate_limit<T>(items: &mut Vec<T>, limit: Option<u32>) {
-    if let Some(limit) = limit {
-        items.truncate(limit as usize);
-    }
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListThreadsArgs {
+    limit: Option<u32>,
+    cursor: Option<String>,
+    provider_instance: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ListArgs {
+#[serde(deny_unknown_fields)]
+struct ListContactsArgs {
     limit: Option<u32>,
     cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ThreadCursor {
-    timestamp: chrono::DateTime<chrono::Utc>,
-    source: Option<String>,
-    id: Option<uuid::Uuid>,
+#[derive(Debug, Deserialize)]
+struct ListMessagesV2Args {
+    thread_id: String,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
-fn contacts_after_cursor(contacts: Vec<Contact>, cursor: &str) -> anyhow::Result<Vec<Contact>> {
-    let cursor = uuid::Uuid::parse_str(cursor)?;
-    let Some(index) = contacts.iter().position(|contact| contact.id == cursor) else {
-        anyhow::bail!("contact cursor not found: {cursor}");
-    };
-    Ok(contacts.into_iter().skip(index + 1).collect())
-}
-
-fn threads_after_cursor(
-    threads: Vec<Thread>,
-    cursor: &ThreadCursor,
-) -> anyhow::Result<Vec<Thread>> {
-    let Some(source) = cursor.source.as_deref() else {
-        return Ok(threads
-            .into_iter()
-            .filter(|thread| thread.last_message_at < cursor.timestamp)
-            .collect());
-    };
-    let id = cursor.id.expect("composite cursor includes thread id");
-    let Some(index) = threads.iter().position(|thread| {
-        thread.last_message_at == cursor.timestamp && thread.source == source && thread.id == id
-    }) else {
-        anyhow::bail!(
-            "thread cursor not found: {}|{}|{}",
-            cursor.timestamp.to_rfc3339(),
-            source,
-            id
-        );
-    };
-    Ok(threads.into_iter().skip(index + 1).collect())
-}
-
-fn parse_thread_cursor(cursor: &str) -> anyhow::Result<ThreadCursor> {
-    let parts: Vec<_> = cursor.split('|').collect();
-    match parts.as_slice() {
-        [timestamp] => Ok(ThreadCursor {
-            timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&chrono::Utc),
-            source: None,
-            id: None,
-        }),
-        [timestamp, source, id] => Ok(ThreadCursor {
-            timestamp: chrono::DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&chrono::Utc),
-            source: Some((*source).to_string()),
-            id: Some(uuid::Uuid::parse_str(id)?),
-        }),
-        _ => anyhow::bail!("thread cursor must be RFC3339 or '<RFC3339>|<source>|<uuid>'"),
-    }
+#[derive(Debug, Default, Deserialize)]
+struct ListPageArgs {
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -386,6 +391,7 @@ struct ListMessagesArgs {
     thread_id: String,
     limit: Option<u32>,
     before: Option<String>,
+    provider_instance: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -395,6 +401,9 @@ struct SendMessageArgs {
     /// Optional subject for a new email thread; ignored by providers without a
     /// subject concept and by replies to an existing email thread.
     subject: Option<String>,
+    /// Optional HTML body for the email provider; ignored by providers without
+    /// an HTML body concept.
+    html: Option<String>,
     provider: Option<String>,
     #[serde(default)]
     attachments: Option<Value>,
@@ -424,7 +433,9 @@ struct _ProtocolMarker;
 mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
-    use iris_core::{AuditAction, AuditEvent, AuditLog};
+    use iris_core::{
+        AuditAction, AuditEvent, AuditLog, IngestMutation, ProviderCapability, ProviderMetadata,
+    };
     use iris_providers::mock::MockProvider;
     use pretty_assertions::assert_eq;
     use serde_json::json;
@@ -452,6 +463,42 @@ mod tests {
         assert!(names.contains(&"list_contacts"));
         assert!(names.contains(&"send_message"));
         assert!(names.contains(&"audit_query"));
+    }
+
+    #[test]
+    fn generated_list_threads_schema_carries_provider_instance_only_there() {
+        let tools = generated_tools().expect("generated tools parse");
+        let list_threads = tools["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == "list_threads")
+            .expect("list_threads tool");
+        assert_eq!(
+            list_threads["inputSchema"]["properties"]["provider_instance"]["type"],
+            "string"
+        );
+        assert_eq!(
+            tools["locations"]["list_threads"]["provider_instance"],
+            "query"
+        );
+
+        let list_contacts = tools["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == "list_contacts")
+            .expect("list_contacts tool");
+        assert!(
+            list_contacts["inputSchema"]["properties"]
+                .get("provider_instance")
+                .is_none()
+        );
+        assert!(
+            tools["locations"]["list_contacts"]
+                .get("provider_instance")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -483,6 +530,172 @@ mod tests {
         assert!(names.contains(&"list_contacts"));
         assert!(names.contains(&"send_message"));
         assert!(names.contains(&"audit_query"));
+    }
+
+    #[tokio::test]
+    async fn tools_call_list_threads_scopes_to_one_instance_and_pages() {
+        let ops_first = uuid::Uuid::new_v4();
+        let ops_second = uuid::Uuid::new_v4();
+        let support = uuid::Uuid::new_v4();
+        let server = McpServer::new(
+            vec![
+                Arc::new(ScopedFakeProvider {
+                    instance_id: "email.ops",
+                    threads: vec![scoped_thread(ops_first, 16), scoped_thread(ops_second, 14)],
+                }) as Arc<dyn MessageProvider>,
+                Arc::new(ScopedFakeProvider {
+                    instance_id: "email.support",
+                    threads: vec![scoped_thread(support, 20)],
+                }) as Arc<dyn MessageProvider>,
+            ],
+            Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-mcp-scope-test-audit",
+            )),
+        );
+
+        // limit=1 plus one id returns that instance's thread even when the
+        // other instance holds a newer one.
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_threads",
+                    "arguments": {"limit": 1, "provider_instance": "email.ops"}
+                }
+            }))
+            .await;
+        assert_eq!(response["error"], Value::Null, "{response}");
+        assert_eq!(response["result"]["isError"], false);
+        let threads: Vec<Thread> = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text content"),
+        )
+        .expect("thread JSON");
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, ops_first);
+        assert_eq!(threads[0].provider_instance.as_deref(), Some("email.ops"));
+
+        // Paging one instance with limit and cursor returns each of its
+        // threads once and none of another's.
+        let cursor = format!("2026-07-16T12:00:00Z|email|{ops_first}");
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_threads",
+                    "arguments": {
+                        "limit": 1,
+                        "cursor": cursor,
+                        "provider_instance": "email.ops"
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let threads: Vec<Thread> = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text content"),
+        )
+        .expect("thread JSON");
+        assert_eq!(
+            threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![ops_second]
+        );
+
+        // A wrong instance id is an MCP error, never the merged list.
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_threads",
+                    "arguments": {"provider_instance": "email.missing"}
+                }
+            }))
+            .await;
+        assert_ne!(response["error"], Value::Null, "{response}");
+        let message = response["error"]["message"]
+            .as_str()
+            .expect("error message");
+        assert!(message.contains("provider_instance"), "{message}");
+        assert!(message.contains("email.missing"), "{message}");
+    }
+
+    struct ScopedFakeProvider {
+        instance_id: &'static str,
+        threads: Vec<Thread>,
+    }
+
+    #[async_trait::async_trait]
+    impl MessageProvider for ScopedFakeProvider {
+        fn metadata(&self) -> &ProviderMetadata {
+            static METADATA: ProviderMetadata = ProviderMetadata {
+                id: "email",
+                name: "Email",
+                capabilities: &[ProviderCapability::ListThreads],
+            };
+            &METADATA
+        }
+
+        fn id(&self) -> &str {
+            self.instance_id
+        }
+
+        async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+            let mut threads = self.threads.clone();
+            for thread in &mut threads {
+                thread.provider_instance = Some(self.instance_id.to_owned());
+            }
+            if let Some(limit) = limit {
+                threads.truncate(limit as usize);
+            }
+            Ok(threads)
+        }
+
+        async fn list_messages(
+            &self,
+            _thread_id: &str,
+            _before: Option<chrono::DateTime<chrono::Utc>>,
+            _limit: Option<u32>,
+        ) -> iris_core::Result<Vec<Message>> {
+            Ok(Vec::new())
+        }
+
+        async fn list_contacts(&self, _limit: Option<u32>) -> iris_core::Result<Vec<Contact>> {
+            Ok(Vec::new())
+        }
+
+        async fn send_message(
+            &self,
+            _thread_id: &str,
+            _message: &OutboundMessage,
+        ) -> iris_core::Result<Message> {
+            Err(IrisError::UnsupportedCapability {
+                provider: self.instance_id.to_owned(),
+                capability: "SendMessages".to_owned(),
+            })
+        }
+    }
+
+    fn scoped_thread(id: uuid::Uuid, day: u32) -> Thread {
+        Thread {
+            id,
+            source: "email".into(),
+            provider_instance: None,
+            source_id: format!("email-{id}"),
+            title: Some(format!("Thread {day}")),
+            participants: Vec::new(),
+            last_message_at: Utc.with_ymd_and_hms(2026, 7, day, 12, 0, 0).unwrap(),
+            unread_count: None,
+            metadata: serde_json::Value::Null,
+        }
     }
 
     #[tokio::test]
@@ -558,10 +771,11 @@ mod tests {
             .map(|line| serde_json::from_str::<Value>(line).expect("response JSON"))
             .collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(
-            lines[0]["result"]["tools"].as_array().expect("tools").len(),
-            6
-        );
+        let tools = lines[0]["result"]["tools"].as_array().expect("tools");
+        assert_eq!(tools.len(), 9);
+        assert!(tools.iter().any(|tool| tool["name"] == "list_messages_v2"));
+        assert!(tools.iter().any(|tool| tool["name"] == "list_threads_v2"));
+        assert!(tools.iter().any(|tool| tool["name"] == "list_contacts_v2"));
         assert_eq!(lines[1]["result"]["isError"], false);
     }
 
@@ -654,6 +868,39 @@ mod tests {
             sends[0].subject.as_deref(),
             Some("Nightly fleet digest failed")
         );
+    }
+
+    #[tokio::test]
+    async fn send_message_tool_accepts_and_passes_html() {
+        let mock = std::sync::Arc::new(MockProvider::new());
+        let server = McpServer::new(
+            vec![mock.clone() as Arc<dyn MessageProvider>],
+            Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-mcp-html-test-audit",
+            )),
+        );
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": {
+                        "thread_id": "11111111-1111-1111-1111-111111111111",
+                        "body": "fleet digest failed",
+                        "html": "<p>fleet digest failed</p>",
+                        "provider": "mock"
+                    }
+                }
+            }))
+            .await;
+
+        assert_eq!(response["error"], Value::Null, "{response}");
+        assert_eq!(response["result"]["isError"], false);
+        let sends = mock.recorded_sends().expect("records readable");
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].html.as_deref(), Some("<p>fleet digest failed</p>"));
     }
 
     #[tokio::test]
@@ -781,5 +1028,163 @@ mod tests {
                 .all(|required| required != "subject")
         );
         assert_eq!(tools["locations"]["send_message"]["subject"], "body");
+    }
+
+    fn retained_scope() -> iris_core::IngestScope {
+        iris_core::IngestScope::new("alpha", "install-mcp").unwrap()
+    }
+
+    fn retained_batch() -> IngestBatch {
+        let scope = retained_scope();
+        let contact =
+            iris_core::ingested_contact(&scope, "actor-42", Some("Actor".into()), None, json!({}))
+                .unwrap();
+        let at = Utc.timestamp_opt(1_700_000_100, 0).unwrap();
+        let thread = iris_core::ingested_thread(
+            &scope,
+            "chat-7",
+            Some("chat-7".into()),
+            vec![],
+            at,
+            json!({}),
+        )
+        .unwrap();
+        let message = iris_core::ingested_message(
+            &scope,
+            "chat-7",
+            "m-1",
+            contact.clone(),
+            iris_core::MessageKind::Text,
+            "same body".into(),
+            vec![],
+            at,
+            false,
+            json!({}),
+        )
+        .unwrap();
+        IngestBatch {
+            source: "alpha".into(),
+            installation_id: "install-mcp".into(),
+            replay_key: "event-1".into(),
+            mutations: vec![
+                IngestMutation::UpsertContact(contact),
+                IngestMutation::UpsertThread(thread),
+                IngestMutation::AppendMessage(message),
+            ],
+            cursor: None,
+            audit: None,
+        }
+    }
+
+    fn tool_payload(response: &Value) -> Value {
+        serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool result text"),
+        )
+        .expect("tool result JSON")
+    }
+
+    fn retained_server(path: &std::path::Path) -> McpServer {
+        let registry = iris_core::IngestScopeRegistry::new(
+            [iris_core::IngestScopeRegistration {
+                scope: retained_scope(),
+                registration_id: "reg-mcp".into(),
+            }],
+            [],
+        )
+        .unwrap();
+        McpServer::new(
+            Vec::new(),
+            Arc::new(iris_audit::LocalFsAuditLog::new(path.join("audit"))),
+        )
+        .with_ingest(
+            Arc::new(iris_storage::LocalFsIngestStore::new(path, registry)),
+            ["alpha".to_string()],
+            ["alpha".to_string()],
+        )
+    }
+
+    #[tokio::test]
+    async fn retained_v2_tools_read_durable_store_without_providers() {
+        let temp = tempfile::tempdir().unwrap();
+        let server = retained_server(temp.path());
+        let batch = retained_batch();
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ingest_batch",
+                    "arguments": {"batch": serde_json::to_value(&batch).unwrap()},
+                },
+            }))
+            .await;
+        assert_eq!(response["result"]["isError"], false);
+
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_messages_v2",
+                    "arguments": {
+                        "thread_id": "c408c284-5739-52ee-a36b-c34f8dd889eb",
+                        "limit": 1,
+                    },
+                },
+            }))
+            .await;
+        let first = tool_payload(&response);
+        assert_eq!(first["items"][0]["body"], "same body");
+        assert_eq!(first["snapshot"]["commit_generation"], 1);
+        assert_eq!(first["coverage"]["status"], "partial");
+        assert!(first["next_cursor"].is_null());
+
+        let restarted = retained_server(temp.path());
+        let threads_response = restarted
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "list_threads_v2", "arguments": {}},
+            }))
+            .await;
+        let threads = tool_payload(&threads_response);
+        assert_eq!(
+            threads["items"][0]["id"],
+            "c408c284-5739-52ee-a36b-c34f8dd889eb"
+        );
+
+        let contacts_response = restarted
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "list_contacts_v2", "arguments": {}},
+            }))
+            .await;
+        let contacts = tool_payload(&contacts_response);
+        assert_eq!(contacts["items"][0]["metadata"]["actor_id"], "actor-42");
+
+        let bad_cursor = restarted
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_messages_v2",
+                    "arguments": {
+                        "thread_id": "c408c284-5739-52ee-a36b-c34f8dd889eb",
+                        "cursor": "zzz",
+                    },
+                },
+            }))
+            .await;
+        assert_eq!(bad_cursor["result"]["isError"], true);
+        let error = tool_payload(&bad_cursor);
+        assert_eq!(error["error"], "retained_cursor_invalid");
     }
 }
