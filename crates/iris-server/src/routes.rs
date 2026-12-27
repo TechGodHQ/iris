@@ -1803,6 +1803,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ingest_route_rejects_wrong_bearer_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let batch = ingest_batch("event-wrong-bearer");
+        let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // A rejected bearer never reaches the store: the same batch is still
+        // applicable for the first time.
+        assert!(matches!(
+            store
+                .apply_batch(ingest_batch("event-wrong-bearer"))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_undeclared_top_level_member_with_generated_structured_400() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let batch = ingest_batch("event-extra-member");
+        let mut body = serde_json::json!({"batch": &batch});
+        body["extra_member"] = serde_json::json!("undeclared");
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let rejected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // The generated v0.4.2 validation answered, not the middleware: only
+        // the original bytes passing through ingest_auth reach this shape.
+        assert_eq!(rejected["error"], "undeclared input", "{rejected}");
+        assert_eq!(rejected["operation"], "ingest_batch", "{rejected}");
+        assert_eq!(rejected["location"], "body", "{rejected}");
+        assert_eq!(rejected["key"], "extra_member", "{rejected}");
+        assert_eq!(
+            rejected["declared"],
+            serde_json::json!(["batch"]),
+            "{rejected}"
+        );
+
+        // The rejected request reached neither the handler nor the store.
+        assert!(matches!(
+            store
+                .apply_batch(ingest_batch("event-extra-member"))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn configured_api_token_authenticates_public_router_boundary() {
         let app = router_with_api_token("test-only-api-token");
         for authorization in [None, Some("Bearer"), Some("Bearer wrong-test-only-token")] {
