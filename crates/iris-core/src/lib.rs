@@ -6,17 +6,33 @@
 
 pub mod audit;
 pub mod error;
+pub mod forward_cursor;
 pub mod ingest;
 pub mod model;
 pub mod outbound;
 pub mod provider;
 pub mod realtime;
+pub mod retained;
 pub mod storage;
+pub mod trusted_context;
 pub mod wire;
 
 pub use audit::{AuditAction, AuditEntry, AuditEvent, AuditFilter, AuditLog, RecordOutcome};
 pub use error::{IrisError, Result};
-pub use ingest::{IngestBatch, IngestCursor, IngestMutation, IngestOutcome, IngestStore};
+pub use forward_cursor::{
+    BindingField, FORWARD_CURSOR_BINDING_VERSION, ForwardCursorBinding, ForwardCursorError,
+    ForwardPollOperation, MAX_BINDING_FIELD_BYTES,
+};
+pub use ingest::{
+    INGEST_SCOPE_SCHEMA_VERSION, INGESTED_INBOX_V1_NAMESPACE, IngestBatch, IngestCursor,
+    IngestMutation, IngestOutcome, IngestScope, IngestScopeRegistration, IngestScopeRegistry,
+    IngestStore, IngestedArchiveTransition, IngestedCommit, IngestedCommitMessage,
+    archive_thread_id, ingested_anonymous_sender, ingested_anonymous_sender_id, ingested_commit_id,
+    ingested_contact, ingested_contact_id, ingested_contact_source_id, ingested_message,
+    ingested_message_id, ingested_message_source_id, ingested_thread, ingested_thread_id,
+    ingested_thread_source_id, verify_ingested_contact, verify_ingested_message,
+    verify_ingested_thread,
+};
 pub use model::{Attachment, Contact, Message, MessageKind, Thread};
 pub use outbound::{OutboundAttachment, OutboundMessage, ResolvedAttachment};
 pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata};
@@ -24,7 +40,20 @@ pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
     RealtimeEventKind, RealtimeState, RealtimeStatus,
 };
+pub use retained::{
+    AttachmentContentStatus, CoverageStatus, CoverageSummary, DEFAULT_RETAINED_ACCESS_SCOPE,
+    DEFAULT_RETAINED_PAGE_LIMIT, IngestedArchiveState, IngestedInboxReader, IngestedInboxSnapshot,
+    MAX_RETAINED_PAGE_LIMIT, RETAINED_HISTORY_SCHEMA_VERSION, RETAINED_ORDERING_VERSION,
+    RetainedError, RetainedOperation, RetainedPage, RetainedQuery, RetainedQueryResult,
+    SnapshotMetadata, attachment_content_status, compare_contacts, compare_messages,
+    compare_threads, message_bounds,
+};
 pub use storage::{AttachmentContent, AttachmentRef, AttachmentStore};
+pub use trusted_context::{
+    AuthorizationError, CredentialEpoch, CredentialRejection, IdentityError, MAX_IDENTITY_BYTES,
+    PrincipalContext, PrincipalId, PrincipalResolution, ProviderInstanceId, ReaderGrants,
+    ReaderOperation,
+};
 pub use wire::{
     FALLBACK_MIME_TYPE, PlannedAttachment, decode_attachments, infer_mime_type, plan_attachments,
 };

@@ -1,6 +1,6 @@
 //! `iris watch` — the SSE client runtime for `subscribe_events`.
 //!
-//! Connects to `IRIS_SERVER_URL` (default `http://127.0.0.1:3000`), parses
+//! Connects to `IRIS_SERVER_URL` (default `http://127.0.0.1:9876`), parses
 //! SSE frames from `GET /v1/events`, writes every `message` JSON unchanged
 //! as one stdout line (JSONL), or wraps each message with its server-issued
 //! cursor when `--include-cursor` is selected. It writes `error` diagnostics
@@ -14,7 +14,7 @@ use tokio_stream::StreamExt;
 use crate::generated::WatchArgs;
 
 /// Default Iris server base URL.
-pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:3000";
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:9876";
 
 /// Environment variable overriding the server base URL.
 pub const SERVER_URL_ENV: &str = "IRIS_SERVER_URL";

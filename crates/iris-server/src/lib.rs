@@ -5,13 +5,19 @@
 //! from the core API definition by iris-codegen.
 
 pub mod app;
+pub mod mcp;
+pub mod publication;
 pub mod routes;
 pub mod sse;
 
+mod cors;
 mod replay_broker;
 
 pub use app::{
     create_app, create_app_with_ingest, create_app_with_ingest_sse_and_api_token,
-    create_app_with_sse,
+    create_app_with_ingest_sse_api_token_and_cors,
+    create_app_with_ingest_sse_api_token_and_publication, create_app_with_sse,
 };
+pub use cors::parse_allowed_origins;
+pub use publication::{IngestPublicationSettings, IngestPublisher};
 pub use sse::SseSettings;
