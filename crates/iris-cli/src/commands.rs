@@ -50,6 +50,15 @@ fn get_providers_from_path(
 
 /// Execute a generated API operation command.
 pub async fn execute_generated(command: generated::GeneratedCommand) -> anyhow::Result<()> {
+    // `describe` never reaches a provider or the runtime: the generated
+    // helper prints the compiled-in contract and returns the process exit
+    // code (0 on success, 2 for an unknown operation name).
+    if let Some(exit_code) = command.describe() {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     match command {
         // `include_cursor` is intentionally CLI-only and therefore omitted by
         // `parameters_json()`. Keep the typed generated argument here so the
