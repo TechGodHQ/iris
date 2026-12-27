@@ -122,6 +122,9 @@ pub enum LaunchError {
     /// The channel directory is not exclusively controlled.
     #[error("launch channel is not exclusively controlled")]
     InsecureChannel,
+    /// The channel root is a symlink or is not a directory.
+    #[error("launch channel root is not a directory")]
+    NotDirectory,
     /// A channel entry is not one regular, singly linked file.
     #[error("launch channel entry is not a regular file")]
     NotRegularFile,
@@ -170,12 +173,21 @@ impl AdmissionError {
 fn verify_channel_directory(root: &Path) -> Result<fs::Metadata, LaunchError> {
     let metadata = fs::symlink_metadata(root)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(LaunchError::InsecureChannel);
+        return Err(LaunchError::NotDirectory);
     }
     if metadata.mode() & 0o077 != 0 {
         return Err(LaunchError::InsecureChannel);
     }
     Ok(metadata)
+}
+
+/// Open the channel root itself as a directory, refusing to follow a symlink.
+fn open_channel_directory(root: &Path) -> Result<fs::File, LaunchError> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(root)
+        .map_err(LaunchError::Io)
 }
 
 /// Create the channel directory with exclusive permissions, or take ownership of
@@ -185,13 +197,19 @@ fn prepare_channel_directory(root: &Path) -> Result<fs::Metadata, LaunchError> {
         Ok(metadata) => Ok(metadata),
         Err(LaunchError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(root)?;
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+            let directory = open_channel_directory(root)?;
+            directory.set_permissions(fs::Permissions::from_mode(0o700))?;
             verify_channel_directory(root)
         }
         Err(LaunchError::InsecureChannel) => {
-            // The launcher owns its channel root: restrict it and re-verify. A
-            // directory we may not restrict stays a hard failure.
-            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+            // `verify_channel_directory` reports `InsecureChannel` only for a
+            // real directory whose mode grants group or other access; a symlink
+            // or a non-directory is `NotDirectory` and is never restricted
+            // here. Change the mode through a descriptor opened without
+            // following a symlink, so a concurrent substitution cannot redirect
+            // the chmod to another path.
+            let directory = open_channel_directory(root)?;
+            directory.set_permissions(fs::Permissions::from_mode(0o700))?;
             verify_channel_directory(root)
         }
         Err(error) => Err(error),
@@ -299,28 +317,39 @@ impl LaunchChannel {
         if credential.is_empty() || credential.len() > MAX_CREDENTIAL_BYTES {
             return Err(LaunchError::InvalidCredential);
         }
-        prepare_channel_directory(root)?;
-        write_channel_file(root, CREDENTIAL_FILE_NAME, credential.as_bytes())?;
         let session = match kind {
             SurfaceKind::DirectCli => None,
             SurfaceKind::LocalMcp => {
                 if session_id.is_empty() {
                     return Err(LaunchError::MalformedRecord);
                 }
-                let record = SessionRecord {
+                Some(SessionRecord {
                     session_id: session_id.to_owned(),
                     principal_id: context.principal_id.as_str().to_owned(),
                     credential_epoch: context.credential_epoch.get(),
                     issued_at_unix: now_unix,
                     expires_at_unix: now_unix.saturating_add(ttl_secs),
                     surface: kind,
-                };
-                let bytes =
-                    serde_json::to_vec(&record).map_err(|_| LaunchError::MalformedRecord)?;
-                write_channel_file(root, SESSION_RECORD_FILE_NAME, &bytes)?;
-                Some(record)
+                })
             }
         };
+        let session_bytes = match &session {
+            Some(record) => {
+                Some(serde_json::to_vec(record).map_err(|_| LaunchError::MalformedRecord)?)
+            }
+            None => None,
+        };
+        prepare_channel_directory(root)?;
+        write_channel_file(root, CREDENTIAL_FILE_NAME, credential.as_bytes())?;
+        if let Some(bytes) = session_bytes
+            && let Err(error) = write_channel_file(root, SESSION_RECORD_FILE_NAME, &bytes)
+        {
+            // A channel is one proof: when the session record cannot be
+            // written, remove the credential this call just created so no
+            // live secret is left behind on disk.
+            let _ = fs::remove_file(channel_path(root, CREDENTIAL_FILE_NAME));
+            return Err(error);
+        }
         Ok(Self {
             root: root.to_path_buf(),
             session,
@@ -637,6 +666,69 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
         let error = DirectInvocationProof::adopt(&root, &policy(), 1_000).expect_err("rejected");
         assert_eq!(error.code(), "authorization_required");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlinked_channel_root_is_rejected_without_chmodding_the_target() {
+        let target = channel_dir("symlink-root-target");
+        fs::create_dir_all(&target).expect("target directory");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("target mode");
+        let root = channel_dir("symlink-root");
+        std::os::unix::fs::symlink(&target, &root).expect("root symlink");
+        let error = prepare_channel_directory(&root).expect_err("symlink root is rejected");
+        assert!(matches!(error, LaunchError::NotDirectory));
+        let mode = fs::metadata(&target).expect("target metadata").mode() & 0o777;
+        assert_eq!(mode, 0o755, "the symlink target keeps its own mode");
+        let _ = fs::remove_file(&root);
+        let _ = fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn permissive_real_channel_directory_is_restricted_not_rejected() {
+        let root = channel_dir("permissive-root");
+        fs::create_dir_all(&root).expect("root directory");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("root mode");
+        let metadata = prepare_channel_directory(&root).expect("restricted");
+        assert_eq!(metadata.mode() & 0o777, 0o700);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_session_id_writes_nothing() {
+        let root = channel_dir("empty-session");
+        let error = LaunchChannel::create(
+            &root,
+            SurfaceKind::LocalMcp,
+            &context(),
+            "reader-secret-a",
+            "",
+            1_000,
+            60,
+        )
+        .expect_err("empty session id is malformed");
+        assert!(matches!(error, LaunchError::MalformedRecord));
+        assert!(!root.exists(), "input validation precedes channel creation");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_session_record_write_leaves_no_credential() {
+        let root = channel_dir("stale-session");
+        prepare_channel_directory(&root).expect("channel dir");
+        fs::write(channel_path(&root, SESSION_RECORD_FILE_NAME), b"{}").expect("stale record");
+        let error = LaunchChannel::create(
+            &root,
+            SurfaceKind::LocalMcp,
+            &context(),
+            "reader-secret-a",
+            "session-1",
+            1_000,
+            60,
+        )
+        .expect_err("stale session record blocks create_new");
+        assert!(matches!(error, LaunchError::Io(_)));
+        assert!(!channel_path(&root, CREDENTIAL_FILE_NAME).exists());
         let _ = fs::remove_dir_all(&root);
     }
 

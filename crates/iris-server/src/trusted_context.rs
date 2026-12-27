@@ -242,6 +242,26 @@ mod tests {
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    async fn status_and_body_with_authorizations(
+        app: Router,
+        path: &str,
+        authorization_values: &[&str],
+    ) -> (StatusCode, String) {
+        let mut builder = HttpRequest::builder().method(Method::GET).uri(path);
+        for value in authorization_values {
+            builder = builder.header(header::AUTHORIZATION, *value);
+        }
+        let response = app
+            .oneshot(builder.body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     #[tokio::test]
     async fn unprotected_path_passes_through_without_a_credential() {
         let (status, body) = status_and_body(probe(config()), "/probe/legacy", None).await;
@@ -267,6 +287,24 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_or_malformed_authorization_never_resolves() {
+        // A duplicated Authorization header is treated as absent even when both
+        // copies carry an otherwise valid Bearer credential: no positional or
+        // last-value resolution is allowed.
+        let (status, body) = status_and_body_with_authorizations(
+            probe(config()),
+            "/probe/poll",
+            &["Bearer reader-secret-a", "Bearer reader-secret-a"],
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, r#"{"error":"authorization_required"}"#);
+
+        // An empty Bearer credential is malformed, never an empty principal.
+        let (status, body) = status_and_body(probe(config()), "/probe/poll", Some("Bearer ")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, r#"{"error":"authorization_required"}"#);
+
+        // A non-Bearer scheme is never a credential.
         let (status, body) = status_and_body(
             probe(config()),
             "/probe/poll",
