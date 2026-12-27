@@ -5,9 +5,11 @@
 //! I/O dependencies — providers, storage, and transport live in other crates.
 
 pub mod audit;
+pub mod credential_policy;
 pub mod error;
 pub mod forward_cursor;
 pub mod ingest;
+pub mod launcher;
 pub mod model;
 pub mod outbound;
 pub mod provider;
@@ -18,6 +20,7 @@ pub mod trusted_context;
 pub mod wire;
 
 pub use audit::{AuditAction, AuditEntry, AuditEvent, AuditFilter, AuditLog, RecordOutcome};
+pub use credential_policy::{CredentialEntry, CredentialPolicy};
 pub use error::{IrisError, Result};
 pub use forward_cursor::{
     BindingField, FORWARD_CURSOR_BINDING_VERSION, ForwardCursorBinding, ForwardCursorError,
@@ -32,6 +35,11 @@ pub use ingest::{
     ingested_message_id, ingested_message_source_id, ingested_thread, ingested_thread_id,
     ingested_thread_source_id, verify_ingested_contact, verify_ingested_message,
     verify_ingested_thread,
+};
+pub use launcher::{
+    AdmissionError, DirectInvocationProof, FixedClock, LaunchChannel, LaunchError,
+    MAX_CREDENTIAL_BYTES, MAX_SESSION_RECORD_BYTES, SessionAdmission, SessionProof, SessionRecord,
+    SurfaceKind, SystemClock, UnixClock,
 };
 pub use model::{Attachment, Contact, Message, MessageKind, Thread};
 pub use outbound::{OutboundAttachment, OutboundMessage, ResolvedAttachment};
