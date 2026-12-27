@@ -456,7 +456,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -744,8 +744,8 @@ checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
 name = "hydra-codegen"
-version = "0.4.0"
-source = "git+https://github.com/TechGodHQ/hydra.git?tag=v0.4.0#add5eb52d5629ad6061b383c3c35caeb65208524"
+version = "0.4.2"
+source = "git+https://github.com/TechGodHQ/hydra.git?tag=v0.4.2#98995568fc7e80c54f82d8e4c95ad6fce9681ac8"
 dependencies = [
  "anyhow",
  "hydra-core",
@@ -756,8 +756,8 @@ dependencies = [
 
 [[package]]
 name = "hydra-core"
-version = "0.4.0"
-source = "git+https://github.com/TechGodHQ/hydra.git?tag=v0.4.0#add5eb52d5629ad6061b383c3c35caeb65208524"
+version = "0.4.2"
+source = "git+https://github.com/TechGodHQ/hydra.git?tag=v0.4.2#98995568fc7e80c54f82d8e4c95ad6fce9681ac8"
 dependencies = [
  "anyhow",
  "serde",
@@ -767,8 +767,8 @@ dependencies = [
 
 [[package]]
 name = "hydra-mcp-http"
-version = "0.4.0"
-source = "git+https://github.com/TechGodHQ/hydra.git?tag=v0.4.0#add5eb52d5629ad6061b383c3c35caeb65208524"
+version = "0.4.2"
+source = "git+https://github.com/TechGodHQ/hydra.git?tag=v0.4.2#98995568fc7e80c54f82d8e4c95ad6fce9681ac8"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1058,6 +1058,7 @@ dependencies = [
  "hydra-codegen",
  "hydra-core",
  "pretty_assertions",
+ "serde_json",
  "tempfile",
 ]
 
@@ -1592,7 +1593,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1769,7 +1770,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2083,7 +2084,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

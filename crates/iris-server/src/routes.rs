@@ -177,6 +177,11 @@ async fn api_auth(
 const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
+struct IngestEnvelope {
+    batch: IngestSource,
+}
+
+#[derive(Deserialize)]
 struct IngestSource {
     source: String,
 }
@@ -195,9 +200,14 @@ async fn ingest_auth(
     let Ok(bytes) = to_bytes(body, MAX_INGEST_BODY_BYTES).await else {
         return bad_request("ingest request body exceeds the configured limit").into_response();
     };
-    let source = match serde_json::from_slice::<IngestSource>(&bytes) {
-        Ok(batch) => batch.source,
-        Err(error) => return bad_request(error.to_string()).into_response(),
+    let source = match serde_json::from_slice::<IngestEnvelope>(&bytes) {
+        Ok(envelope) => envelope.batch.source,
+        Err(_) => {
+            return bad_request(
+                "ingest request body must be a JSON object carrying a batch object with a string source",
+            )
+            .into_response()
+        }
     };
     if !state.ingest_sources.contains(&source) {
         return bad_request(format!("ingest source is not configured: {source}")).into_response();
@@ -711,7 +721,13 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
     let Some(store) = state.ingest.as_ref() else {
         return unavailable("ingest service is not configured");
     };
-    let batch: IngestBatch = match serde_json::from_value(input.body) {
+    // The declared parameter is the whole `batch` object
+    // (api/operations.yaml:248-279); the envelope is unwrapped here,
+    // mirroring the generated MCP, CLI and TypeScript projections.
+    let Some(batch) = input.body.get("batch") else {
+        return bad_request("ingest request body must carry a batch object").into_response();
+    };
+    let batch: IngestBatch = match serde_json::from_value(batch.clone()) {
         Ok(batch) => batch,
         Err(error) => return bad_request(error.to_string()).into_response(),
     };
@@ -1652,7 +1668,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
         let batch = ingest_batch("event-1");
-        let body = serde_json::to_vec(&batch).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
 
         let unauthorized = router(ingest_state(store.clone(), "secret"))
             .oneshot(
@@ -1681,8 +1697,9 @@ mod tests {
             .unwrap();
         assert_eq!(idempotent.status(), StatusCode::OK);
 
-        let mut malformed_batch = serde_json::to_value(&batch).unwrap();
-        malformed_batch["batch_hash"] = serde_json::json!("caller-supplied");
+        let mut malformed_batch =
+            serde_json::json!({"batch": serde_json::to_value(&batch).unwrap()});
+        malformed_batch["batch"]["batch_hash"] = serde_json::json!("caller-supplied");
         let malformed = router(ingest_state(store.clone(), "secret"))
             .oneshot(
                 Request::post("/ingest")
@@ -1707,7 +1724,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer secret")
                     .body(axum::body::Body::from(
-                        serde_json::to_vec(&conflict).unwrap(),
+                        serde_json::to_vec(&serde_json::json!({"batch": &conflict})).unwrap(),
                     ))
                     .unwrap(),
             )
@@ -1720,9 +1737,10 @@ mod tests {
     async fn ingest_route_rejects_unknown_sources_and_unavailable_configuration() {
         let temp = tempfile::tempdir().unwrap();
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
-        let body = serde_json::to_vec(&ingest_batch("event-2")).unwrap();
+        let body =
+            serde_json::to_vec(&serde_json::json!({"batch": ingest_batch("event-2")})).unwrap();
         let mut unknown = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-        unknown["source"] = serde_json::json!("unknown");
+        unknown["batch"]["source"] = serde_json::json!("unknown");
         let response = router(ingest_state(store.clone(), "secret"))
             .oneshot(
                 Request::post("/ingest")
@@ -1752,6 +1770,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_bare_batch_with_400_naming_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let bare = serde_json::to_vec(&ingest_batch("event-bare")).unwrap();
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(bare))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let error = body["error"].as_str().expect("error text");
+        assert!(error.contains("batch"), "{error}");
+
+        // The rejected request reached neither the generated handler nor the
+        // durable store: the batch is still applicable for the first time.
+        assert!(matches!(
+            store.apply_batch(ingest_batch("event-bare")).await.unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_wrong_bearer_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let batch = ingest_batch("event-wrong-bearer");
+        let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // A rejected bearer never reaches the store: the same batch is still
+        // applicable for the first time.
+        assert!(matches!(
+            store
+                .apply_batch(ingest_batch("event-wrong-bearer"))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_undeclared_top_level_member_with_generated_structured_400() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let batch = ingest_batch("event-extra-member");
+        let mut body = serde_json::json!({"batch": &batch});
+        body["extra_member"] = serde_json::json!("undeclared");
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let rejected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // The generated v0.4.2 validation answered, not the middleware: only
+        // the original bytes passing through ingest_auth reach this shape.
+        assert_eq!(rejected["error"], "undeclared input", "{rejected}");
+        assert_eq!(rejected["operation"], "ingest_batch", "{rejected}");
+        assert_eq!(rejected["location"], "body", "{rejected}");
+        assert_eq!(rejected["key"], "extra_member", "{rejected}");
+        assert_eq!(
+            rejected["declared"],
+            serde_json::json!(["batch"]),
+            "{rejected}"
+        );
+
+        // The rejected request reached neither the handler nor the store.
+        assert!(matches!(
+            store
+                .apply_batch(ingest_batch("event-extra-member"))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
     }
 
     #[tokio::test]
@@ -1787,6 +1908,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn generated_contract_route_is_served_under_the_shared_api_token_boundary() {
+        let app = router_with_api_token("test-only-api-token");
+        for authorization in [None, Some("Bearer"), Some("Bearer wrong-test-only-token")] {
+            let mut request = Request::get("/contract");
+            if let Some(authorization) = authorization {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "authorization: {authorization:?}"
+            );
+        }
+
+        let response = app
+            .oneshot(
+                Request::get("/contract")
+                    .header(header::AUTHORIZATION, "Bearer test-only-api-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .expect("contract content-type header"),
+            "application/json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let committed = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../generated/contract.json"
+        ));
+        assert_eq!(&bytes[..], &committed[..]);
+
+        let contract: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("contract response is JSON");
+        let operations = contract["operations"]
+            .as_array()
+            .expect("contract carries an operations array");
+        let list_threads = operations
+            .iter()
+            .find(|operation| operation["name"] == "list_threads")
+            .expect("contract carries list_threads");
+        assert_eq!(list_threads["method"], "GET");
+        assert_eq!(list_threads["path"], "/threads");
+        assert!(
+            list_threads["parameters"]
+                .as_array()
+                .expect("list_threads parameters")
+                .iter()
+                .any(|parameter| parameter["location"] == "query"),
+            "list_threads declares query parameters"
+        );
     }
 
     #[test]
@@ -2314,8 +2501,8 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
             let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let error = body["error"].as_str().expect("error text");
-            assert!(error.contains(key), "{uri}: {error}");
+            assert_eq!(body["error"], "undeclared input", "{uri}: {body}");
+            assert_eq!(body["key"].as_str(), Some(key), "{uri}: {body}");
         }
 
         // Declared query keys keep working on all three list operations.
@@ -2983,7 +3170,9 @@ mod tests {
             Request::post("/ingest")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"batch": &seed})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -3017,7 +3206,9 @@ mod tests {
             Request::post("/ingest")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(serde_json::to_vec(&next).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"batch": &next})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -3190,7 +3381,9 @@ mod tests {
             Request::post("/ingest")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"batch": &seed})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await;
