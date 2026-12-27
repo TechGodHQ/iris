@@ -156,7 +156,13 @@ impl McpServer {
             .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
         let service = LiveQueryService::new(self.providers.clone());
         Ok(service
-            .list_messages(&args.thread_id, before, args.limit, None)
+            .list_messages(
+                &args.thread_id,
+                before,
+                args.limit,
+                args.provider_instance.as_deref(),
+                None,
+            )
             .await?)
     }
 
@@ -385,6 +391,7 @@ struct ListMessagesArgs {
     thread_id: String,
     limit: Option<u32>,
     before: Option<String>,
+    provider_instance: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

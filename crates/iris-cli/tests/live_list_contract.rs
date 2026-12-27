@@ -32,13 +32,30 @@ fixture = "live-lists-v1"
 source = "other"
 "#;
 
+/// Same-type instances share thread ids (the IRIS-105 collision case) while
+/// each instance carries its own message bodies; `other` stays distinct.
+const SHARED_THREAD_CONFIG: &str = r#"
+[providers.mock.instances.alpha]
+[providers.mock.instances.alpha.credentials]
+fixture = "shared-thread-v1"
+
+[providers.mock.instances.beta]
+[providers.mock.instances.beta.credentials]
+fixture = "shared-thread-v1"
+
+[providers.mock.instances.other]
+[providers.mock.instances.other.credentials]
+fixture = "shared-thread-v1"
+source = "other"
+"#;
+
 const PROTOCOL_VERSION: &str = "2026-07-28";
 
 fn expected_inputs(operation: &str) -> BTreeSet<String> {
     let inputs: &[&str] = match operation {
         "list_threads" => &["limit", "cursor", "provider_instance"],
         "list_contacts" => &["limit", "cursor"],
-        "list_messages" => &["thread_id", "limit", "before"],
+        "list_messages" => &["thread_id", "limit", "before", "provider_instance"],
         other => panic!("unexpected operation {other}"),
     };
     inputs.iter().map(|input| (*input).to_owned()).collect()
@@ -87,9 +104,13 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with(FIXTURE_CONFIG).await
+    }
+
+    async fn start_with(config_text: &str) -> Self {
         let temp = tempfile::tempdir().expect("temporary test directory");
         let config_path = temp.path().join("iris.toml");
-        std::fs::write(&config_path, FIXTURE_CONFIG).expect("write fixture config");
+        std::fs::write(&config_path, config_text).expect("write fixture config");
         let audit_dir = temp.path().join("audit");
         let attachment_dir = temp.path().join("attachments");
         let config = IrisConfig::from_path(&config_path).expect("valid fixture config");
@@ -268,6 +289,7 @@ trait ListSurface {
         thread_id: &str,
         before: Option<&str>,
         limit: Option<u32>,
+        provider_instance: Option<&str>,
     ) -> Result<Vec<Value>, String>;
 }
 
@@ -320,6 +342,7 @@ impl ListSurface for HttpSurface<'_> {
         thread_id: &str,
         before: Option<&str>,
         limit: Option<u32>,
+        provider_instance: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut query = Vec::new();
         if let Some(limit) = limit {
@@ -327,6 +350,9 @@ impl ListSurface for HttpSurface<'_> {
         }
         if let Some(before) = before {
             query.push(("before".to_owned(), before.to_owned()));
+        }
+        if let Some(provider_instance) = provider_instance {
+            query.push(("provider_instance".to_owned(), provider_instance.to_owned()));
         }
         self.fixture
             .http_items(&format!("/messages/{thread_id}"), &query)
@@ -387,6 +413,7 @@ impl ListSurface for McpHttpSurface<'_> {
         thread_id: &str,
         before: Option<&str>,
         limit: Option<u32>,
+        provider_instance: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut arguments = serde_json::Map::new();
         arguments.insert("thread_id".to_owned(), json!(thread_id));
@@ -395,6 +422,9 @@ impl ListSurface for McpHttpSurface<'_> {
         }
         if let Some(before) = before {
             arguments.insert("before".to_owned(), json!(before));
+        }
+        if let Some(provider_instance) = provider_instance {
+            arguments.insert("provider_instance".to_owned(), json!(provider_instance));
         }
         self.fixture
             .mcp_http_items("list_messages", Value::Object(arguments))
@@ -455,6 +485,7 @@ impl ListSurface for StdioMcpSurface<'_> {
         thread_id: &str,
         before: Option<&str>,
         limit: Option<u32>,
+        provider_instance: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut arguments = serde_json::Map::new();
         arguments.insert("thread_id".to_owned(), json!(thread_id));
@@ -463,6 +494,9 @@ impl ListSurface for StdioMcpSurface<'_> {
         }
         if let Some(before) = before {
             arguments.insert("before".to_owned(), json!(before));
+        }
+        if let Some(provider_instance) = provider_instance {
+            arguments.insert("provider_instance".to_owned(), json!(provider_instance));
         }
         self.fixture
             .stdio_items("list_messages", Value::Object(arguments))
@@ -524,6 +558,7 @@ impl ListSurface for CliSurface<'_> {
         thread_id: &str,
         before: Option<&str>,
         limit: Option<u32>,
+        provider_instance: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut args = vec!["list-messages".to_owned(), thread_id.to_owned()];
         if let Some(limit) = limit {
@@ -533,6 +568,10 @@ impl ListSurface for CliSurface<'_> {
         if let Some(before) = before {
             args.push("--before".to_owned());
             args.push(before.to_owned());
+        }
+        if let Some(provider_instance) = provider_instance {
+            args.push("--provider-instance".to_owned());
+            args.push(provider_instance.to_owned());
         }
         self.fixture.cli_items(&args)
     }
@@ -726,7 +765,7 @@ async fn declared_list_messages_inputs_have_cases_on_every_surface() {
         let other_thread_id = threads[1]["id"].as_str().expect("second other thread id");
 
         let full = surface
-            .messages(thread_id, None, None)
+            .messages(thread_id, None, None, None)
             .await
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         assert_eq!(full.len(), 3, "{name}: messages in the owning thread");
@@ -737,30 +776,36 @@ async fn declared_list_messages_inputs_have_cases_on_every_surface() {
         );
         assert_sorted_messages(&full, name);
 
-        let limited = surface.messages(thread_id, None, Some(1)).await.unwrap();
+        let limited = surface
+            .messages(thread_id, None, Some(1), None)
+            .await
+            .unwrap();
         assert_eq!(limited, full[..1].to_vec(), "{name}: limit");
 
         let before = full[1]["timestamp"].as_str().expect("message time");
         let older = surface
-            .messages(thread_id, Some(before), None)
+            .messages(thread_id, Some(before), None, None)
             .await
             .unwrap();
         assert_eq!(older, full[..1].to_vec(), "{name}: before");
         assert!(
             surface
-                .messages(thread_id, Some("1970-01-01T00:00:00Z"), None)
+                .messages(thread_id, Some("1970-01-01T00:00:00Z"), None, None)
                 .await
                 .unwrap()
                 .is_empty(),
             "{name}: a filter matching nothing must be empty"
         );
 
-        let other = surface.messages(other_thread_id, None, None).await.unwrap();
+        let other = surface
+            .messages(other_thread_id, None, None, None)
+            .await
+            .unwrap();
         assert_ne!(other[0]["id"], full[0]["id"], "{name}: thread_id");
 
         assert!(
             surface
-                .messages("00000000-0000-0000-0000-000000000000", None, None)
+                .messages("00000000-0000-0000-0000-000000000000", None, None, None)
                 .await
                 .is_err(),
             "{name}: an unknown thread must error"
@@ -796,7 +841,7 @@ async fn same_fixture_returns_identical_bodies_across_all_surfaces() {
         .unwrap()
         .to_owned();
     let baseline_messages = surfaces[0]
-        .messages(&message_thread, None, None)
+        .messages(&message_thread, None, None, None)
         .await
         .unwrap();
 
@@ -834,7 +879,10 @@ async fn same_fixture_returns_identical_bodies_across_all_surfaces() {
             "{name}: contact limit+cursor"
         );
         assert_eq!(
-            surface.messages(&message_thread, None, None).await.unwrap(),
+            surface
+                .messages(&message_thread, None, None, None)
+                .await
+                .unwrap(),
             baseline_messages,
             "{name}: messages"
         );
@@ -875,9 +923,149 @@ async fn drift_regressions_hold_on_every_surface() {
             .find(|thread| thread["provider_instance"] == "mock.other")
             .unwrap();
         let messages = surface
-            .messages(other_thread["id"].as_str().unwrap(), None, None)
+            .messages(other_thread["id"].as_str().unwrap(), None, None, None)
             .await
             .unwrap();
         assert_eq!(messages.len(), 3, "{name}: owner-first messages");
     }
+}
+
+/// IRIS-105 acceptance: a message read can name one exact provider instance,
+/// even when two same-type instances hold the same thread id with different
+/// messages. Each scoped read stays on its own instance in either listing
+/// order; unknown instances and threads outside the instance are errors.
+#[tokio::test]
+async fn scoped_message_reads_name_one_exact_provider_instance() {
+    let fixture = Fixture::start_with(SHARED_THREAD_CONFIG).await;
+    for surface in fixture.surfaces() {
+        assert_scoped_reads_stay_on_one_instance(surface.as_ref()).await;
+        assert_scoped_read_errors_are_typed(surface.as_ref()).await;
+    }
+}
+
+/// Scoped reads return only the named instance's messages, in either listing
+/// order, and the unscoped read keeps resolving an owner.
+#[allow(clippy::future_not_send)] // test-only helpers borrow a local fixture surface
+async fn assert_scoped_reads_stay_on_one_instance(surface: &dyn ListSurface) {
+    let name = surface.name();
+    let alpha_threads = surface
+        .threads(None, None, Some("mock.alpha"))
+        .await
+        .unwrap();
+    let beta_threads = surface
+        .threads(None, None, Some("mock.beta"))
+        .await
+        .unwrap();
+    assert_eq!(alpha_threads.len(), 3, "{name}: alpha threads");
+    let thread_id = alpha_threads[0]["id"].as_str().expect("alpha thread id");
+    assert_eq!(
+        beta_threads[0]["id"].as_str(),
+        Some(thread_id),
+        "{name}: same-type instances must share the thread id"
+    );
+
+    let alpha = surface
+        .messages(thread_id, None, None, Some("mock.alpha"))
+        .await
+        .unwrap();
+    assert_eq!(alpha.len(), 3, "{name}: alpha messages");
+    assert!(
+        alpha.iter().all(|message| {
+            message["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("mock.alpha thread"))
+        }),
+        "{name}: an alpha read must return only alpha messages"
+    );
+    let beta = surface
+        .messages(thread_id, None, None, Some("mock.beta"))
+        .await
+        .unwrap();
+    assert!(
+        beta.iter().all(|message| {
+            message["body"]
+                .as_str()
+                .is_some_and(|body| body.starts_with("mock.beta thread"))
+        }),
+        "{name}: a beta read must return only beta messages"
+    );
+    assert_ne!(
+        alpha, beta,
+        "{name}: the two copies carry different messages"
+    );
+
+    // Each scoped read stays on its own instance in either listing order,
+    // including right after the other instance was listed.
+    surface
+        .threads(None, None, Some("mock.beta"))
+        .await
+        .unwrap();
+    assert_eq!(
+        surface
+            .messages(thread_id, None, None, Some("mock.alpha"))
+            .await
+            .unwrap(),
+        alpha,
+        "{name}: alpha read after a beta listing"
+    );
+    surface
+        .threads(None, None, Some("mock.alpha"))
+        .await
+        .unwrap();
+    assert_eq!(
+        surface
+            .messages(thread_id, None, None, Some("mock.beta"))
+            .await
+            .unwrap(),
+        beta,
+        "{name}: beta read after an alpha listing"
+    );
+
+    // Without the parameter the owner-first read is unchanged.
+    let unscoped = surface.messages(thread_id, None, None, None).await.unwrap();
+    assert_eq!(unscoped.len(), 3, "{name}: unscoped read resolves an owner");
+    assert!(
+        unscoped == alpha || unscoped == beta,
+        "{name}: an unscoped read returns one instance's copy"
+    );
+}
+
+/// Unknown instances and threads outside the named instance are errors that
+/// name the offending value.
+#[allow(clippy::future_not_send)] // test-only helpers borrow a local fixture surface
+async fn assert_scoped_read_errors_are_typed(surface: &dyn ListSurface) {
+    let name = surface.name();
+    let thread_id = surface
+        .threads(None, None, Some("mock.alpha"))
+        .await
+        .unwrap()[0]["id"]
+        .as_str()
+        .expect("alpha thread id")
+        .to_owned();
+
+    let unknown = surface
+        .messages(&thread_id, None, None, Some("mock.missing"))
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.contains("provider_instance") && unknown.contains("mock.missing"),
+        "{name}: an unknown instance must name the value: {unknown}"
+    );
+
+    let other_threads = surface
+        .threads(None, None, Some("mock.other"))
+        .await
+        .unwrap();
+    let other_thread = other_threads[0]["id"]
+        .as_str()
+        .expect("other thread id")
+        .to_owned();
+    let foreign = surface
+        .messages(&other_thread, None, None, Some("mock.alpha"))
+        .await
+        .unwrap_err();
+    assert!(
+        foreign.contains("thread not found"),
+        "{name}: a thread outside the named instance must be an error: {foreign}"
+    );
 }

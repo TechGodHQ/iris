@@ -508,12 +508,16 @@ fn build_provider(
     let built: Arc<dyn MessageProvider> = match provider.provider_type.as_str() {
         "mock" => {
             let mut mock = MockProvider::with_audit(audit.clone());
-            if provider.credentials.contains_key("fixture") {
+            if let Some(fixture) = provider.credentials.get("fixture") {
                 let source = provider
                     .credentials
                     .get("source")
                     .map_or("mock", String::as_str);
-                mock = mock.with_fixture(&provider.id, source);
+                mock = if fixture == "shared-thread-v1" {
+                    mock.with_shared_thread_fixture(&provider.id, source)
+                } else {
+                    mock.with_fixture(&provider.id, source)
+                };
             }
             Arc::new(mock)
         }

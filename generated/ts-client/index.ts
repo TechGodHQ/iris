@@ -55,6 +55,7 @@ export interface ListMessagesParams {
   thread_id: string;
   limit?: number;
   before?: string;
+  provider_instance?: string;
 }
 
 /** Result type declared as `Vec<Message>`. */
@@ -161,6 +162,9 @@ export class IrisClient {
     }
     if (params.before !== undefined) {
       url.searchParams.set("before", String(params.before));
+    }
+    if (params.provider_instance !== undefined) {
+      url.searchParams.set("provider_instance", String(params.provider_instance));
     }
     return this.request(url, {
       method: "GET",

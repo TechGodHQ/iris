@@ -159,7 +159,13 @@ async fn list_messages(args: generated::ListMessagesArgs) -> anyhow::Result<()> 
         .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
     let service = LiveQueryService::new(get_providers(&attachment_store())?);
     let messages = service
-        .list_messages(&args.thread_id, before, args.limit, None)
+        .list_messages(
+            &args.thread_id,
+            before,
+            args.limit,
+            args.provider_instance.as_deref(),
+            None,
+        )
         .await?;
     print_json(&messages)
 }
