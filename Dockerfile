@@ -6,19 +6,11 @@
 # rust:1-slim now tracks trixie (glibc 2.39) and binaries fail on
 # bookworm-slim (glibc 2.36) with `GLIBC_2.39 not found`.
 #
-# rust:1-slim-bookworm is a floating tag: its default rustc can be older than
-# the toolchain this workspace requires. The compiler version therefore comes
-# from rust-toolchain.toml — the single source of truth shared with CI — and
-# is installed here explicitly instead of inherited from the floating image.
+# NEGATIVE CONTROL (temporary): the builder deliberately inherits the floating
+# rust:1-slim-bookworm toolchain instead of installing the pinned channel, so
+# the image-toolchain check must fail red before this commit is reverted.
 FROM rust:1-slim-bookworm AS rust-base
 WORKDIR /build
-COPY rust-toolchain.toml ./
-RUN set -eux; \
-    pin="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml)"; \
-    test -n "$pin"; \
-    rustup toolchain install "$pin" --profile minimal; \
-    rustup default "$pin"; \
-    rustc --version
 
 FROM rust-base AS builder
 # native-tls (lettre, email provider) needs OpenSSL headers.
