@@ -200,7 +200,7 @@ async fn select_subscription(
     for (provider, error) in &result.failures {
         tracing::warn!(
             provider,
-            error = %error,
+            error = %sanitize_error_message(error),
             "omitting unavailable realtime provider from aggregate stream"
         );
     }

@@ -870,7 +870,7 @@ impl TelegramProvider {
             .query(&query)
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text("getUpdates", error)))?;
 
         let status = response.status();
         if status.as_u16() == 409 {
@@ -890,10 +890,10 @@ impl TelegramProvider {
             });
         }
 
-        let envelope: TelegramResponse<serde_json::Value> = response
-            .json()
-            .await
-            .map_err(|error| IrisError::Serialization(error.to_string()))?;
+        let envelope: TelegramResponse<serde_json::Value> =
+            response.json().await.map_err(|error| {
+                IrisError::Serialization(Self::reqwest_error_text("getUpdates", error))
+            })?;
         let result = envelope.into_result()?;
         Ok(result
             .as_array()
