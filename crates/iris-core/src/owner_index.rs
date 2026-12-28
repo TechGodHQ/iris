@@ -541,10 +541,12 @@ impl OwnerIndex {
     /// Apply one closed-world coverage certificate.
     ///
     /// Only records whose latest observation is at the certified epoch are
-    /// considered. A record with exactly one active candidate inside the
-    /// certified universe is promoted to resolved; a record with conflicting
-    /// candidates is fenced as ambiguous without erasing any candidate.
-    /// Returns the thread identities that became resolved.
+    /// considered. The reporting set is the non-retired candidates last
+    /// observed at exactly the certified epoch: a record with exactly one
+    /// reporting candidate inside the certified universe is promoted to
+    /// resolved, a record with two or more reporting candidates is fenced as
+    /// ambiguous, and superseded candidates from earlier epochs are preserved
+    /// without erasing them. Returns the thread identities that became resolved.
     pub fn apply_certificate(
         &mut self,
         certificate: &OwnerCoverageCertificate,
@@ -571,18 +573,25 @@ impl OwnerIndex {
             if record.coverage_epoch != certificate.coverage_epoch {
                 continue;
             }
-            let active: BTreeSet<(String, u64)> = record
+            let reporting: BTreeSet<(String, u64)> = record
                 .candidates
                 .iter()
-                .filter(|c| !c.retired)
-                .map(|c| (c.instance_id.clone(), c.instance_incarnation))
+                .filter(|candidate| {
+                    !candidate.retired && candidate.coverage_epoch == certificate.coverage_epoch
+                })
+                .map(|candidate| {
+                    (
+                        candidate.instance_id.clone(),
+                        candidate.instance_incarnation,
+                    )
+                })
                 .collect();
-            if active.len() > 1 {
+            if reporting.len() > 1 {
                 record.state = OwnerRecordState::Ambiguous;
                 record.resolution = None;
                 continue;
             }
-            let Some((instance_id, incarnation)) = active.into_iter().next() else {
+            let Some((instance_id, incarnation)) = reporting.into_iter().next() else {
                 continue;
             };
             let reference = OwnerInstanceRef {
@@ -662,14 +671,12 @@ impl OwnerIndex {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use pretty_assertions::assert_eq;
     use uuid::Uuid;
 
     use super::{
         OwnerBinding, OwnerCoverageCertificate, OwnerIndex, OwnerIndexError, OwnerInstanceRef,
-        OwnerProvenance, OwnerRecordState, TrustedOwnerObservation,
+        OwnerProvenance, OwnerRecordState, OwnerResolution, TrustedOwnerObservation,
     };
     use crate::trusted_context::ProviderInstanceId;
 
@@ -986,39 +993,83 @@ mod tests {
     }
 
     #[test]
-    fn no_provider_listing_spy() {
-        #[derive(Default)]
-        struct SpyProvider {
-            listings: AtomicUsize,
-        }
-
-        impl SpyProvider {
-            fn listed(&self) -> usize {
-                self.listings.fetch_add(1, Ordering::SeqCst)
-            }
-        }
-
-        let spy = SpyProvider::default();
+    fn certificate_resolves_superseded_ambiguity() {
         let mut index = OwnerIndex::new();
         let thread_id = Uuid::new_v4();
         let primary = instance("primary");
+        let secondary = instance("secondary");
+
         index
             .apply_observation(&candidate(thread_id, &primary), 1)
-            .expect("observe");
-        index.complete_acquisition(1).expect("complete");
+            .expect("epoch 1 primary reports");
         index
-            .apply_certificate(&closed_world(1, &[(&primary, 1)], &[(&primary, 1)]))
-            .expect("resolve");
+            .apply_observation(&candidate(thread_id, &secondary), 2)
+            .expect("epoch 2 secondary reports");
+        let record = index.record(&thread_id).expect("record");
+        assert_eq!(record.state, OwnerRecordState::Ambiguous);
+        assert_eq!(record.candidates.len(), 2);
 
-        let binding = OwnerBinding::new(&primary, 1);
         index
-            .validate_owner(&thread_id, Some(&binding))
-            .expect("owner stage passes");
-        assert_eq!(
-            spy.listings.load(Ordering::SeqCst),
-            0,
-            "validation performs no provider listing"
+            .apply_observation(&candidate(thread_id, &primary), 3)
+            .expect("epoch 3 primary reports again");
+        index.complete_acquisition(3).expect("complete epoch 3");
+        let certificate = closed_world(
+            3,
+            &[(&primary, 1), (&secondary, 1)],
+            &[(&primary, 1), (&secondary, 1)],
         );
-        assert_eq!(spy.listed(), 0);
+        let resolved = index
+            .apply_certificate(&certificate)
+            .expect("epoch 3 closed-world certificate");
+        assert_eq!(resolved, vec![thread_id]);
+
+        let record = index.record(&thread_id).expect("record");
+        assert_eq!(record.state, OwnerRecordState::Resolved);
+        let resolution = record.resolution.as_ref().expect("resolution");
+        assert_eq!(resolution.instance_id, "primary");
+        assert_eq!(resolution.certificate_epoch, 3);
+        assert_eq!(
+            record.candidates.len(),
+            2,
+            "superseded candidate is preserved"
+        );
+        assert!(
+            record
+                .candidates
+                .iter()
+                .any(|candidate| candidate.instance_id == "secondary" && !candidate.retired),
+            "superseded candidate is neither erased nor retired"
+        );
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("resolved to the reporting instance")
+                .instance_id,
+            "primary"
+        );
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&secondary, 1)))
+                .expect_err("superseded binding is rejected"),
+            OwnerIndexError::BindingMismatch
+        );
+    }
+
+    #[test]
+    fn validation_api_is_structurally_provider_free() {
+        // Zero provider I/O is structural, not observed through a counter:
+        // every validation entry point takes only an exact thread identity and
+        // an optional owner binding. There is no provider parameter, handle or
+        // callback on the owner-index API that could be wired to a listing.
+        type ApplyCertificateFn =
+            fn(&mut OwnerIndex, &OwnerCoverageCertificate) -> Result<Vec<Uuid>, OwnerIndexError>;
+        type ValidateOwnerFn = fn(
+            &OwnerIndex,
+            &Uuid,
+            Option<&OwnerBinding>,
+        ) -> Result<OwnerResolution, OwnerIndexError>;
+
+        let _: ApplyCertificateFn = OwnerIndex::apply_certificate;
+        let _: ValidateOwnerFn = OwnerIndex::validate_owner;
     }
 }

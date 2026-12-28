@@ -393,10 +393,7 @@ impl AuthoritativeOwnerIndex {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
     use uuid::Uuid;
@@ -405,7 +402,9 @@ mod tests {
         AuthoritativeOwnerIndex, LocalFsOwnerIndexStore, OwnerAcquisition, OwnerBinding,
         OwnerCoverageCertificate, OwnerIndexError, TrustedOwnerObservation,
     };
-    use iris_core::{IrisError, OwnerInstanceRef, OwnerProvenance, ProviderInstanceId};
+    use iris_core::{
+        IrisError, OwnerInstanceRef, OwnerProvenance, OwnerResolution, ProviderInstanceId,
+    };
 
     fn instance(value: &str) -> ProviderInstanceId {
         ProviderInstanceId::new(value).expect("valid instance")
@@ -542,6 +541,7 @@ mod tests {
                     .with_certificate(certificate(1, &[&primary])),
             )
             .expect("first acquisition");
+        let generation_one = std::fs::read(store.state_path()).expect("generation one state");
         let view = AuthoritativeOwnerIndex::new(store.clone());
         let binding = OwnerBinding::new(&primary, 1);
         assert_eq!(
@@ -567,6 +567,12 @@ mod tests {
         assert_eq!(refreshed.generation, 2);
         assert_eq!(refreshed.coverage_epoch(), Some(2));
 
+        fs_err_write(&store.state_path(), &generation_one);
+        let error = view
+            .snapshot()
+            .expect_err("regressed authoritative generation fails closed");
+        assert_eq!(error_code(&error), "owner_index_incomplete");
+
         fs_err_write(&store.state_path(), b"{not-json");
         let error = view
             .validate_owner(&first, Some(&binding))
@@ -579,30 +585,23 @@ mod tests {
     }
 
     #[test]
-    fn no_provider_listing_spy() {
-        #[derive(Default)]
-        struct SpyProvider {
-            listings: AtomicUsize,
-        }
+    fn authoritative_view_api_is_structurally_provider_free() {
+        // `iris-storage` has no provider dependency and the authoritative view
+        // holds only the durable store; validation takes no provider parameter.
+        // Zero provider I/O is therefore structural, not a counter that a test
+        // could forget to wire.
+        type ValidateOwnerFn = for<'a, 'b, 'c> fn(
+            &'a AuthoritativeOwnerIndex,
+            &'b Uuid,
+            Option<&'c OwnerBinding>,
+        ) -> iris_core::Result<OwnerResolution>;
+        let _: ValidateOwnerFn = AuthoritativeOwnerIndex::validate_owner;
 
-        let spy = SpyProvider::default();
-        let temporary = tempfile::tempdir().expect("tempdir");
-        let store = LocalFsOwnerIndexStore::new(temporary.path().join("owner-index"));
-        let thread = Uuid::new_v4();
-        let primary = instance("primary");
-        store
-            .apply_acquisition(
-                &OwnerAcquisition::new(1)
-                    .with_observation(observation(thread, &primary))
-                    .complete()
-                    .with_certificate(certificate(1, &[&primary])),
-            )
-            .expect("acquisition");
-        let view = AuthoritativeOwnerIndex::new(store);
-        let binding = OwnerBinding::new(&primary, 1);
-        view.validate_owner(&thread, Some(&binding))
-            .expect("owner stage");
-        assert_eq!(spy.listings.load(Ordering::SeqCst), 0);
+        let manifest = include_str!("../Cargo.toml");
+        assert!(
+            !manifest.contains("iris-providers"),
+            "iris-storage must not gain a provider dependency"
+        );
     }
 
     fn view_error(result: Result<iris_core::OwnerResolution, OwnerIndexError>) -> OwnerIndexError {
