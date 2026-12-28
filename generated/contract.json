@@ -1,0 +1,513 @@
+{
+  "operations": [
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Query tamper-evident provider audit events.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "audit_query",
+      "output_type": "Vec<AuditEntry>",
+      "parameters": [
+        {
+          "description": "Include only this action (`normalize`, `send`, or `fetch_attachment`).",
+          "location": "query",
+          "name": "action",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of entries to return.",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        },
+        {
+          "description": "Include only events emitted by this provider.",
+          "location": "query",
+          "name": "provider",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Include entries at or after this RFC3339 timestamp.",
+          "location": "query",
+          "name": "since",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Include only this provider-specific source ID.",
+          "location": "query",
+          "name": "source_id",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Include entries at or before this RFC3339 timestamp.",
+          "location": "query",
+          "name": "until",
+          "required": false,
+          "type": "string"
+        }
+      ],
+      "path": "/audit",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Transactionally ingest a normalized, replayable source batch.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "ingest_batch",
+      "output_type": "json",
+      "parameters": [
+        {
+          "description": "Serialized normalized `IngestBatch`. The server computes its canonical hash; `batch_hash` is forbidden.",
+          "location": "body",
+          "name": "batch",
+          "required": true,
+          "schema": {
+            "additionalProperties": false,
+            "properties": {
+              "audit": {
+                "type": "object"
+              },
+              "cursor": {
+                "type": "object"
+              },
+              "mutations": {
+                "items": {
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "replay_key": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "source",
+              "replay_key",
+              "mutations"
+            ],
+            "type": "object"
+          },
+          "type": "json"
+        }
+      ],
+      "path": "/ingest",
+      "read": false,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_contacts",
+      "output_type": "Vec<Contact>",
+      "parameters": [
+        {
+          "description": "Contact ID cursor; returns contacts after this ID in deterministic sort order.",
+          "location": "query",
+          "name": "cursor",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of contacts to return.",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        }
+      ],
+      "path": "/contacts",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_contacts_v2",
+      "output_type": "RetainedPage<Contact>",
+      "parameters": [
+        {
+          "description": "Opaque durable cursor returned by the previous page; omit to open a new snapshot.",
+          "location": "query",
+          "name": "cursor",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of retained contacts to return (1-200; default 50).",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        }
+      ],
+      "path": "/v2/contacts",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List normalized messages in a thread.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_messages",
+      "output_type": "Vec<Message>",
+      "parameters": [
+        {
+          "description": "Return messages older than this timestamp cursor.",
+          "location": "query",
+          "name": "before",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of messages to return.",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        },
+        {
+          "description": "Exact configured provider instance id from `GET /providers`; when set, reads this thread only from that instance and never falls back to another.",
+          "location": "query",
+          "name": "provider_instance",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Thread ID to list messages from.",
+          "location": "path",
+          "name": "thread_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/messages/{thread_id}",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_messages_v2",
+      "output_type": "RetainedPage<Message>",
+      "parameters": [
+        {
+          "description": "Opaque durable cursor returned by the previous page; omit to open a new snapshot.",
+          "location": "query",
+          "name": "cursor",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of retained messages to return (1-200; default 50).",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        },
+        {
+          "description": "Exact canonical retained thread ID.",
+          "location": "path",
+          "name": "thread_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/v2/messages/{thread_id}",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List conversation threads across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_threads",
+      "output_type": "Vec<Thread>",
+      "parameters": [
+        {
+          "description": "Cursor; use RFC3339 timestamp or `<RFC3339>|<source>|<thread_uuid>` to avoid skipping timestamp ties.",
+          "location": "query",
+          "name": "cursor",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of threads to return.",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        },
+        {
+          "description": "Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.",
+          "location": "query",
+          "name": "provider_instance",
+          "required": false,
+          "type": "string"
+        }
+      ],
+      "path": "/threads",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_threads_v2",
+      "output_type": "RetainedPage<Thread>",
+      "parameters": [
+        {
+          "description": "Opaque durable cursor returned by the previous page; omit to open a new snapshot.",
+          "location": "query",
+          "name": "cursor",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Maximum number of retained threads to return (1-200; default 50).",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        }
+      ],
+      "path": "/v2/threads",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.",
+      "http_error_responses": [],
+      "method": "POST",
+      "name": "send_message",
+      "output_type": "Message",
+      "parameters": [
+        {
+          "description": "Attachments to send; each item is inline bytes (`mime_type` + `data_base64`, optional `filename`) or a stored `iris://attachment` reference (`stored_id`).",
+          "location": "body",
+          "name": "attachments",
+          "required": false,
+          "schema": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "data_base64": {
+                      "type": "string"
+                    },
+                    "filename": {
+                      "type": "string"
+                    },
+                    "mime_type": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "mime_type",
+                    "data_base64"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "stored_id": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "stored_id"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "type": "json"
+        },
+        {
+          "description": "Message body to send.",
+          "location": "body",
+          "name": "body",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Optional HTML body for the email provider. When non-empty, the email provider sends `multipart/alternative` with the plain-text `body` first and this HTML part second; with attachments the alternative is nested as the first part of `multipart/mixed`. Providers without an HTML body concept ignore it. The HTML body is not persisted in the returned message or the send audit.",
+          "location": "body",
+          "name": "html",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Configured provider instance ID to route the send through when ownership is ambiguous. Discover exact IDs via `GET /providers`; an explicit instance is authoritative.",
+          "location": "body",
+          "name": "provider",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional subject for a new email thread. Used by the email provider only when `thread_id` is a mailbox address; replies to an existing email thread ignore it, and providers without a subject concept ignore it. Omit it to keep the `Iris message` fallback subject.",
+          "location": "body",
+          "name": "subject",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Thread ID to send the message to.",
+          "location": "path",
+          "name": "thread_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/messages/{thread_id}",
+      "read": false,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": "watch",
+      "delivery": "sse",
+      "description": "Subscribe to a fallible realtime event stream over SSE.",
+      "http_error_responses": [
+        {
+          "fields": [
+            {
+              "const": "invalid_replay_cursor",
+              "name": "error",
+              "required": true,
+              "type": "string"
+            }
+          ],
+          "name": "invalid_replay_cursor",
+          "status": 400
+        },
+        {
+          "fields": [
+            {
+              "const": "replay_cursor_expired",
+              "name": "error",
+              "required": true,
+              "type": "string"
+            },
+            {
+              "name": "oldest_cursor",
+              "required": false,
+              "type": "string"
+            }
+          ],
+          "name": "replay_cursor_expired",
+          "status": 409
+        }
+      ],
+      "method": "GET",
+      "name": "subscribe_events",
+      "output_type": "SSE stream",
+      "parameters": [
+        {
+          "description": "Opaque replay cursor to resume after the last retained event.",
+          "location": "query",
+          "name": "cursor",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional exact-match provider filter for emitted events.",
+          "location": "query",
+          "name": "provider",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Optional exact-match thread filter for emitted events.",
+          "location": "query",
+          "name": "thread_id",
+          "required": false,
+          "type": "string"
+        }
+      ],
+      "path": "/v1/events",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli"
+      ]
+    }
+  ]
+}

@@ -24,8 +24,9 @@ use iris_providers::{LiveQueryError, LiveQueryService, RetainedQueryService, Thr
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
-use crate::app::AppState;
+use crate::app::{AppState, ThreadOwnerEntry};
 
 /// Generated MCP/operation manifest with the per-operation parameter
 /// locations table. It is the source of truth for which query keys each
@@ -177,6 +178,11 @@ async fn api_auth(
 const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
 
 #[derive(Deserialize)]
+struct IngestEnvelope {
+    batch: IngestSource,
+}
+
+#[derive(Deserialize)]
 struct IngestSource {
     source: String,
 }
@@ -195,9 +201,14 @@ async fn ingest_auth(
     let Ok(bytes) = to_bytes(body, MAX_INGEST_BODY_BYTES).await else {
         return bad_request("ingest request body exceeds the configured limit").into_response();
     };
-    let source = match serde_json::from_slice::<IngestSource>(&bytes) {
-        Ok(batch) => batch.source,
-        Err(error) => return bad_request(error.to_string()).into_response(),
+    let source = match serde_json::from_slice::<IngestEnvelope>(&bytes) {
+        Ok(envelope) => envelope.batch.source,
+        Err(_) => {
+            return bad_request(
+                "ingest request body must be a JSON object carrying a batch object with a string source",
+            )
+            .into_response()
+        }
     };
     if !state.ingest_sources.contains(&source) {
         return bad_request(format!("ingest source is not configured: {source}")).into_response();
@@ -711,7 +722,13 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
     let Some(store) = state.ingest.as_ref() else {
         return unavailable("ingest service is not configured");
     };
-    let batch: IngestBatch = match serde_json::from_value(input.body) {
+    // The declared parameter is the whole `batch` object
+    // (api/operations.yaml:248-279); the envelope is unwrapped here,
+    // mirroring the generated MCP, CLI and TypeScript projections.
+    let Some(batch) = input.body.get("batch") else {
+        return bad_request("ingest request body must carry a batch object").into_response();
+    };
+    let batch: IngestBatch = match serde_json::from_value(batch.clone()) {
         Ok(batch) => batch,
         Err(error) => return bad_request(error.to_string()).into_response(),
     };
@@ -804,40 +821,32 @@ async fn audit_query(
     Ok(Json(entries))
 }
 
+/// How long a "no configured provider lists this id" result stays cached.
+///
+/// Long enough to collapse a client's immediate retry loop (repeats answer
+/// without provider I/O) and short enough that a thread created moments after
+/// a miss is rediscovered by the next send once the window elapses; any later
+/// listing that contains the id supersedes the entry immediately.
+const THREAD_OWNER_ABSENCE_TTL: Duration = Duration::from_secs(30);
+
 async fn provider_for_thread(
     state: &AppState,
     thread_id: &str,
 ) -> Result<Arc<dyn MessageProvider>, (StatusCode, Json<ErrorResponse>)> {
-    if let Some(provider_id) = cached_thread_owner(state, thread_id)
-        && let Ok(provider) = provider_by_id(state, &provider_id)
-    {
-        return Ok(provider);
-    }
-    for provider in &state.providers {
-        let threads = provider
-            .list_threads(None)
-            .await
-            .map_err(|error| provider_error(provider.id(), &error))?;
-        cache_thread_owners(state, provider.id(), &threads);
-        if threads
-            .iter()
-            .any(|thread| thread.id.to_string() == thread_id)
-        {
-            return Ok(Arc::clone(provider));
-        }
-    }
-    Err((
-        StatusCode::NOT_FOUND,
-        Json(ErrorResponse {
-            error: format!("thread not found: {thread_id}"),
-        }),
-    ))
+    let service = LiveQueryService::new(state.providers.clone());
+    service
+        .resolve_thread_owner(thread_id, Some(state))
+        .await
+        .map_err(live_query_error)
 }
 
 fn cache_thread_owners(state: &AppState, provider_id: &str, threads: &[Thread]) {
     if let Ok(mut owners) = state.thread_owners.write() {
         for thread in threads {
-            owners.insert(thread.id.to_string(), provider_id.to_string());
+            owners.insert(
+                thread.id.to_string(),
+                ThreadOwnerEntry::Known(provider_id.to_string()),
+            );
         }
     }
 }
@@ -850,14 +859,52 @@ impl ThreadOwnerCache for AppState {
     fn remember(&self, provider_id: &str, threads: &[Thread]) {
         cache_thread_owners(self, provider_id, threads);
     }
+
+    fn cached_absence(&self, thread_id: &str) -> bool {
+        cached_thread_absence(self, thread_id)
+    }
+
+    fn remember_absence(&self, thread_id: &str) {
+        remember_thread_absence(self, thread_id);
+    }
 }
 
 fn cached_thread_owner(state: &AppState, thread_id: &str) -> Option<String> {
-    state
-        .thread_owners
-        .read()
-        .ok()
-        .and_then(|owners| owners.get(thread_id).cloned())
+    state.thread_owners.read().ok().and_then(|owners| {
+        owners.get(thread_id).and_then(|entry| match entry {
+            ThreadOwnerEntry::Known(provider_id) => Some(provider_id.clone()),
+            ThreadOwnerEntry::Absent { .. } => None,
+        })
+    })
+}
+
+fn cached_thread_absence(state: &AppState, thread_id: &str) -> bool {
+    let Ok(owners) = state.thread_owners.read() else {
+        return false;
+    };
+    match owners.get(thread_id) {
+        Some(ThreadOwnerEntry::Absent { until }) => Instant::now() < *until,
+        _ => false,
+    }
+}
+
+fn remember_thread_absence(state: &AppState, thread_id: &str) {
+    if let Ok(mut owners) = state.thread_owners.write() {
+        // A positive entry is evidence from a listing and must never be
+        // downgraded by a scan that started before that listing finished.
+        // Only a vacant slot or an existing bounded absence may be (re)written,
+        // and the read-check-insert stays under one write lock so a concurrent
+        // `remember` either lands before this check or replaces the absence.
+        if let Some(ThreadOwnerEntry::Known(_)) = owners.get(thread_id) {
+            return;
+        }
+        owners.insert(
+            thread_id.to_string(),
+            ThreadOwnerEntry::Absent {
+                until: Instant::now() + THREAD_OWNER_ABSENCE_TTL,
+            },
+        );
+    }
 }
 
 fn provider_by_id(
@@ -1196,6 +1243,12 @@ mod tests {
         /// When set, list reads wait here until every provider sharing the
         /// barrier has started, which only finishes if reads run at once.
         barrier: Option<Arc<tokio::sync::Barrier>>,
+        /// Test-only delay injected into every `list_threads` call.
+        list_threads_delay: std::time::Duration,
+        /// Threads that appear only after the fixture starts serving.
+        late_threads: Arc<std::sync::Mutex<Vec<Thread>>>,
+        /// Number of `list_threads` calls served, for cache assertions.
+        list_threads_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeProvider {
@@ -1227,7 +1280,26 @@ mod tests {
                 realtime_status: RealtimeStatus::inactive(),
                 outbound: std::sync::Mutex::new(Vec::new()),
                 barrier: None,
+                list_threads_delay: std::time::Duration::ZERO,
+                late_threads: Arc::new(std::sync::Mutex::new(Vec::new())),
+                list_threads_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
+        }
+
+        fn with_list_threads_delay(mut self, delay: std::time::Duration) -> Self {
+            self.list_threads_delay = delay;
+            self
+        }
+
+        /// Handle for threads that should surface only after the fixture
+        /// starts serving requests.
+        fn late_threads(&self) -> Arc<std::sync::Mutex<Vec<Thread>>> {
+            Arc::clone(&self.late_threads)
+        }
+
+        /// Handle for the `list_threads` call count.
+        fn list_threads_calls(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+            Arc::clone(&self.list_threads_calls)
         }
 
         fn with_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
@@ -1296,9 +1368,15 @@ mod tests {
         }
 
         async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+            self.list_threads_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.wait_for_peers().await;
             self.maybe_fail("list_threads")?;
+            if !self.list_threads_delay.is_zero() {
+                tokio::time::sleep(self.list_threads_delay).await;
+            }
             let mut threads = self.threads.clone();
+            threads.extend(self.late_threads.lock().expect("late threads lock").clone());
             for thread in &mut threads {
                 thread.provider_instance = Some(self.instance_id.clone());
                 for participant in &mut thread.participants {
@@ -1652,7 +1730,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
         let batch = ingest_batch("event-1");
-        let body = serde_json::to_vec(&batch).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
 
         let unauthorized = router(ingest_state(store.clone(), "secret"))
             .oneshot(
@@ -1681,8 +1759,9 @@ mod tests {
             .unwrap();
         assert_eq!(idempotent.status(), StatusCode::OK);
 
-        let mut malformed_batch = serde_json::to_value(&batch).unwrap();
-        malformed_batch["batch_hash"] = serde_json::json!("caller-supplied");
+        let mut malformed_batch =
+            serde_json::json!({"batch": serde_json::to_value(&batch).unwrap()});
+        malformed_batch["batch"]["batch_hash"] = serde_json::json!("caller-supplied");
         let malformed = router(ingest_state(store.clone(), "secret"))
             .oneshot(
                 Request::post("/ingest")
@@ -1707,7 +1786,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::AUTHORIZATION, "Bearer secret")
                     .body(axum::body::Body::from(
-                        serde_json::to_vec(&conflict).unwrap(),
+                        serde_json::to_vec(&serde_json::json!({"batch": &conflict})).unwrap(),
                     ))
                     .unwrap(),
             )
@@ -1720,9 +1799,10 @@ mod tests {
     async fn ingest_route_rejects_unknown_sources_and_unavailable_configuration() {
         let temp = tempfile::tempdir().unwrap();
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
-        let body = serde_json::to_vec(&ingest_batch("event-2")).unwrap();
+        let body =
+            serde_json::to_vec(&serde_json::json!({"batch": ingest_batch("event-2")})).unwrap();
         let mut unknown = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
-        unknown["source"] = serde_json::json!("unknown");
+        unknown["batch"]["source"] = serde_json::json!("unknown");
         let response = router(ingest_state(store.clone(), "secret"))
             .oneshot(
                 Request::post("/ingest")
@@ -1752,6 +1832,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_bare_batch_with_400_naming_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let bare = serde_json::to_vec(&ingest_batch("event-bare")).unwrap();
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(bare))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let error = body["error"].as_str().expect("error text");
+        assert!(error.contains("batch"), "{error}");
+
+        // The rejected request reached neither the generated handler nor the
+        // durable store: the batch is still applicable for the first time.
+        assert!(matches!(
+            store.apply_batch(ingest_batch("event-bare")).await.unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_wrong_bearer_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let batch = ingest_batch("event-wrong-bearer");
+        let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer wrong")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        // A rejected bearer never reaches the store: the same batch is still
+        // applicable for the first time.
+        assert!(matches!(
+            store
+                .apply_batch(ingest_batch("event-wrong-bearer"))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ingest_route_rejects_undeclared_top_level_member_with_generated_structured_400() {
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
+        let batch = ingest_batch("event-extra-member");
+        let mut body = serde_json::json!({"batch": &batch});
+        body["extra_member"] = serde_json::json!("undeclared");
+
+        let response = router(ingest_state(store.clone(), "secret"))
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let rejected: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        // The generated v0.4.2 validation answered, not the middleware: only
+        // the original bytes passing through ingest_auth reach this shape.
+        assert_eq!(rejected["error"], "undeclared input", "{rejected}");
+        assert_eq!(rejected["operation"], "ingest_batch", "{rejected}");
+        assert_eq!(rejected["location"], "body", "{rejected}");
+        assert_eq!(rejected["key"], "extra_member", "{rejected}");
+        assert_eq!(
+            rejected["declared"],
+            serde_json::json!(["batch"]),
+            "{rejected}"
+        );
+
+        // The rejected request reached neither the handler nor the store.
+        assert!(matches!(
+            store
+                .apply_batch(ingest_batch("event-extra-member"))
+                .await
+                .unwrap(),
+            IngestOutcome::Applied { .. }
+        ));
     }
 
     #[tokio::test]
@@ -1787,6 +1970,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn generated_contract_route_is_served_under_the_shared_api_token_boundary() {
+        let app = router_with_api_token("test-only-api-token");
+        for authorization in [None, Some("Bearer"), Some("Bearer wrong-test-only-token")] {
+            let mut request = Request::get("/contract");
+            if let Some(authorization) = authorization {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "authorization: {authorization:?}"
+            );
+        }
+
+        let response = app
+            .oneshot(
+                Request::get("/contract")
+                    .header(header::AUTHORIZATION, "Bearer test-only-api-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .expect("contract content-type header"),
+            "application/json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let committed = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../generated/contract.json"
+        ));
+        assert_eq!(&bytes[..], &committed[..]);
+
+        let contract: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("contract response is JSON");
+        let operations = contract["operations"]
+            .as_array()
+            .expect("contract carries an operations array");
+        let list_threads = operations
+            .iter()
+            .find(|operation| operation["name"] == "list_threads")
+            .expect("contract carries list_threads");
+        assert_eq!(list_threads["method"], "GET");
+        assert_eq!(list_threads["path"], "/threads");
+        assert!(
+            list_threads["parameters"]
+                .as_array()
+                .expect("list_threads parameters")
+                .iter()
+                .any(|parameter| parameter["location"] == "query"),
+            "list_threads declares query parameters"
+        );
     }
 
     #[test]
@@ -2314,8 +2563,8 @@ mod tests {
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
             let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            let error = body["error"].as_str().expect("error text");
-            assert!(error.contains(key), "{uri}: {error}");
+            assert_eq!(body["error"], "undeclared input", "{uri}: {body}");
+            assert_eq!(body["key"].as_str(), Some(key), "{uri}: {body}");
         }
 
         // Declared query keys keep working on all three list operations.
@@ -2454,6 +2703,203 @@ mod tests {
 
         assert_eq!(message.source, "email");
         assert_eq!(message.body, "hello");
+    }
+
+    #[tokio::test]
+    async fn send_owner_discovery_bounds_uncached_unknown_and_repeat_sends() {
+        const PROVIDER_COUNT: usize = 17;
+        const LIST_DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+        const FIRST_SEND_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+        const CACHED_REPEAT_BOUND: std::time::Duration = std::time::Duration::from_millis(250);
+
+        let owned_thread = Uuid::new_v4();
+        let mut providers = Vec::new();
+        let mut late_threads = Vec::new();
+        let mut call_counts = Vec::new();
+        for index in 0..PROVIDER_COUNT {
+            let mut provider = FakeProvider::new_instance(&format!("p{index}"), "fake", "Fake")
+                .with_list_threads_delay(LIST_DELAY);
+            if index == PROVIDER_COUNT - 1 {
+                provider = provider.with_threads(vec![thread(owned_thread, "fake", 16)]);
+            }
+            late_threads.push(provider.late_threads());
+            call_counts.push(provider.list_threads_calls());
+            providers.push(provider);
+        }
+        let state = state(providers);
+        let total_calls = |counts: &[Arc<std::sync::atomic::AtomicUsize>]| -> usize {
+            counts
+                .iter()
+                .map(|count| count.load(std::sync::atomic::Ordering::SeqCst))
+                .sum()
+        };
+
+        // First send to an uncached real thread: every provider is probed at
+        // once, so the 17-provider fixture stays inside 2.0 s instead of the
+        // ~17 s the previous serial scan took, and routing is unchanged.
+        let mut request = input_with_thread(owned_thread, &[]);
+        request.body = serde_json::json!({"body": "hello"});
+        let started = std::time::Instant::now();
+        let Json(message) = send_message(&state, request).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= FIRST_SEND_BOUND,
+            "first uncached send took {elapsed:?}, bound {FIRST_SEND_BOUND:?}"
+        );
+        assert_eq!(message.source, format!("p{}", PROVIDER_COUNT - 1));
+
+        // First send to an unknown id: same bound and today's 404 body.
+        let unknown = Uuid::new_v4();
+        let mut request = input_with_thread(unknown, &[]);
+        request.body = serde_json::json!({"body": "hello"});
+        let started = std::time::Instant::now();
+        let (status, Json(error)) = send_message(&state, request).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= FIRST_SEND_BOUND,
+            "first unknown-id send took {elapsed:?}, bound {FIRST_SEND_BOUND:?}"
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error.error, format!("thread not found: {unknown}"));
+        let calls_after_miss = total_calls(&call_counts);
+
+        // Repeat 404: answered from the bounded negative cache with no
+        // provider I/O.
+        let mut request = input_with_thread(unknown, &[]);
+        request.body = serde_json::json!({"body": "hello"});
+        let started = std::time::Instant::now();
+        let (status, Json(error)) = send_message(&state, request).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= CACHED_REPEAT_BOUND,
+            "repeat 404 took {elapsed:?}, bound {CACHED_REPEAT_BOUND:?}"
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(error.error, format!("thread not found: {unknown}"));
+        assert_eq!(
+            total_calls(&call_counts),
+            calls_after_miss,
+            "a repeat 404 must be answered from the negative cache"
+        );
+
+        // Supersession: a later listing that contains the id replaces the
+        // negative entry immediately, so the next send routes to that provider
+        // without another ownership scan.
+        late_threads[3]
+            .lock()
+            .expect("late threads lock")
+            .push(thread(unknown, "fake", 16));
+        let _ = list_threads(&state, input(&[])).await.unwrap();
+        let calls_after_listing = total_calls(&call_counts);
+
+        let mut request = input_with_thread(unknown, &[]);
+        request.body = serde_json::json!({"body": "hello"});
+        let started = std::time::Instant::now();
+        let Json(message) = send_message(&state, request).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= CACHED_REPEAT_BOUND,
+            "post-supersession send took {elapsed:?}, bound {CACHED_REPEAT_BOUND:?}"
+        );
+        assert_eq!(message.source, "p3");
+        assert_eq!(
+            total_calls(&call_counts),
+            calls_after_listing,
+            "a superseded negative entry must not trigger another ownership scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_owner_discovery_does_not_wait_for_remaining_probes() {
+        let thread_id = Uuid::new_v4();
+        let state = state(vec![
+            FakeProvider::new_instance("p0", "fake", "Fake")
+                .with_threads(vec![thread(thread_id, "fake", 16)])
+                .with_list_threads_delay(std::time::Duration::from_millis(100)),
+            FakeProvider::new_instance("p1", "fake", "Fake")
+                .with_list_threads_delay(std::time::Duration::from_millis(500)),
+            FakeProvider::new_instance("p2", "fake", "Fake")
+                .with_list_threads_delay(std::time::Duration::from_secs(10)),
+        ]);
+        let mut request = input_with_thread(thread_id, &[]);
+        request.body = serde_json::json!({"body": "hello"});
+        let started = std::time::Instant::now();
+        let Json(message) = send_message(&state, request).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed <= std::time::Duration::from_secs(2),
+            "send waited for probes after the owner was found: {elapsed:?}"
+        );
+        assert_eq!(message.source, "p0");
+    }
+
+    #[test]
+    fn remember_thread_absence_never_downgrades_a_known_owner() {
+        let state = state(vec![FakeProvider::new_instance("p0", "fake", "Fake")]);
+        let known = Uuid::new_v4();
+        cache_thread_owners(&state, "p0", &[thread(known, "fake", 16)]);
+
+        remember_thread_absence(&state, &known.to_string());
+
+        assert_eq!(
+            cached_thread_owner(&state, &known.to_string()).as_deref(),
+            Some("p0"),
+            "a completed negative scan must not downgrade a known owner"
+        );
+        assert!(!cached_thread_absence(&state, &known.to_string()));
+
+        // A vacant slot still receives the bounded absence.
+        let vacant = Uuid::new_v4();
+        remember_thread_absence(&state, &vacant.to_string());
+        assert!(cached_thread_absence(&state, &vacant.to_string()));
+        assert_eq!(cached_thread_owner(&state, &vacant.to_string()), None);
+    }
+
+    #[tokio::test]
+    async fn stale_scan_absence_does_not_overwrite_a_concurrent_listing_owner() {
+        let thread_id = Uuid::new_v4();
+        let slow = FakeProvider::new_instance("p0", "fake", "Fake")
+            .with_list_threads_delay(std::time::Duration::from_millis(500));
+        let fast = FakeProvider::new_instance("p1", "fake", "Fake");
+        let fast_calls = fast.list_threads_calls();
+        let fast_late_threads = fast.late_threads();
+        let state = state(vec![slow, fast]);
+
+        // Start an ownership scan. Its p1 probe returns first with no match
+        // while p0 keeps the scan waiting, so the scan will finish by finding
+        // nothing unless a concurrent listing records the owner first.
+        let scan_state = state.clone();
+        let scan_thread_id = thread_id.to_string();
+        let scan =
+            tokio::spawn(async move { provider_for_thread(&scan_state, &scan_thread_id).await });
+        while fast_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // The concurrent listing proves p1 owns the id and records `Known`.
+        fast_late_threads
+            .lock()
+            .expect("late threads lock")
+            .push(thread(thread_id, "fake", 16));
+        let Json(listed) = list_threads(&state, input(&[("provider_instance", "p1")]))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            cached_thread_owner(&state, &thread_id.to_string()).as_deref(),
+            Some("p1")
+        );
+
+        // The older scan then completes with no match. Its absence write must
+        // leave the newer positive entry intact.
+        let scan_result = scan.await.expect("ownership scan task");
+        assert!(scan_result.is_err());
+        assert_eq!(
+            cached_thread_owner(&state, &thread_id.to_string()).as_deref(),
+            Some("p1"),
+            "a stale scan must not downgrade a concurrent listing's owner"
+        );
+        assert!(!cached_thread_absence(&state, &thread_id.to_string()));
     }
 
     /// Shared in-memory writer for capturing one test's tracing output.
@@ -2983,7 +3429,9 @@ mod tests {
             Request::post("/ingest")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"batch": &seed})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -3017,7 +3465,9 @@ mod tests {
             Request::post("/ingest")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(serde_json::to_vec(&next).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"batch": &next})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await;
@@ -3190,7 +3640,9 @@ mod tests {
             Request::post("/ingest")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(serde_json::to_vec(&seed).unwrap()))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({"batch": &seed})).unwrap(),
+                ))
                 .unwrap(),
         )
         .await;

@@ -15,13 +15,32 @@ use crate::{
     sse::SseSettings,
 };
 
+/// One best-effort thread-owner cache entry.
+///
+/// [`ThreadOwnerEntry::Known`] records the provider instance a listing proved
+/// owns the thread. [`ThreadOwnerEntry::Absent`] is a bounded negative entry:
+/// no configured provider listed the id when the scan completed, and a new
+/// scan is allowed once `until` passes. Inserting a positive entry replaces an
+/// absence immediately, so a later listing that contains the id supersedes it.
+#[derive(Debug, Clone)]
+pub enum ThreadOwnerEntry {
+    /// The provider instance last observed listing this thread.
+    Known(String),
+    /// No configured provider listed this thread before `until`.
+    Absent {
+        /// Instant after which a fresh ownership scan is allowed.
+        until: std::time::Instant,
+    },
+}
+
 /// Shared application state — holds all registered providers.
 #[derive(Clone)]
 pub struct AppState {
     /// All registered providers, keyed by their ID.
     pub providers: Vec<Arc<dyn MessageProvider>>,
-    /// Best-effort cache mapping Iris thread IDs seen through the HTTP API to provider IDs.
-    pub thread_owners: Arc<RwLock<HashMap<String, String>>>,
+    /// Best-effort cache mapping Iris thread IDs seen through the HTTP API to
+    /// their observed owner or a bounded negative result.
+    pub thread_owners: Arc<RwLock<HashMap<String, ThreadOwnerEntry>>>,
     /// Attachment storage backend.
     pub attachments: Arc<dyn AttachmentStore>,
     /// Tamper-evident provider audit backend.

@@ -17,6 +17,8 @@ fn committed_generated_artifacts_are_fresh() {
     let cli = std::fs::read_to_string("../../generated/cli.rs").expect("generated/cli.rs");
     let http = std::fs::read_to_string("../../generated/http.rs").expect("generated/http.rs");
     let mcp = std::fs::read_to_string("../../generated/mcp.json").expect("generated/mcp.json");
+    let contract =
+        std::fs::read_to_string("../../generated/contract.json").expect("generated/contract.json");
     let ts_client = std::fs::read_to_string("../../generated/ts-client/index.ts")
         .expect("generated/ts-client/index.ts");
 
@@ -33,9 +35,84 @@ fn committed_generated_artifacts_are_fresh() {
         "generated/mcp.json is stale — run `cargo run -p iris-codegen --bin iris-codegen -- write`"
     );
     assert_eq!(
+        Some(&contract),
+        artifacts.contract_json.as_ref(),
+        "generated/contract.json is stale — run `cargo run -p iris-codegen --bin iris-codegen -- write`"
+    );
+    assert_eq!(
         ts_client, artifacts.ts_client_ts,
         "generated/ts-client/index.ts is stale — run `cargo run -p iris-codegen --bin iris-codegen -- write`"
     );
+}
+
+#[test]
+fn committed_contract_lists_method_path_and_parameter_locations_for_every_operation() {
+    let definition = load_api_definition("../../api/operations.yaml")
+        .expect("api/operations.yaml parses and validates");
+    let contract =
+        std::fs::read_to_string("../../generated/contract.json").expect("generated/contract.json");
+    let contract: serde_json::Value =
+        serde_json::from_str(&contract).expect("generated/contract.json is valid JSON");
+    let operations = contract["operations"]
+        .as_array()
+        .expect("contract carries an operations array");
+    assert_eq!(
+        operations.len(),
+        definition.operations.len(),
+        "one contract entry per operation in api/operations.yaml"
+    );
+
+    for operation in &definition.operations {
+        let entry = operations
+            .iter()
+            .find(|entry| entry["name"] == operation.name)
+            .unwrap_or_else(|| panic!("contract is missing operation {}", operation.name));
+        assert_eq!(
+            entry["method"].as_str(),
+            Some(operation.method.as_str()),
+            "method for {}",
+            operation.name
+        );
+        assert_eq!(
+            entry["path"].as_str(),
+            Some(operation.path.as_str()),
+            "path for {}",
+            operation.name
+        );
+
+        let parameters = entry["parameters"]
+            .as_array()
+            .unwrap_or_else(|| panic!("contract parameters for {}", operation.name));
+        assert_eq!(
+            parameters.len(),
+            operation.parameters.len(),
+            "parameter count for {}",
+            operation.name
+        );
+        for parameter in &operation.parameters {
+            let found = parameters
+                .iter()
+                .find(|found| found["name"] == parameter.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "contract is missing parameter {} for {}",
+                        parameter.name, operation.name
+                    )
+                });
+            let expected_location = match parameter.location {
+                iris_codegen::ParameterLocation::Path => "path",
+                iris_codegen::ParameterLocation::Query => "query",
+                iris_codegen::ParameterLocation::Body => "body",
+            };
+            assert_eq!(
+                found["location"].as_str(),
+                Some(expected_location),
+                "location for {}.{}",
+                operation.name,
+                parameter.name
+            );
+        }
+    }
 }
 
 #[test]
