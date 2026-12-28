@@ -32,5 +32,6 @@ hydra-mcp-http = { git = "https://github.com/TechGodHQ/hydra.git", tag = "v0.4.2
 
 [dev-dependencies]
 async-trait = { workspace = true }
+iris-mcp = { path = "../iris-mcp" }
 pretty_assertions = { workspace = true }
 tempfile = "3"

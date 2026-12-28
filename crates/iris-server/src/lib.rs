@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod publication;
 pub mod routes;
 pub mod sse;
+pub mod trusted_context;
 
 mod cors;
 mod replay_broker;
@@ -21,3 +22,4 @@ pub use app::{
 pub use cors::parse_allowed_origins;
 pub use publication::{IngestPublicationSettings, IngestPublisher};
 pub use sse::SseSettings;
+pub use trusted_context::{ResolvedPrincipal, TrustedContextConfig, require_reader_principal};

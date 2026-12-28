@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, AuditLog, Contact, IngestBatch, IngestOutcome,
     IngestStore, IrisError, Message, MessageProvider, OutboundMessage, RetainedError, RetainedPage,
-    Thread,
+    SessionAdmission, Thread,
 };
 use iris_providers::live::LiveQueryService;
 use iris_providers::retained::{RetainedQueryService, retained_error_json};
@@ -41,6 +41,7 @@ pub struct McpServer {
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: BTreeSet<String>,
     ingest_secret_sources: BTreeSet<String>,
+    session: Option<Arc<SessionAdmission>>,
 }
 
 impl McpServer {
@@ -53,6 +54,7 @@ impl McpServer {
             ingest: None,
             ingest_sources: BTreeSet::new(),
             ingest_secret_sources: BTreeSet::new(),
+            session: None,
         }
     }
 
@@ -68,6 +70,25 @@ impl McpServer {
         self.ingest_sources = sources.into_iter().collect();
         self.ingest_secret_sources = secret_sources.into_iter().collect();
         self
+    }
+
+    /// Attach the launch-verified session admission gate.
+    ///
+    /// With a gate attached, every `tools/call` re-checks the active session
+    /// record and the deployment policy before dispatch; a withdrawn, replaced,
+    /// expired or revoked session returns a failed tool result and performs no
+    /// provider work. Without a gate the server keeps its existing behavior
+    /// exactly.
+    #[must_use]
+    pub fn with_session_admission(mut self, admission: Arc<SessionAdmission>) -> Self {
+        self.session = Some(admission);
+        self
+    }
+
+    /// The launch-verified session principal, when a gate is attached.
+    #[must_use]
+    pub fn session_principal(&self) -> Option<&iris_core::PrincipalContext> {
+        self.session.as_ref().map(|admission| admission.context())
     }
 
     /// Handle a single JSON-RPC request value and return a JSON-RPC response.
@@ -99,6 +120,11 @@ impl McpServer {
     }
 
     async fn tools_call(&self, params: Value) -> anyhow::Result<Value> {
+        if let Some(admission) = self.session.as_ref()
+            && let Err(rejection) = admission.admit()
+        {
+            return Ok(tool_result(&json!({ "error": rejection.code() }), true));
+        }
         let request: ToolCallRequest = serde_json::from_value(params)?;
         let result = match request.name.as_str() {
             "list_threads" => serde_json::to_value(self.list_threads(&request.arguments).await?)?,
