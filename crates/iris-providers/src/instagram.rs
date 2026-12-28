@@ -62,7 +62,11 @@ const METADATA: ProviderMetadata = ProviderMetadata {
 };
 
 /// Instagram provider backed by the Meta Graph API.
-#[derive(Debug, Clone)]
+///
+/// The access token authenticates through the `Authorization` header and is
+/// deliberately absent from `Debug` output: the manual impl prints a fixed
+/// placeholder instead of the secret.
+#[derive(Clone)]
 pub struct InstagramProvider {
     client: reqwest::Client,
     base_url: String,
@@ -70,6 +74,16 @@ pub struct InstagramProvider {
     account: String,
     resolved_account: Arc<OnceCell<String>>,
     audit: Option<Arc<dyn AuditLog>>,
+}
+
+impl std::fmt::Debug for InstagramProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstagramProvider")
+            .field("base_url", &self.base_url)
+            .field("access_token", &"<redacted>")
+            .field("account", &self.account)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InstagramProvider {
@@ -189,41 +203,70 @@ impl InstagramProvider {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
     }
 
+    /// Describe a `reqwest` failure without the request URL.
+    ///
+    /// The access token is sent in the `Authorization` header, never in the
+    /// URL, but a `reqwest` error's Display still includes the request URL.
+    /// [`reqwest::Error::without_url`] removes it; the source chain is appended
+    /// because `reqwest`'s own Display omits the underlying cause. `operation`
+    /// names the failed Graph call so the error still says what failed.
+    fn reqwest_error_text(operation: &str, error: reqwest::Error) -> String {
+        let error = error.without_url();
+        let mut text = format!("instagram {operation} failed: {error}");
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        text
+    }
+
     /// Issue one authenticated Graph `GET` request and decode its body.
+    ///
+    /// The access token travels in the `Authorization: Bearer` header, so no
+    /// URL or query string built by this provider carries it.
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
-        let mut params: Vec<(&str, String)> = query.to_vec();
-        params.push(("access_token", self.access_token.clone()));
+        let operation = format!("GET {path}");
         let response = self
             .client
             .get(self.url(path))
-            .query(&params)
+            .bearer_auth(&self.access_token)
+            .query(query)
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
-        self.decode(response).await
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text(&operation, error)))?;
+        self.decode(response, &operation).await
     }
 
     /// Issue one authenticated Graph `POST` request and decode its body.
+    ///
+    /// The access token travels in the `Authorization: Bearer` header, so no
+    /// URL or query string built by this provider carries it.
     async fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
-        let params = [("access_token", self.access_token.clone())];
+        let operation = format!("POST {path}");
         let response = self
             .client
             .post(self.url(path))
-            .query(&params)
+            .bearer_auth(&self.access_token)
             .json(body)
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
-        self.decode(response).await
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text(&operation, error)))?;
+        self.decode(response, &operation).await
     }
 
     /// Decode a Graph response, mapping error payloads to provider failures.
-    async fn decode<T: DeserializeOwned>(&self, response: reqwest::Response) -> Result<T> {
+    async fn decode<T: DeserializeOwned>(
+        &self,
+        response: reqwest::Response,
+        operation: &str,
+    ) -> Result<T> {
         let status = response.status();
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text(operation, error)))?;
         if !status.is_success() {
             return Err(graph_error(status, &bytes));
         }
@@ -905,7 +948,7 @@ fn attachment_uuid(message_id: &str, index: usize) -> Uuid {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
-    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::matchers::{body_json, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -917,6 +960,28 @@ mod tests {
         InstagramProvider::with_base_url(TOKEN, format!("{}/v23.0", server.uri()))
             .expect("provider builds")
             .with_account(ACCOUNT)
+    }
+
+    /// Match only a request whose URL carries no Instagram access token.
+    ///
+    /// Every mocked Graph call includes this matcher, so a regression that
+    /// moved the token back into the query string fails the mock instead of
+    /// being silently accepted.
+    fn url_without_access_token(request: &wiremock::Request) -> bool {
+        !request
+            .url
+            .query_pairs()
+            .any(|(key, _)| key == "access_token")
+            && !request.url.as_str().contains(TOKEN)
+    }
+
+    /// A loopback base URL whose port has no listener, for refused connections.
+    fn closed_loopback_base_url() -> String {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback test port");
+        let port = listener.local_addr().expect("loopback address").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/v23.0")
     }
 
     #[test]
@@ -954,7 +1019,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(query_param("fields", CONVERSATION_FIELDS))
             .and(query_param("limit", "50"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -996,7 +1062,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v23.0/t_1001/messages"))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(query_param("fields", MESSAGE_FIELDS))
             .and(query_param("limit", "50"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1057,7 +1124,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v23.0/me"))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(query_param("fields", "id"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": ACCOUNT})))
             .expect(1)
@@ -1065,7 +1133,8 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v23.0/t_1001/messages"))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(query_param("fields", MESSAGE_FIELDS))
             .and(query_param("limit", "50"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -1081,7 +1150,8 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/v23.0/t_1001"))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(query_param("fields", "id,participants"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "t_1001",
@@ -1095,7 +1165,8 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path(format!("/v23.0/{ACCOUNT}/messages")))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(body_json(json!({
                 "recipient": {"id": "igsid-alice"},
                 "message": {"text": "hi alice"}
@@ -1134,7 +1205,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v23.0/t_2002/messages"))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": [{
                     "id": "m_share",
@@ -1168,7 +1240,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": [
                     {"id": "t_1001", "participants": {"data": [
@@ -1202,7 +1275,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/v23.0/t_1001"))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(query_param("fields", "id,participants"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "t_1001",
@@ -1216,7 +1290,8 @@ mod tests {
             .await;
         Mock::given(method("POST"))
             .and(path(format!("/v23.0/{ACCOUNT}/messages")))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .and(body_json(json!({
                 "recipient": {"id": "igsid-alice"},
                 "message": {"text": "hi alice"}
@@ -1270,7 +1345,8 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .respond_with(ResponseTemplate::new(400).set_body_json(json!({
                 "error": {
                     "message": "Invalid OAuth access token.",
@@ -1295,7 +1371,8 @@ mod tests {
         let rate_limited = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
-            .and(query_param("access_token", TOKEN))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
             .respond_with(ResponseTemplate::new(429).set_body_json(json!({
                 "error": {
                     "message": "Calls to this api have exceeded the rate limit.",
@@ -1315,5 +1392,45 @@ mod tests {
             IrisError::Provider { ref message, .. }
                 if message.contains("rate limit") && message.contains("code 613")
         ));
+    }
+
+    #[test]
+    fn debug_output_redacts_the_access_token() {
+        let provider = InstagramProvider::new("debug-output-secret").expect("provider builds");
+        let debug = format!("{provider:?}");
+        assert!(
+            !debug.contains("debug-output-secret"),
+            "Debug leaked the access token: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "Debug should print the fixed placeholder: {debug}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_connection_error_carries_no_token_or_url() {
+        const SECRET: &str = "instagram-made-up-non-secret-token";
+        let provider = InstagramProvider::with_base_url(SECRET, closed_loopback_base_url())
+            .expect("provider builds");
+        let error = provider
+            .list_contacts(None)
+            .await
+            .expect_err("refused connection fails");
+        let display = error.to_string();
+        let debug = format!("{error:?}");
+        assert!(
+            !display.contains(SECRET),
+            "Display leaked the token: {display}"
+        );
+        assert!(!debug.contains(SECRET), "Debug leaked the token: {debug}");
+        assert!(
+            !display.contains("127.0.0.1"),
+            "Display carried the request URL: {display}"
+        );
+        assert!(
+            display.contains("instagram GET me failed"),
+            "Display should name the failed operation: {display}"
+        );
     }
 }
