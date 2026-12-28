@@ -36,6 +36,10 @@ pub trait ThreadOwnerCache: Send + Sync {
 
     /// Remember that no configured provider listed `thread_id` for a bounded
     /// period.
+    ///
+    /// Implementations must never downgrade a positive entry recorded by a
+    /// listing: only a vacant slot or an existing bounded absence may be
+    /// (re)written.
     fn remember_absence(&self, _thread_id: &str) {}
 }
 

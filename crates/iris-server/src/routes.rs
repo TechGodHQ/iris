@@ -890,6 +890,14 @@ fn cached_thread_absence(state: &AppState, thread_id: &str) -> bool {
 
 fn remember_thread_absence(state: &AppState, thread_id: &str) {
     if let Ok(mut owners) = state.thread_owners.write() {
+        // A positive entry is evidence from a listing and must never be
+        // downgraded by a scan that started before that listing finished.
+        // Only a vacant slot or an existing bounded absence may be (re)written,
+        // and the read-check-insert stays under one write lock so a concurrent
+        // `remember` either lands before this check or replaces the absence.
+        if let Some(ThreadOwnerEntry::Known(_)) = owners.get(thread_id) {
+            return;
+        }
         owners.insert(
             thread_id.to_string(),
             ThreadOwnerEntry::Absent {
@@ -2823,6 +2831,75 @@ mod tests {
             "send waited for probes after the owner was found: {elapsed:?}"
         );
         assert_eq!(message.source, "p0");
+    }
+
+    #[test]
+    fn remember_thread_absence_never_downgrades_a_known_owner() {
+        let state = state(vec![FakeProvider::new_instance("p0", "fake", "Fake")]);
+        let known = Uuid::new_v4();
+        cache_thread_owners(&state, "p0", &[thread(known, "fake", 16)]);
+
+        remember_thread_absence(&state, &known.to_string());
+
+        assert_eq!(
+            cached_thread_owner(&state, &known.to_string()).as_deref(),
+            Some("p0"),
+            "a completed negative scan must not downgrade a known owner"
+        );
+        assert!(!cached_thread_absence(&state, &known.to_string()));
+
+        // A vacant slot still receives the bounded absence.
+        let vacant = Uuid::new_v4();
+        remember_thread_absence(&state, &vacant.to_string());
+        assert!(cached_thread_absence(&state, &vacant.to_string()));
+        assert_eq!(cached_thread_owner(&state, &vacant.to_string()), None);
+    }
+
+    #[tokio::test]
+    async fn stale_scan_absence_does_not_overwrite_a_concurrent_listing_owner() {
+        let thread_id = Uuid::new_v4();
+        let slow = FakeProvider::new_instance("p0", "fake", "Fake")
+            .with_list_threads_delay(std::time::Duration::from_millis(500));
+        let fast = FakeProvider::new_instance("p1", "fake", "Fake");
+        let fast_calls = fast.list_threads_calls();
+        let fast_late_threads = fast.late_threads();
+        let state = state(vec![slow, fast]);
+
+        // Start an ownership scan. Its p1 probe returns first with no match
+        // while p0 keeps the scan waiting, so the scan will finish by finding
+        // nothing unless a concurrent listing records the owner first.
+        let scan_state = state.clone();
+        let scan_thread_id = thread_id.to_string();
+        let scan =
+            tokio::spawn(async move { provider_for_thread(&scan_state, &scan_thread_id).await });
+        while fast_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        // The concurrent listing proves p1 owns the id and records `Known`.
+        fast_late_threads
+            .lock()
+            .expect("late threads lock")
+            .push(thread(thread_id, "fake", 16));
+        let Json(listed) = list_threads(&state, input(&[("provider_instance", "p1")]))
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            cached_thread_owner(&state, &thread_id.to_string()).as_deref(),
+            Some("p1")
+        );
+
+        // The older scan then completes with no match. Its absence write must
+        // leave the newer positive entry intact.
+        let scan_result = scan.await.expect("ownership scan task");
+        assert!(scan_result.is_err());
+        assert_eq!(
+            cached_thread_owner(&state, &thread_id.to_string()).as_deref(),
+            Some("p1"),
+            "a stale scan must not downgrade a concurrent listing's owner"
+        );
+        assert!(!cached_thread_absence(&state, &thread_id.to_string()));
     }
 
     /// Shared in-memory writer for capturing one test's tracing output.
