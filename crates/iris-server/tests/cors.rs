@@ -12,7 +12,7 @@ use axum::http::{Method, Request, StatusCode, header};
 use iris_core::{
     AttachmentStore, AuditEntry, AuditFilter, AuditLog, Contact, IrisError, Message,
     MessageProvider, MessageStream, OutboundMessage, ProviderCapability, ProviderMetadata,
-    RecordOutcome, Result, Thread,
+    RecordOutcome, Result, Thread, ThreadFilter,
 };
 use iris_server::{SseSettings, create_app_with_ingest_sse_api_token_and_cors};
 use tokio::sync::mpsc;
@@ -98,7 +98,11 @@ impl MessageProvider for IdleRealtimeProvider {
         &self.metadata
     }
 
-    async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(
+        &self,
+        _limit: Option<u32>,
+        _filter: &ThreadFilter,
+    ) -> Result<Vec<Thread>> {
         Ok(Vec::new())
     }
 

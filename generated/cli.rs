@@ -50,7 +50,7 @@ impl GeneratedCommand {
     pub fn parameters_json(&self) -> serde_json::Value {
         match self {
             Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone(), "provider_instance": args.provider_instance.clone()}),
-            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone()}),
+            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone(), "from": args.from.clone(), "to": args.to.clone(), "query": args.query.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListThreadsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
@@ -90,6 +90,15 @@ pub struct ListThreadsArgs {
     /// Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.
     #[arg(long)]
     pub provider_instance: Option<String>,
+    /// Case-insensitive substring match on the name or address of a message's sender.
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Case-insensitive substring match on the name or address of a message's recipient; for email this includes To, Cc and delivery-address headers.
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Case-insensitive substring match on the thread title/subject or any participant's name or address.
+    #[arg(long)]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
