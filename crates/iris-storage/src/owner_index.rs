@@ -642,6 +642,54 @@ mod tests {
         assert_eq!(error_code(&error), "invalid_forward_cursor");
     }
 
+    #[test]
+    fn lone_candidate_confirmation_requires_current_epoch_certificate_through_seam() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let root = temporary.path().join("owner-index");
+        let store = LocalFsOwnerIndexStore::new(&root);
+        let thread = Uuid::new_v4();
+        let primary = instance("primary");
+
+        store
+            .apply_acquisition(
+                &OwnerAcquisition::new(1)
+                    .with_observation(observation(thread, &primary))
+                    .complete()
+                    .with_certificate(certificate(1, &[&primary])),
+            )
+            .expect("epoch 1 acquisition resolves primary");
+
+        let view = AuthoritativeOwnerIndex::new(store.clone());
+        assert_eq!(
+            view.validate_owner(&thread, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("epoch-1 certificate validates at epoch 1")
+                .certificate_epoch,
+            1
+        );
+
+        store
+            .apply_acquisition(
+                &OwnerAcquisition::new(2)
+                    .with_observation(observation(thread, &primary))
+                    .complete(),
+            )
+            .expect("epoch 2 confirmation without a certificate");
+        let error = view
+            .validate_owner(&thread, Some(&OwnerBinding::new(&primary, 1)))
+            .expect_err("stale certificate is rejected at epoch 2");
+        assert_eq!(error_code(&error), "owner_coverage_insufficient");
+
+        store
+            .publish_certificate(&certificate(2, &[&primary]))
+            .expect("epoch 2 certificate resolves primary");
+        assert_eq!(
+            view.validate_owner(&thread, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("epoch-2 certificate validates")
+                .certificate_epoch,
+            2
+        );
+    }
+
     fn fs_err_write(path: &std::path::Path, bytes: &[u8]) {
         std::fs::write(path, bytes).expect("write corrupt state");
     }

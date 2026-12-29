@@ -632,8 +632,8 @@ impl OwnerIndex {
     /// binding to a retired instance yields the retired-instance error; any
     /// other stale binding yields the frozen cursor-binding rejection. A
     /// resolution whose certificate predates the record's coverage epoch is not
-    /// authoritative while a conflicting non-retired candidate exists, because
-    /// unique resolution requires a certificate for the record's own epoch.
+    /// authoritative regardless of the candidate set, because unique resolution
+    /// requires a certificate for the record's own epoch.
     pub fn validate_owner(
         &self,
         thread_id: &Uuid,
@@ -668,14 +668,7 @@ impl OwnerIndex {
             ));
         }
         if resolution.certificate_epoch < record.coverage_epoch {
-            let conflicting = record.candidates.iter().any(|candidate| {
-                !candidate.retired
-                    && (candidate.instance_id != resolution.instance_id
-                        || candidate.instance_incarnation != resolution.instance_incarnation)
-            });
-            if conflicting {
-                return Err(OwnerIndexError::CoverageInsufficient(thread_id.to_string()));
-            }
+            return Err(OwnerIndexError::CoverageInsufficient(thread_id.to_string()));
         }
         if let Some(binding) = binding
             && (binding.instance_id != resolution.instance_id
@@ -1228,6 +1221,56 @@ mod tests {
                 .expect("current-epoch certificate validates")
                 .certificate_epoch,
             3
+        );
+    }
+
+    #[test]
+    fn lone_candidate_confirmation_requires_current_epoch_certificate() {
+        let mut index = OwnerIndex::new();
+        let thread_id = Uuid::new_v4();
+        let primary = instance("primary");
+
+        index
+            .apply_observation(&candidate(thread_id, &primary), 1)
+            .expect("epoch 1 primary reports");
+        index.complete_acquisition(1).expect("complete epoch 1");
+        index
+            .apply_certificate(&closed_world(1, &[(&primary, 1)], &[(&primary, 1)]))
+            .expect("epoch 1 certificate resolves primary");
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("epoch-1 certificate validates at epoch 1")
+                .certificate_epoch,
+            1
+        );
+
+        index
+            .apply_observation(&candidate(thread_id, &primary), 2)
+            .expect("epoch 2 primary confirms");
+        index.complete_acquisition(2).expect("complete epoch 2");
+        assert_eq!(
+            index.record(&thread_id).expect("record").state,
+            OwnerRecordState::Resolved,
+            "a lone confirming candidate keeps the record resolved"
+        );
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect_err("a lone confirmation still needs a certificate at the record epoch")
+                .code(),
+            "owner_coverage_insufficient"
+        );
+
+        index
+            .apply_certificate(&closed_world(2, &[(&primary, 1)], &[(&primary, 1)]))
+            .expect("epoch 2 certificate resolves primary again");
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("current-epoch certificate validates")
+                .certificate_epoch,
+            2
         );
     }
 
