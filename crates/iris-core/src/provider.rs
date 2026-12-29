@@ -137,6 +137,24 @@ pub trait MessageProvider: Send + Sync {
         None
     }
 
+    /// Exhaustive thread snapshot for trusted owner-index acquisition.
+    ///
+    /// This is a server acquisition, not a display listing: it must observe
+    /// every thread on the configured instance and must not apply the
+    /// `list_threads` display or message-window caps. A bounded listing is
+    /// never a coverage certificate, so providers that cannot attest
+    /// completeness keep the default error and owner acquisition fails
+    /// closed with `owner_index_incomplete` instead of publishing a false
+    /// certificate.
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        Err(crate::IrisError::OwnerIndex(
+            crate::OwnerIndexError::Incomplete(format!(
+                "provider '{}' cannot attest exhaustive owner acquisition",
+                self.id()
+            )),
+        ))
+    }
+
     /// Shut down realtime infrastructure owned by this provider.
     ///
     /// Cancels any in-flight long poll, joins the poller task, and releases

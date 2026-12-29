@@ -1835,4 +1835,49 @@ mod forward_poll_matrix {
         assert_eq!(provider.counters.list_messages.load(Ordering::SeqCst), 0);
         assert_eq!(provider.counters.sends.load(Ordering::SeqCst), 0);
     }
+
+    #[tokio::test]
+    async fn stale_owner_incarnation_is_rejected_before_provider_io() {
+        let provider = PollSpyProvider::new(vec![fp_message(0)], true);
+        let bootstrap = fp_service(provider.clone(), fp_owners_ok())
+            .poll_messages(&fp_context_a(), &fp_thread_id().to_string(), None, None)
+            .await
+            .expect("bootstrap succeeds");
+        let calls_after_bootstrap = provider.counters.poll_messages.load(Ordering::SeqCst);
+
+        // The index still resolves the old incarnation while the configured
+        // instance has moved on: the stale authority must fail closed before
+        // any provider page read, for a continuation and for a bootstrap.
+        let stale_service = ForwardPollService::new(
+            vec![provider.clone()],
+            Some(fp_owners_ok()),
+            Some(fp_cipher()),
+            BTreeMap::from([(INSTANCE.to_owned(), 2)]),
+        );
+        let error = stale_service
+            .poll_messages(
+                &fp_context_a(),
+                &fp_thread_id().to_string(),
+                Some(&bootstrap.next_since),
+                None,
+            )
+            .await
+            .expect_err("stale incarnation is rejected");
+        assert!(matches!(
+            error,
+            ForwardPollError::Owner(OwnerIndexError::InstanceRetired(_))
+        ));
+        assert!(
+            stale_service
+                .poll_messages(&fp_context_a(), &fp_thread_id().to_string(), None, None)
+                .await
+                .is_err(),
+            "a bootstrap is also rejected until a fresh acquisition publishes"
+        );
+        assert_eq!(
+            provider.counters.poll_messages.load(Ordering::SeqCst),
+            calls_after_bootstrap,
+            "stale authority must be rejected without provider I/O"
+        );
+    }
 }

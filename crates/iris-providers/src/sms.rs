@@ -165,15 +165,9 @@ impl SmsProvider {
             &map_phone(address, &self.phone_mappings),
         )
     }
-}
 
-#[async_trait]
-impl MessageProvider for SmsProvider {
-    fn metadata(&self) -> &ProviderMetadata {
-        &METADATA
-    }
-
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+    /// Every thread this instance exposes, without display caps.
+    async fn all_threads(&self) -> Result<Vec<Thread>> {
         let mut by_phone = BTreeMap::<String, Thread>::new();
         for record in self.sms_records().await? {
             let thread = record.to_thread(self.self_number.as_deref(), &self.phone_mappings);
@@ -193,11 +187,34 @@ impl MessageProvider for SmsProvider {
 
         let mut threads: Vec<_> = by_phone.into_values().collect();
         threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
+        Ok(threads)
+    }
+}
+
+#[async_trait]
+impl MessageProvider for SmsProvider {
+    fn metadata(&self) -> &ProviderMetadata {
+        &METADATA
+    }
+
+    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+        let mut threads = self.all_threads().await?;
         threads.truncate(limit.unwrap_or(50) as usize);
         self.record(
             AuditAction::Normalize,
             None,
             json!({ "operation": "list_threads", "count": threads.len() }),
+        )
+        .await?;
+        Ok(threads)
+    }
+
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        let threads = self.all_threads().await?;
+        self.record(
+            AuditAction::Normalize,
+            None,
+            json!({ "operation": "owner_acquisition", "count": threads.len() }),
         )
         .await?;
         Ok(threads)

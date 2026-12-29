@@ -158,6 +158,24 @@ impl ForwardPollService {
         let resolution: OwnerResolution = owners
             .validate_owner(&thread_uuid, None)
             .map_err(ForwardPollError::Owner)?;
+        // The resolved owner must still be the configured instance and
+        // incarnation: an index published under an earlier configuration
+        // generation is stale authority and fails closed before any page read.
+        let configured_incarnation =
+            *self
+                .incarnations
+                .get(&resolution.instance_id)
+                .ok_or_else(|| {
+                    ForwardPollError::Owner(OwnerIndexError::Incomplete(format!(
+                        "resolved owner instance '{}' is not a configured instance",
+                        resolution.instance_id
+                    )))
+                })?;
+        if configured_incarnation != resolution.instance_incarnation {
+            return Err(ForwardPollError::Owner(OwnerIndexError::InstanceRetired(
+                resolution.instance_id.clone(),
+            )));
+        }
         let instance = ProviderInstanceId::new(resolution.instance_id.clone()).map_err(|_| {
             ForwardPollError::Owner(OwnerIndexError::Incomplete(
                 "resolved owner instance identity is invalid".to_owned(),

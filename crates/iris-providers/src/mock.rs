@@ -164,6 +164,26 @@ impl MockProvider {
         }
         Ok(())
     }
+
+    /// Every thread this mock instance exposes, without display caps.
+    fn all_threads(&self) -> Vec<Thread> {
+        self.fixture.as_ref().map_or_else(
+            || {
+                vec![Thread {
+                    id: Uuid::new_v4(),
+                    source: "mock".into(),
+                    provider_instance: None,
+                    source_id: "thread-1".into(),
+                    title: Some("Test Conversation".into()),
+                    participants: vec![],
+                    last_message_at: Utc::now(),
+                    unread_count: Some(0),
+                    metadata: serde_json::Value::Null,
+                }]
+            },
+            |fixture| fixture.threads.clone(),
+        )
+    }
 }
 
 #[async_trait]
@@ -183,23 +203,8 @@ impl MessageProvider for MockProvider {
     }
 
     async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
-        let threads = self.fixture.as_ref().map_or_else(
-            || {
-                vec![Thread {
-                    id: Uuid::new_v4(),
-                    source: "mock".into(),
-                    provider_instance: None,
-                    source_id: "thread-1".into(),
-                    title: Some("Test Conversation".into()),
-                    participants: vec![],
-                    last_message_at: Utc::now(),
-                    unread_count: Some(0),
-                    metadata: serde_json::Value::Null,
-                }]
-            },
-            |fixture| fixture.threads.clone(),
-        );
-        let threads: Vec<_> = threads
+        let threads: Vec<_> = self
+            .all_threads()
             .into_iter()
             .take(limit.unwrap_or(50) as usize)
             .collect();
@@ -207,6 +212,17 @@ impl MessageProvider for MockProvider {
             AuditAction::Normalize,
             None,
             json!({ "operation": "list_threads", "count": threads.len() }),
+        )
+        .await?;
+        Ok(threads)
+    }
+
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        let threads = self.all_threads();
+        self.record(
+            AuditAction::Normalize,
+            None,
+            json!({ "operation": "owner_acquisition", "count": threads.len() }),
         )
         .await?;
         Ok(threads)

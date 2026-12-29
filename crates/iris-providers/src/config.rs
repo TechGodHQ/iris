@@ -741,7 +741,20 @@ impl MessageProvider for InstanceProvider {
     }
 
     fn forward_polling(&self) -> Option<&dyn iris_core::ForwardPolling> {
-        self.inner.forward_polling()
+        self.inner
+            .forward_polling()
+            .map(|_| self as &dyn iris_core::ForwardPolling)
+    }
+
+    async fn acquisition_threads(&self) -> IrisResult<Vec<Thread>> {
+        let mut threads = self.inner.acquisition_threads().await?;
+        for thread in &mut threads {
+            thread.provider_instance = Some(self.id.clone());
+            for contact in &mut thread.participants {
+                contact.provider_instance = Some(self.id.clone());
+            }
+        }
+        Ok(threads)
     }
 
     async fn list_threads(&self, limit: Option<u32>) -> IrisResult<Vec<Thread>> {
@@ -790,6 +803,46 @@ impl MessageProvider for InstanceProvider {
 
     async fn shutdown_realtime(&self) -> IrisResult<()> {
         self.inner.shutdown_realtime().await
+    }
+}
+
+/// Decorate forward-poll thread snapshots with the configured instance
+/// identity, exactly as `list_threads` does, so a consumer polling an exact
+/// instance can tell which instance produced the snapshot.
+#[async_trait]
+impl iris_core::ForwardPolling for InstanceProvider {
+    async fn poll_messages(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> IrisResult<iris_core::ForwardPollPage<iris_core::Message>> {
+        let polling = self.inner.forward_polling().ok_or_else(|| {
+            iris_core::IrisError::ForwardPollUnsupported {
+                provider: self.id.clone(),
+            }
+        })?;
+        polling.poll_messages(thread_id, since, limit).await
+    }
+
+    async fn poll_threads(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> IrisResult<iris_core::ForwardPollPage<Thread>> {
+        let polling = self.inner.forward_polling().ok_or_else(|| {
+            iris_core::IrisError::ForwardPollUnsupported {
+                provider: self.id.clone(),
+            }
+        })?;
+        let mut page = polling.poll_threads(since, limit).await?;
+        for thread in &mut page.items {
+            thread.provider_instance = Some(self.id.clone());
+            for contact in &mut thread.participants {
+                contact.provider_instance = Some(self.id.clone());
+            }
+        }
+        Ok(page)
     }
 }
 
@@ -1366,5 +1419,37 @@ self_number = "+1 575 555 0199"
             providers_from_config(&config, &test_store(), &test_audit()).expect("registry builds");
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id(), "sms");
+    }
+
+    #[tokio::test]
+    async fn instance_provider_decorates_forward_poll_threads() {
+        let inner: Arc<dyn MessageProvider> =
+            Arc::new(MockProvider::new().with_fixture("mock-source", "mock-source"));
+        let provider = InstanceProvider {
+            id: "mock-instance".to_owned(),
+            inner,
+        };
+        let polling = provider
+            .forward_polling()
+            .expect("fixture-backed mock supports polling");
+        let page = polling
+            .poll_threads(Some("v1:none"), 10)
+            .await
+            .expect("poll succeeds");
+        assert!(!page.items.is_empty(), "fixture exposes thread snapshots");
+        for thread in page.items {
+            assert_eq!(
+                thread.provider_instance.as_deref(),
+                Some("mock-instance"),
+                "poll_threads must carry the configured instance identity"
+            );
+            for contact in thread.participants {
+                assert_eq!(
+                    contact.provider_instance.as_deref(),
+                    Some("mock-instance"),
+                    "participants must carry the configured instance identity"
+                );
+            }
+        }
     }
 }

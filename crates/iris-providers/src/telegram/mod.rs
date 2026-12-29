@@ -429,19 +429,9 @@ impl TelegramProvider {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl MessageProvider for TelegramProvider {
-    fn metadata(&self) -> &ProviderMetadata {
-        &METADATA
-    }
-
-    fn realtime_status(&self) -> iris_core::RealtimeStatus {
-        self.existing_realtime_status()
-    }
-
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+    /// Every thread this instance exposes, without display caps.
+    fn all_threads(&self) -> Result<Vec<Thread>> {
         let mut by_chat = BTreeMap::<i64, Thread>::new();
         for thread in self.realtime_hub()?.snapshot_threads(self.clone()) {
             let chat_id = thread.source_id.parse::<i64>().map_err(|_| {
@@ -461,11 +451,38 @@ impl MessageProvider for TelegramProvider {
 
         let mut threads: Vec<_> = by_chat.into_values().collect();
         threads.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
+        Ok(threads)
+    }
+}
+
+#[async_trait]
+impl MessageProvider for TelegramProvider {
+    fn metadata(&self) -> &ProviderMetadata {
+        &METADATA
+    }
+
+    fn realtime_status(&self) -> iris_core::RealtimeStatus {
+        self.existing_realtime_status()
+    }
+
+    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+        let mut threads = self.all_threads()?;
         threads.truncate(limit.unwrap_or(50) as usize);
         self.record(
             AuditAction::Normalize,
             None,
             json!({ "operation": "list_threads", "count": threads.len() }),
+        )
+        .await?;
+        Ok(threads)
+    }
+
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        let threads = self.all_threads()?;
+        self.record(
+            AuditAction::Normalize,
+            None,
+            json!({ "operation": "owner_acquisition", "count": threads.len() }),
         )
         .await?;
         Ok(threads)

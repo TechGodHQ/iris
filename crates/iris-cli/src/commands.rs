@@ -288,7 +288,11 @@ async fn acquire_owner_index(
             )
         })?;
         enabled.push(OwnerInstanceRef::new(provider.id(), incarnation));
-        let threads = provider.list_threads(None).await.map_err(|error| {
+        // A bounded display listing is never a coverage certificate: only an
+        // exhaustive acquisition may back the closed-world certificate, and
+        // providers that cannot attest completeness fail the whole
+        // acquisition closed with `owner_index_incomplete`.
+        let threads = provider.acquisition_threads().await.map_err(|error| {
             anyhow::anyhow!("owner acquisition for '{}' failed: {error}", provider.id())
         })?;
         for thread in threads {
