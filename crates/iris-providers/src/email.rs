@@ -212,6 +212,20 @@ impl EmailProvider {
         result
     }
 
+    /// Continued forward poll for one exact thread (`poll_messages`).
+    ///
+    /// Design ruling, recorded against the frozen `add-forward-poll-cursors`
+    /// contract (design.md §Bootstrap, progression, and ordering): a
+    /// "candidate change" is a change visible to this operation's change
+    /// stream, i.e. a normalized message that matches the requested exact
+    /// thread. Non-matching source messages are not candidates for this
+    /// operation and are not counted against the `limit + 1` acquisition
+    /// bound. Bounding the scan by source messages instead would strand a
+    /// quiet thread behind unrelated mailbox traffic while the contract
+    /// forbids advancing a checkpoint to a scanned-but-unemitted position, so
+    /// a poll can only make progress by scanning until it finds its own next
+    /// candidates. The scan therefore stops after `limit + 1` thread-matching
+    /// candidates, and a zero-match poll returns the exact supplied cursor.
     fn poll_messages_from_session<T: Read + Write>(
         &self,
         session: &mut imap::Session<T>,
@@ -3502,6 +3516,101 @@ mod tests {
             !commands.contains("BODY.PEEK[]"),
             "reader poll never acquires a whole message: {commands}"
         );
+    }
+
+    #[test]
+    fn forward_message_poll_zero_match_retains_the_exact_cursor() {
+        // Design ruling (see `poll_messages_from_session`): candidate changes
+        // are the messages visible to this operation's stream, i.e. thread
+        // matches. A quiet thread behind unrelated traffic performs the header
+        // scan and emits nothing, retaining the exact supplied cursor; the
+        // same cursor later picks up the next matching message (no skip).
+        let noise = |id: &str| -> Vec<u8> {
+            format!(
+                "Message-ID: <{id}@example.com>\r\nSubject: unrelated\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 13:00:00 +0000\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let quiet = b"Message-ID: <quiet-thread@example.com>\r\nSubject: quiet\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 14:00:00 +0000\r\n\r\n";
+        let quiet_thread_id = parse_email(quiet).to_thread().id.to_string();
+        assert_ne!(
+            quiet_thread_id,
+            parse_email(&noise("n13")).to_thread().id.to_string(),
+            "fixture must use a distinct thread"
+        );
+        let position = EmailProvider::forward_position(Some(42), 12);
+        let provider = EmailProvider::new(
+            EmailProviderConfig {
+                imap_host: "imap.example.com".into(),
+                smtp_host: "smtp.example.com".into(),
+                username: "user".into(),
+                password: "pass".into(),
+                from: "sender@example.com".into(),
+                page_size: 2,
+                ..EmailProviderConfig::default()
+            },
+            test_store(),
+        )
+        .expect("provider builds");
+
+        // First poll: four unrelated messages after the cursor, no match.
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14 15 16\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", &noise("n13"));
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", &noise("n14"));
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 15, "BODY[HEADER]", &noise("n15"));
+        fetch_literal(&mut script, 2, 16, "BODY[HEADER]", &noise("n16"));
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &quiet_thread_id, Some(&position), 2)
+            .expect("zero-match poll succeeds");
+        assert!(messages.is_empty(), "no thread match is emitted");
+        assert_eq!(
+            next, position,
+            "a zero-match poll returns the exact supplied cursor"
+        );
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 13,14 BODY.PEEK[HEADER]")
+                && commands.contains("UID FETCH 15,16 BODY.PEEK[HEADER]"),
+            "the quiet thread scans the unmatched headers: {commands}"
+        );
+        assert!(
+            !commands.contains("BODYSTRUCTURE")
+                && !commands.contains("BODY.PEEK[1]")
+                && !commands.contains("BODY.PEEK[]"),
+            "a zero-match poll acquires no body content: {commands}"
+        );
+
+        // Second poll with the same cursor: the thread's next message appears
+        // after the same unrelated traffic and is emitted with a new position.
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14 15 16 17\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", &noise("n13"));
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", &noise("n14"));
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 15, "BODY[HEADER]", &noise("n15"));
+        fetch_literal(&mut script, 2, 16, "BODY[HEADER]", &noise("n16"));
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 17, "BODY[HEADER]", quiet);
+        script.extend_from_slice(b"a6 OK FETCH completed\r\n");
+        fetch_bodystructure(
+            &mut script,
+            1,
+            17,
+            r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 24 1 NIL NIL NIL NIL)"#,
+        );
+        script.extend_from_slice(b"a7 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 17, "BODY[1]", b"quiet thread body");
+        script.extend_from_slice(b"a8 OK FETCH completed\r\n");
+        let (mut session, _written) = scripted_session(script);
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &quiet_thread_id, Some(&position), 2)
+            .expect("later matching poll succeeds");
+        assert_eq!(messages.len(), 1, "the next matching message is emitted");
+        assert_eq!(messages[0].body, "quiet thread body");
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 17, "the checkpoint advances to the match");
     }
 
     #[test]
