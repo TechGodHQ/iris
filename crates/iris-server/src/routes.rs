@@ -969,6 +969,7 @@ fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<Err
         | IrisError::Transport(_)
         | IrisError::Serialization(_) => StatusCode::BAD_GATEWAY,
         IrisError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        IrisError::OwnerIndex(_) => StatusCode::CONFLICT,
     };
     (
         status,

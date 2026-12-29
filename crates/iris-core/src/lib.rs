@@ -12,6 +12,7 @@ pub mod ingest;
 pub mod launcher;
 pub mod model;
 pub mod outbound;
+pub mod owner_index;
 pub mod provider;
 pub mod realtime;
 pub mod retained;
@@ -43,6 +44,11 @@ pub use launcher::{
 };
 pub use model::{Attachment, Contact, Message, MessageKind, Thread};
 pub use outbound::{OutboundAttachment, OutboundMessage, ResolvedAttachment};
+pub use owner_index::{
+    OWNER_INDEX_SCHEMA_VERSION, OwnerBinding, OwnerCandidate, OwnerCoverageCertificate, OwnerIndex,
+    OwnerIndexError, OwnerInstanceRef, OwnerProvenance, OwnerRecord, OwnerRecordState,
+    OwnerResolution, TrustedOwnerObservation,
+};
 pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata};
 pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
