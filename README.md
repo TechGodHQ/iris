@@ -48,6 +48,22 @@ It reads the same configuration and storage variables as the CLI
 (`IRIS_CONFIG`, `IRIS_ENABLED_PROVIDERS`, `IRIS_ATTACHMENT_DIR`,
 `IRIS_AUDIT_DIR`, `IRIS_INGEST_DIR`).
 
+`iris serve` also serves the same generated tools over MCP Streamable HTTP at
+`POST /mcp` on the REST listener. The mount sits behind the same
+`IRIS_API_TOKEN` bearer check as the rest of the HTTP API and rejects requests
+that present an `Origin` header. Clients send `MCP-Protocol-Version: 2026-07-28`,
+`Mcp-Method`, and (for `tools/call`) `Mcp-Name`:
+
+```bash
+curl -X POST http://127.0.0.1:9876/mcp \
+  -H 'Authorization: Bearer <token>' \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: tools/list' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
 ## TypeScript client
 
 Iris also ships a generated, zero-runtime-dependency TypeScript fetch client
@@ -84,6 +100,15 @@ tokens without early exit and does not encode assumptions about any particular
 network product. Without a token, `iris serve` emits a conspicuous warning and
 refuses public or wildcard bind addresses; it allows only numeric loopback,
 private, carrier-grade-NAT, or IPv6 unique-local addresses.
+
+Browser clients served from a different origin need an explicit allowlist. Set
+`IRIS_CORS_ALLOWED_ORIGINS` to a comma-separated list of exact origins, for
+example `https://app.example.com,https://admin.example.com`. When it is unset,
+Iris emits no CORS headers and behaves exactly as before. When set, only those
+origins are echoed (no wildcard, no credentials mode), methods are limited to
+`GET`, `POST` and `OPTIONS`, and `OPTIONS` preflight is answered without a
+bearer token so browser clients can call the API and its `GET /v1/events`
+stream cross-origin.
 
 ```bash
 curl -H "Authorization: Bearer ${IRIS_API_TOKEN}" http://127.0.0.1:9876/providers
@@ -242,6 +267,14 @@ message`. When `thread_id` names an existing email thread, Iris replies as
 before (`Re: ...`) and ignores `subject`. Other providers ignore `subject`
 because they have no subject concept.
 
+Supply the optional `html` body field to send an HTML alternative alongside
+the plain-text `body`. The email provider then sends `multipart/alternative`
+with the plain-text part first and the HTML part second; when attachments are
+present, that alternative is nested as the first part of the outer
+`multipart/mixed`. Omit `html` or send an empty value to keep the text-only
+shape. Providers without an HTML body concept ignore `html`, and it is not
+persisted in the returned message or the send audit.
+
 For the history and send-receipt boundary that applies to the current provider
 implementations, see [Message history and send receipts](#message-history-and-send-receipts).
 
@@ -329,6 +362,57 @@ future-only stream. Retention is not durable history and does not promise
 exactly-once delivery across expiry, restart, or a consumer losing its saved
 checkpoint. No event accepted while nobody is subscribed is promised as a
 replayable event.
+
+When the server has a configured ingest store, an unfiltered aggregate
+subscription also carries committed-ingest records written by any process that
+shares the durable store (HTTP, CLI or MCP). Such a subscription first receives
+a control record:
+
+```text
+event: control
+data: {"kind":"ready","registration_generation":N}
+```
+
+`registration_generation` is the durable commit generation observed while the
+live registration became active. The consumer then opens a `/v2` snapshot whose
+generation is at least `N`, drains buffered and later records, and deduplicates
+overlap by stable message ID. Committed-ingest history is the recovery
+authority; the broker remains bounded process memory. If the 256-record live
+handoff queue is exhausted before the consumer completes its snapshot, the
+server emits a terminal control record
+`{"kind":"inbox_live_buffer_overflow"}` before closing that subscription. A
+consumer that observes it, a stream close before snapshot reconciliation, or a
+snapshot-token expiry must repeat the subscribe-then-snapshot protocol from a
+new durable snapshot; it must not continue future-only. Durable commits are
+written by CLI/MCP writers too, so the HTTP ingest handler is never the sole
+publication path.
+
+Durable ingest state is installation-scoped. Every accepted batch must name a
+declared `source`/`installation_id` pair, and the operator must register each
+pair with an opaque registration ID:
+
+```toml
+[ingest]
+sources = ["herdr"]
+
+[ingest.secrets]
+herdr = { env = "IRIS_INGEST_HERDR_SECRET" }
+
+[[ingest.scopes]]
+source = "herdr"
+installation_id = "codefold-hermes"
+registration_id = "reg-codefold-hermes"
+
+[[ingest.legacy]]
+source = "herdr"
+installation_id = "codefold-hermes"
+```
+
+A missing or undeclared scope, a registration ID reused by a different scope,
+and an ambiguous legacy mapping are startup/ingest errors; Iris never infers an
+installation ID. The `[[ingest.legacy]]` entry is used only once, to migrate a
+pre-v1 source-scoped `ingest-state.json` in place; unmapped legacy state is
+rejected without being exposed or rewritten.
 
 ## Architecture
 

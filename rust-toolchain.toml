@@ -1,0 +1,8 @@
+# Single source of truth for the Rust toolchain used by this repository.
+# Both the Dockerfile builder stage and every CI Rust step read this file, so
+# the compiler version is declared exactly once and cannot drift silently.
+# Moving this pin is its own reviewed change: run the whole strict gate
+# (format, clippy, test, codegen check) at the new version before moving it.
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]

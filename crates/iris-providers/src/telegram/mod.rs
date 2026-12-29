@@ -247,11 +247,11 @@ impl TelegramProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text(method, error)))?;
         let envelope: TelegramResponse<TelegramMessage> = response
             .json()
             .await
-            .map_err(|error| IrisError::Serialization(error.to_string()))?;
+            .map_err(|error| IrisError::Serialization(Self::reqwest_error_text(method, error)))?;
         Ok(envelope.into_result()?.to_message())
     }
 
@@ -285,6 +285,26 @@ impl TelegramProvider {
         format!("{}/file/bot{}/{}", self.base_url, self.bot_token, file_path)
     }
 
+    /// Describe a `reqwest` failure without the request URL.
+    ///
+    /// The Bot API carries the bot token in the request path, so a `reqwest`
+    /// error's Display (which includes the URL) would leak the token to
+    /// callers and logs. [`reqwest::Error::without_url`] removes it; the
+    /// source chain is appended because `reqwest`'s own Display omits the
+    /// underlying cause. `operation` names the failed Bot API method (or
+    /// `file download`) so the error still says what failed.
+    fn reqwest_error_text(operation: &str, error: reqwest::Error) -> String {
+        let error = error.without_url();
+        let mut text = format!("telegram {operation} failed: {error}");
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        text
+    }
+
     /// Download a file from Telegram and store it via the attachment store.
     ///
     /// Two-step process per the Telegram Bot API docs:
@@ -305,17 +325,16 @@ impl TelegramProvider {
             .query(&[("file_id", file_id)])
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text("getFile", error)))?;
         if !response.status().is_success() {
             return Err(IrisError::Transport(format!(
                 "telegram getFile returned HTTP {}",
                 response.status()
             )));
         }
-        let envelope: TelegramResponse<TelegramFile> = response
-            .json()
-            .await
-            .map_err(|error| IrisError::Serialization(error.to_string()))?;
+        let envelope: TelegramResponse<TelegramFile> = response.json().await.map_err(|error| {
+            IrisError::Serialization(Self::reqwest_error_text("getFile", error))
+        })?;
         let file = envelope.into_result()?;
 
         // Step 2: download bytes
@@ -324,7 +343,9 @@ impl TelegramProvider {
             .get(self.file_download_url(&file.file_path))
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| {
+                IrisError::Transport(Self::reqwest_error_text("file download", error))
+            })?;
         if !response.status().is_success() {
             return Err(IrisError::Transport(format!(
                 "telegram file download returned HTTP {} for path {}",
@@ -332,10 +353,9 @@ impl TelegramProvider {
                 file.file_path
             )));
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let bytes = response.bytes().await.map_err(|error| {
+            IrisError::Transport(Self::reqwest_error_text("file download", error))
+        })?;
 
         let size = bytes.len() as u64;
         let reference = self
@@ -519,11 +539,13 @@ impl MessageProvider for TelegramProvider {
                 .json(&json!({ "chat_id": chat_id, "text": message.body }))
                 .send()
                 .await
-                .map_err(|error| IrisError::Transport(error.to_string()))?;
-            let envelope: TelegramResponse<TelegramMessage> = response
-                .json()
-                .await
-                .map_err(|error| IrisError::Serialization(error.to_string()))?;
+                .map_err(|error| {
+                    IrisError::Transport(Self::reqwest_error_text("sendMessage", error))
+                })?;
+            let envelope: TelegramResponse<TelegramMessage> =
+                response.json().await.map_err(|error| {
+                    IrisError::Serialization(Self::reqwest_error_text("sendMessage", error))
+                })?;
             let sent = envelope.into_result()?.to_message();
             self.record(
                 AuditAction::Send,
@@ -1665,6 +1687,7 @@ mod tests {
                 &OutboundMessage {
                     body: "see this diagram".to_owned(),
                     subject: None,
+                    html: None,
                     attachments: vec![OutboundAttachment::Bytes {
                         mime_type: "image/png".to_owned(),
                         filename: Some("diagram.png".to_owned()),
@@ -1723,6 +1746,7 @@ mod tests {
                     &OutboundMessage {
                         body: "file".to_owned(),
                         subject: None,
+                        html: None,
                         attachments: vec![OutboundAttachment::Bytes {
                             mime_type: mime.to_owned(),
                             filename: Some("file.bin".to_owned()),
@@ -1789,6 +1813,7 @@ mod tests {
         let message = OutboundMessage {
             body: "two files".to_owned(),
             subject: None,
+            html: None,
             attachments: vec![
                 OutboundAttachment::Bytes {
                     mime_type: "image/png".to_owned(),
@@ -1869,6 +1894,7 @@ mod tests {
         let message = OutboundMessage {
             body: "attempt".to_owned(),
             subject: None,
+            html: None,
             attachments: vec![
                 OutboundAttachment::Bytes {
                     mime_type: "image/png".to_owned(),
@@ -1956,6 +1982,7 @@ mod tests {
         let message = OutboundMessage {
             body: "forward this".to_owned(),
             subject: None,
+            html: None,
             attachments: vec![OutboundAttachment::Stored(Uuid::new_v4())],
         };
         // UUID thread id would force resolve_chat_id into getUpdates —
@@ -2001,6 +2028,7 @@ mod tests {
         let message = OutboundMessage {
             body: "attempt".to_owned(),
             subject: None,
+            html: None,
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "image/png".to_owned(),
                 filename: Some("first.png".to_owned()),
@@ -2042,6 +2070,7 @@ mod tests {
         let message = OutboundMessage {
             body: "audit me".to_owned(),
             subject: None,
+            html: None,
             attachments: vec![OutboundAttachment::Bytes {
                 mime_type: "image/png".to_owned(),
                 filename: Some("a.png".to_owned()),
@@ -2071,5 +2100,101 @@ mod tests {
             "no base64 of [7,7,7] in audit"
         );
         assert!(!metadata_text.contains("base64"));
+    }
+
+    /// A made-up token whose shape matches a Telegram bot token (`digits:secret`).
+    /// The value is synthetic and must never appear in error text.
+    const TEST_BOT_TOKEN: &str = "424242424:AAFakeIrisRedactionToken0000000000000"; // gitleaks:allow
+
+    /// An address that refuses connections: bind an ephemeral port, then close
+    /// the listener so nothing accepts on it.
+    fn refused_base_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let address = listener.local_addr().expect("ephemeral address");
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn refused_send_message_error_names_operation_and_cause_without_the_token() {
+        let provider =
+            TelegramProvider::with_base_url(TEST_BOT_TOKEN, refused_base_url(), test_store())
+                .expect("provider builds");
+        let message = OutboundMessage {
+            body: "hello".to_owned(),
+            subject: None,
+            html: None,
+            attachments: Vec::new(),
+        };
+
+        let error = provider
+            .send_message("42", &message)
+            .await
+            .expect_err("a refused connection must fail the send");
+        let text = error.to_string();
+
+        assert!(
+            !text.contains(TEST_BOT_TOKEN),
+            "the bot token must not appear in the error text: {text}"
+        );
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "the request URL must not appear in the error text: {text}"
+        );
+        assert!(
+            text.contains("sendMessage"),
+            "the failed operation must stay named: {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("connection refused"),
+            "the transport cause must stay visible: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_send_message_response_names_operation_without_the_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{TEST_BOT_TOKEN}/sendMessage")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{"))
+            .mount(&server)
+            .await;
+
+        let provider = TelegramProvider::with_base_url(TEST_BOT_TOKEN, server.uri(), test_store())
+            .expect("provider builds");
+        let message = OutboundMessage {
+            body: "hello".to_owned(),
+            subject: None,
+            html: None,
+            attachments: Vec::new(),
+        };
+
+        let error = provider
+            .send_message("42", &message)
+            .await
+            .expect_err("an undecodable response must fail the send");
+        let IrisError::Serialization(text) = &error else {
+            panic!("expected a serialization error, got: {error}");
+        };
+
+        assert!(
+            !text.contains(TEST_BOT_TOKEN),
+            "the bot token must not appear in the error text: {text}"
+        );
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "the request URL must not appear in the error text: {text}"
+        );
+        assert!(
+            text.contains("sendMessage"),
+            "the failed operation must stay named: {text}"
+        );
+        assert!(
+            text.contains("decoding response body"),
+            "the decoding cause must stay visible: {text}"
+        );
     }
 }

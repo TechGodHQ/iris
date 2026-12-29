@@ -47,8 +47,9 @@ async fn main() -> anyhow::Result<()> {
             path.to_string_lossy().into_owned()
         });
         let ingest_secrets = config.resolved_ingest_secrets();
+        let registry = config.resolved_ingest_scopes()?;
         server.with_ingest(
-            Arc::new(iris_storage::LocalFsIngestStore::new(ingest_dir)),
+            Arc::new(iris_storage::LocalFsIngestStore::new(ingest_dir, registry)),
             config.ingest.sources,
             ingest_secrets.into_keys(),
         )

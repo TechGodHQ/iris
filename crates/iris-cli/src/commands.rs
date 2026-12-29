@@ -2,12 +2,14 @@
 
 use clap::Args;
 use iris_core::{
-    AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, MessageProvider,
-    OutboundAttachment, OutboundMessage,
+    AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, IrisError, MessageProvider,
+    OutboundAttachment, OutboundMessage, RetainedError,
 };
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
 };
+use iris_providers::live::LiveQueryService;
+use iris_providers::retained::{RetainedQueryService, retained_error_json};
 
 use crate::generated;
 
@@ -48,6 +50,15 @@ fn get_providers_from_path(
 
 /// Execute a generated API operation command.
 pub async fn execute_generated(command: generated::GeneratedCommand) -> anyhow::Result<()> {
+    // `describe` never reaches a provider or the runtime: the generated
+    // helper prints the compiled-in contract and returns the process exit
+    // code (0 on success, 2 for an unknown operation name).
+    if let Some(exit_code) = command.describe() {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     match command {
         // `include_cursor` is intentionally CLI-only and therefore omitted by
         // `parameters_json()`. Keep the typed generated argument here so the
@@ -67,6 +78,9 @@ async fn execute_generated_operation(
         "list_messages" => list_messages(serde_json::from_value(parameters)?).await,
         "list_threads" => list_threads(serde_json::from_value(parameters)?).await,
         "list_contacts" => list_contacts(serde_json::from_value(parameters)?).await,
+        "list_messages_v2" => list_messages_v2(serde_json::from_value(parameters)?).await,
+        "list_threads_v2" => list_threads_v2(serde_json::from_value(parameters)?).await,
+        "list_contacts_v2" => list_contacts_v2(serde_json::from_value(parameters)?).await,
         "send_message" => send_message(serde_json::from_value(parameters)?).await,
         "audit_query" => audit_query(serde_json::from_value(parameters)?).await,
         "ingest_batch" => ingest_batch(serde_json::from_value(parameters)?).await,
@@ -109,11 +123,13 @@ type IngestConfiguration = (
     std::collections::BTreeMap<String, String>,
 );
 
-fn ingest_configuration(config: &IrisConfig) -> IngestConfiguration {
+fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfiguration> {
     let sources = config.ingest.sources.clone();
+    let secrets = config.resolved_ingest_secrets();
     if sources.is_empty() {
-        return (None, sources, config.resolved_ingest_secrets());
+        return Ok((None, sources, secrets));
     }
+    let registry = config.resolved_ingest_scopes()?;
     let ingest_dir = std::env::var("IRIS_INGEST_DIR").unwrap_or_else(|_| {
         let mut path =
             dirs::data_local_dir().unwrap_or_else(|| std::path::PathBuf::from("./.iris"));
@@ -121,23 +137,25 @@ fn ingest_configuration(config: &IrisConfig) -> IngestConfiguration {
         path.push("ingest");
         path.to_string_lossy().into_owned()
     });
-    (
+    Ok((
         Some(std::sync::Arc::new(iris_storage::LocalFsIngestStore::new(
-            ingest_dir,
+            ingest_dir, registry,
         ))),
         sources,
-        config.resolved_ingest_secrets(),
-    )
+        secrets,
+    ))
 }
 
 async fn list_threads(args: generated::ListThreadsArgs) -> anyhow::Result<()> {
-    let mut threads = Vec::new();
-    for provider in get_providers(&attachment_store())? {
-        threads.extend(provider.list_threads(args.limit).await?);
-    }
-    if let Some(limit) = args.limit {
-        threads.truncate(limit as usize);
-    }
+    let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let threads = service
+        .list_threads(
+            args.limit,
+            args.cursor.as_deref(),
+            args.provider_instance.as_deref(),
+            None,
+        )
+        .await?;
     print_json(&threads)
 }
 
@@ -148,29 +166,70 @@ async fn list_messages(args: generated::ListMessagesArgs) -> anyhow::Result<()> 
         .map(chrono::DateTime::parse_from_rfc3339)
         .transpose()?
         .map(|timestamp| timestamp.with_timezone(&chrono::Utc));
-    let mut messages = Vec::new();
-    for provider in get_providers(&attachment_store())? {
-        messages.extend(
-            provider
-                .list_messages(&args.thread_id, before, args.limit)
-                .await?,
-        );
-    }
-    if let Some(limit) = args.limit {
-        messages.truncate(limit as usize);
-    }
+    let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let messages = service
+        .list_messages(
+            &args.thread_id,
+            before,
+            args.limit,
+            args.provider_instance.as_deref(),
+            None,
+        )
+        .await?;
     print_json(&messages)
 }
 
 async fn list_contacts(args: generated::ListContactsArgs) -> anyhow::Result<()> {
-    let mut contacts = Vec::new();
-    for provider in get_providers(&attachment_store())? {
-        contacts.extend(provider.list_contacts(args.limit).await?);
-    }
-    if let Some(limit) = args.limit {
-        contacts.truncate(limit as usize);
-    }
+    let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let contacts = service
+        .list_contacts(args.limit, args.cursor.as_deref())
+        .await?;
     print_json(&contacts)
+}
+
+fn retained_service() -> anyhow::Result<RetainedQueryService> {
+    let config = load_default_config()?;
+    let (store, _, _) = ingest_configuration(&config)?;
+    let Some(store) = store else {
+        return Err(
+            iris_core::IrisError::Retained(RetainedError::StoreUnavailable(
+                "ingest service is not configured".to_owned(),
+            ))
+            .into(),
+        );
+    };
+    Ok(RetainedQueryService::new(store))
+}
+
+async fn list_messages_v2(args: generated::ListMessagesV2Args) -> anyhow::Result<()> {
+    let service = retained_service()?;
+    match service
+        .list_messages(&args.thread_id, args.limit, args.cursor)
+        .await
+    {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(retained_cli_error(&error)),
+    }
+}
+
+async fn list_threads_v2(args: generated::ListThreadsV2Args) -> anyhow::Result<()> {
+    let service = retained_service()?;
+    match service.list_threads(args.limit, args.cursor).await {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(retained_cli_error(&error)),
+    }
+}
+
+async fn list_contacts_v2(args: generated::ListContactsV2Args) -> anyhow::Result<()> {
+    let service = retained_service()?;
+    match service.list_contacts(args.limit, args.cursor).await {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(retained_cli_error(&error)),
+    }
+}
+
+fn retained_cli_error(error: &IrisError) -> anyhow::Error {
+    anyhow::anyhow!(retained_error_json(error).to_string())
 }
 
 async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
@@ -179,6 +238,7 @@ async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     let outbound = OutboundMessage {
         body: args.body.clone(),
         subject: args.subject.clone(),
+        html: args.html.clone(),
         attachments,
     };
     let matching_providers: Vec<_> = args.provider.as_deref().map_or_else(
@@ -253,7 +313,7 @@ async fn audit_query(args: generated::AuditQueryArgs) -> anyhow::Result<()> {
 
 async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     let config = load_default_config()?;
-    let (store, sources, secrets) = ingest_configuration(&config);
+    let (store, sources, secrets) = ingest_configuration(&config)?;
     let Some(store) = store else {
         anyhow::bail!("ingest service is not configured");
     };
@@ -267,6 +327,7 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     if !secrets.contains_key(&batch.source) {
         anyhow::bail!("ingest source secret is not configured: {}", batch.source);
     }
+    store.scope_registration(&batch.scope())?;
     let outcome = match store.apply_batch(batch).await? {
         IngestOutcome::Applied { committed_at } => {
             serde_json::json!({"outcome": "applied", "committed_at": committed_at})
@@ -276,6 +337,15 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
         }
         IngestOutcome::ReplayConflict => {
             anyhow::bail!("replay key conflicts with an existing batch")
+        }
+        IngestOutcome::AlreadyPresent => {
+            serde_json::json!({"outcome": "already_present"})
+        }
+        IngestOutcome::ArchivedThread => {
+            anyhow::bail!("batch would change an archived thread")
+        }
+        IngestOutcome::MessageConflict => {
+            anyhow::bail!("message identity conflicts with an existing stored payload")
         }
     };
     println!("{}", serde_json::to_string(&outcome)?);
@@ -339,6 +409,21 @@ pub fn list_providers() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Read and validate the exact-origin browser allowlist for `iris serve`.
+///
+/// Unset means no CORS layer (today's behavior). A set value is a
+/// comma-separated list of exact origins; `*`, invalid header values and
+/// non-unicode values are startup errors rather than silent fallbacks.
+fn cors_allowed_origins_from_env() -> anyhow::Result<Vec<axum::http::HeaderValue>> {
+    match std::env::var("IRIS_CORS_ALLOWED_ORIGINS") {
+        Ok(raw) => iris_server::parse_allowed_origins(&raw).map_err(anyhow::Error::msg),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(error) => Err(anyhow::anyhow!(
+            "IRIS_CORS_ALLOWED_ORIGINS is not valid unicode: {error}"
+        )),
+    }
+}
+
 /// Reject public listening addresses when no HTTP bearer token is configured.
 ///
 /// This intentionally names no overlay network: loopback, RFC1918, carrier-grade
@@ -370,6 +455,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let api_token = std::env::var("IRIS_API_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty());
+    let cors_allowed_origins = cors_allowed_origins_from_env()?;
     validate_unauthenticated_bind(&args.addr, api_token.is_some())?;
     if api_token.is_none() {
         tracing::warn!(
@@ -387,8 +473,8 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         None => load_default_config()?,
     };
-    let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config);
-    let app = iris_server::create_app_with_ingest_sse_and_api_token(
+    let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config)?;
+    let app = iris_server::create_app_with_ingest_sse_api_token_and_cors(
         providers.clone(),
         store,
         audit,
@@ -397,6 +483,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         ingest_secrets,
         iris_server::sse::SseSettings::default(),
         api_token,
+        cors_allowed_origins,
     );
 
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;
@@ -531,6 +618,8 @@ mod tests {
             "see attachments",
             "--subject",
             "Nightly fleet digest failed",
+            "--html",
+            "<p>Nightly fleet digest failed</p>",
             "--attach",
             "/tmp/a.png",
             "--attach",
@@ -545,6 +634,10 @@ mod tests {
         };
         assert_eq!(args.subject.as_deref(), Some("Nightly fleet digest failed"));
         assert_eq!(
+            args.html.as_deref(),
+            Some("<p>Nightly fleet digest failed</p>")
+        );
+        assert_eq!(
             args.attachments,
             Some(vec![
                 "/tmp/a.png".to_string(),
@@ -557,6 +650,10 @@ mod tests {
         assert_eq!(
             params["subject"],
             serde_json::json!("Nightly fleet digest failed")
+        );
+        assert_eq!(
+            params["html"],
+            serde_json::json!("<p>Nightly fleet digest failed</p>")
         );
         assert_eq!(
             params["attachments"],

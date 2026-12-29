@@ -7,6 +7,20 @@ use axum::{extract::{State, Path, Query}, response::Response, routing::{get, pos
 use axum::Json;
 use serde_json::Value;
 
+/// The generated contract document, committed beside this module as
+/// `generated/contract.json` and served at the configured path.
+pub const GENERATED_CONTRACT_JSON: &str = include_str!("contract.json");
+
+/// Read-only contract route: serves the generated contract document
+/// without state, provider, config or repository access.
+async fn describe_contract() -> Response {
+    Response::builder()
+        .status(200)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(GENERATED_CONTRACT_JSON))
+        .expect("generated contract response uses a static valid Content-Type")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GeneratedRoute {
     pub name: &'static str,
@@ -25,19 +39,106 @@ pub const GENERATED_ROUTES: &[GeneratedRoute] = &[
     GeneratedRoute { name: "list_messages", method: "GET", path: "/messages/{thread_id}" },
     GeneratedRoute { name: "list_threads", method: "GET", path: "/threads" },
     GeneratedRoute { name: "list_contacts", method: "GET", path: "/contacts" },
+    GeneratedRoute { name: "list_messages_v2", method: "GET", path: "/v2/messages/{thread_id}" },
+    GeneratedRoute { name: "list_threads_v2", method: "GET", path: "/v2/threads" },
+    GeneratedRoute { name: "list_contacts_v2", method: "GET", path: "/v2/contacts" },
     GeneratedRoute { name: "send_message", method: "POST", path: "/messages/{thread_id}" },
     GeneratedRoute { name: "audit_query", method: "GET", path: "/audit" },
     GeneratedRoute { name: "ingest_batch", method: "POST", path: "/ingest" },
 ];
+
+/// Declared input names for one generated operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedInputNames {
+    pub name: &'static str,
+    pub path: &'static [&'static str],
+    pub query: &'static [&'static str],
+    pub body: &'static [&'static str],
+}
+
+/// Every generated HTTP operation and the inputs it declares.
+pub const GENERATED_INPUT_NAMES: &[GeneratedInputNames] = &[
+    GeneratedInputNames { name: "list_messages", path: &["thread_id"], query: &["limit", "before", "provider_instance"], body: &[] },
+    GeneratedInputNames { name: "list_threads", path: &[], query: &["limit", "cursor", "provider_instance"], body: &[] },
+    GeneratedInputNames { name: "list_contacts", path: &[], query: &["limit", "cursor"], body: &[] },
+    GeneratedInputNames { name: "list_messages_v2", path: &["thread_id"], query: &["limit", "cursor"], body: &[] },
+    GeneratedInputNames { name: "list_threads_v2", path: &[], query: &["limit", "cursor"], body: &[] },
+    GeneratedInputNames { name: "list_contacts_v2", path: &[], query: &["limit", "cursor"], body: &[] },
+    GeneratedInputNames { name: "send_message", path: &["thread_id"], query: &[], body: &["body", "subject", "html", "provider", "attachments"] },
+    GeneratedInputNames { name: "audit_query", path: &[], query: &["provider", "action", "since", "until", "source_id", "limit"], body: &[] },
+    GeneratedInputNames { name: "ingest_batch", path: &[], query: &[], body: &["batch"] },
+    GeneratedInputNames { name: "subscribe_events", path: &[], query: &["provider", "thread_id", "cursor"], body: &[] },
+];
+
+/// Look up the declared input names for one operation.
+#[must_use]
+pub fn declared_input_names(operation: &str) -> Option<GeneratedInputNames> {
+    GENERATED_INPUT_NAMES
+        .iter()
+        .copied()
+        .find(|names| names.name == operation)
+}
+
+fn undeclared_input_response(
+    names: &GeneratedInputNames,
+    location: &str,
+    key: &str,
+) -> Response {
+    let declared = match location {
+        "query" => names.query,
+        _ => names.body,
+    };
+    let body = serde_json::json!({
+        "error": "undeclared input",
+        "operation": names.name,
+        "location": location,
+        "key": key,
+        "declared": declared,
+    });
+    Response::builder()
+        .status(400)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("generated undeclared-input response is valid")
+}
+
+/// Reject the first undeclared query key with a 400 naming the
+/// operation, the key and the declared names.
+pub fn reject_undeclared_query(
+    names: &GeneratedInputNames,
+    query: &BTreeMap<String, String>,
+) -> Option<Response> {
+    query
+        .keys()
+        .find(|key| !names.query.contains(&key.as_str()))
+        .map(|key| undeclared_input_response(names, "query", key))
+}
+
+/// Reject the first undeclared top-level body key with a 400 naming
+/// the operation, the key and the declared names.
+pub fn reject_undeclared_body(
+    names: &GeneratedInputNames,
+    body: &Value,
+) -> Option<Response> {
+    let object = body.as_object()?;
+    object
+        .keys()
+        .find(|key| !names.body.contains(&key.as_str()))
+        .map(|key| undeclared_input_response(names, "body", key))
+}
 
 pub fn generated_router() -> Router<crate::app::AppState> {
     Router::new()
         .route("/messages/{thread_id}", get(list_messages))
         .route("/threads", get(list_threads))
         .route("/contacts", get(list_contacts))
+        .route("/v2/messages/{thread_id}", get(list_messages_v2))
+        .route("/v2/threads", get(list_threads_v2))
+        .route("/v2/contacts", get(list_contacts_v2))
         .route("/messages/{thread_id}", post(send_message))
         .route("/audit", get(audit_query))
         .route("/ingest", post(ingest_batch))
+        .route("/contract", get(describe_contract))
 }
 
 /// Streaming (SSE) operations declared in the API definition. The
@@ -129,6 +230,10 @@ async fn list_messages(
     Path(path): Path<BTreeMap<String, String>>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("list_messages").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     super::execute_generated_operation(
         &state,
         "list_messages",
@@ -145,6 +250,10 @@ async fn list_threads(
     State(state): State<crate::app::AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("list_threads").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     super::execute_generated_operation(
         &state,
         "list_threads",
@@ -161,6 +270,10 @@ async fn list_contacts(
     State(state): State<crate::app::AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("list_contacts").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     super::execute_generated_operation(
         &state,
         "list_contacts",
@@ -173,17 +286,86 @@ async fn list_contacts(
     .await
 }
 
+async fn list_messages_v2(
+    State(state): State<crate::app::AppState>,
+    Path(path): Path<BTreeMap<String, String>>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let input_names = declared_input_names("list_messages_v2").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    super::execute_generated_operation(
+        &state,
+        "list_messages_v2",
+        GeneratedOperationInput {
+            path,
+            query,
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn list_threads_v2(
+    State(state): State<crate::app::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let input_names = declared_input_names("list_threads_v2").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    super::execute_generated_operation(
+        &state,
+        "list_threads_v2",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query,
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
+async fn list_contacts_v2(
+    State(state): State<crate::app::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let input_names = declared_input_names("list_contacts_v2").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    super::execute_generated_operation(
+        &state,
+        "list_contacts_v2",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query,
+            body: Value::Null,
+        },
+    )
+    .await
+}
+
 async fn send_message(
     State(state): State<crate::app::AppState>,
     Path(path): Path<BTreeMap<String, String>>,
+    Query(query): Query<BTreeMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let input_names = declared_input_names("send_message").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    if let Some(response) = reject_undeclared_body(&input_names, &body) {
+        return response;
+    }
     super::execute_generated_operation(
         &state,
         "send_message",
         GeneratedOperationInput {
             path,
-            query: BTreeMap::new(),
+            query,
             body,
         },
     )
@@ -194,6 +376,10 @@ async fn audit_query(
     State(state): State<crate::app::AppState>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let input_names = declared_input_names("audit_query").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
     super::execute_generated_operation(
         &state,
         "audit_query",
@@ -208,14 +394,22 @@ async fn audit_query(
 
 async fn ingest_batch(
     State(state): State<crate::app::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
     Json(body): Json<Value>,
 ) -> Response {
+    let input_names = declared_input_names("ingest_batch").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    if let Some(response) = reject_undeclared_body(&input_names, &body) {
+        return response;
+    }
     super::execute_generated_operation(
         &state,
         "ingest_batch",
         GeneratedOperationInput {
             path: BTreeMap::new(),
-            query: BTreeMap::new(),
+            query,
             body,
         },
     )

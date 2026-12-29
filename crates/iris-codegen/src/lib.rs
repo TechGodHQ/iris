@@ -10,7 +10,8 @@
 //! working.
 
 pub use hydra_codegen::{
-    GenerateConfig, GeneratedArtifacts, generate_all, verify_generated, write_generated,
+    DescribeConfig, GenerateConfig, GeneratedArtifacts, generate_all, verify_generated,
+    write_generated,
 };
 pub use hydra_core::{
     ApiDefinition, Delivery, HttpMethod, Operation, Parameter, ParameterLocation, Surface,
@@ -26,7 +27,15 @@ pub fn iris_generate_config() -> GenerateConfig {
         http_state_type: "crate::app::AppState".to_string(),
         sse_binding_prefix: "super::".to_string(),
         http_raw_dispatch_fn: "super::execute_generated_raw_operation".to_string(),
+        http_raw_response_dispatch_fn: "super::execute_generated_raw_response".to_string(),
         generator_name: "hydra (iris)".to_string(),
         ts_client_name: "IrisClient".to_string(),
+        // Opt in to the generated describe surfaces (both read the same
+        // compiled-in contract document): the `iris describe` CLI subcommand
+        // and a read-only GET route at the static `/contract` path.
+        describe: DescribeConfig {
+            cli: true,
+            http_path: Some("/contract".to_string()),
+        },
     }
 }

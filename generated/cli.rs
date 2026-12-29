@@ -12,7 +12,13 @@ pub enum GeneratedCommand {
     ListThreads(ListThreadsArgs),
     /// List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     ListContacts(ListContactsArgs),
-    /// Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it.
+    /// List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
+    ListMessagesV2(ListMessagesV2Args),
+    /// List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    ListThreadsV2(ListThreadsV2Args),
+    /// List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
+    ListContactsV2(ListContactsV2Args),
+    /// Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.
     SendMessage(SendMessageArgs),
     /// Query tamper-evident provider audit events.
     AuditQuery(AuditQueryArgs),
@@ -20,6 +26,8 @@ pub enum GeneratedCommand {
     IngestBatch(IngestBatchArgs),
     /// Subscribe to a fallible realtime event stream over SSE.
     Watch(WatchArgs),
+    /// Describe the generated contract: operations, inputs and locations.
+    Describe(DescribeArgs),
 }
 
 impl GeneratedCommand {
@@ -28,22 +36,30 @@ impl GeneratedCommand {
             Self::ListMessages(_) => "list_messages",
             Self::ListThreads(_) => "list_threads",
             Self::ListContacts(_) => "list_contacts",
+            Self::ListMessagesV2(_) => "list_messages_v2",
+            Self::ListThreadsV2(_) => "list_threads_v2",
+            Self::ListContactsV2(_) => "list_contacts_v2",
             Self::SendMessage(_) => "send_message",
             Self::AuditQuery(_) => "audit_query",
             Self::IngestBatch(_) => "ingest_batch",
             Self::Watch(_) => "subscribe_events",
+            Self::Describe(_) => "describe",
         }
     }
 
     pub fn parameters_json(&self) -> serde_json::Value {
         match self {
-            Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone()}),
-            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone(), "provider_instance": args.provider_instance.clone()}),
+            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
-            Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "subject": args.subject.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
+            Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListThreadsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::ListContactsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "subject": args.subject.clone(), "html": args.html.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
             Self::AuditQuery(args) => serde_json::json!({"provider": args.provider.clone(), "action": args.action.clone(), "since": args.since.clone(), "until": args.until.clone(), "source_id": args.source_id.clone(), "limit": args.limit.clone()}),
             Self::IngestBatch(args) => serde_json::json!({"batch": args.batch.clone()}),
             Self::Watch(args) => serde_json::json!({"provider": args.provider.clone(), "thread_id": args.thread_id.clone(), "cursor": args.cursor.clone()}),
+            Self::Describe(_) => serde_json::json!({}),
         }
     }
 }
@@ -58,6 +74,9 @@ pub struct ListMessagesArgs {
     /// Return messages older than this timestamp cursor.
     #[arg(long)]
     pub before: Option<String>,
+    /// Exact configured provider instance id from `GET /providers`; when set, reads this thread only from that instance and never falls back to another.
+    #[arg(long)]
+    pub provider_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -68,6 +87,9 @@ pub struct ListThreadsArgs {
     /// Cursor; use RFC3339 timestamp or `<RFC3339>|<source>|<thread_uuid>` to avoid skipping timestamp ties.
     #[arg(long)]
     pub cursor: Option<String>,
+    /// Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.
+    #[arg(long)]
+    pub provider_instance: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -76,6 +98,38 @@ pub struct ListContactsArgs {
     #[arg(long)]
     pub limit: Option<u32>,
     /// Contact ID cursor; returns contacts after this ID in deterministic sort order.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListMessagesV2Args {
+    /// Exact canonical retained thread ID.
+    pub thread_id: String,
+    /// Maximum number of retained messages to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListThreadsV2Args {
+    /// Maximum number of retained threads to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ListContactsV2Args {
+    /// Maximum number of retained contacts to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+    /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
     #[arg(long)]
     pub cursor: Option<String>,
 }
@@ -90,6 +144,9 @@ pub struct SendMessageArgs {
     /// Optional subject for a new email thread. Used by the email provider only when `thread_id` is a mailbox address; replies to an existing email thread ignore it, and providers without a subject concept ignore it. Omit it to keep the `Iris message` fallback subject.
     #[arg(long)]
     pub subject: Option<String>,
+    /// Optional HTML body for the email provider. When non-empty, the email provider sends `multipart/alternative` with the plain-text `body` first and this HTML part second; with attachments the alternative is nested as the first part of `multipart/mixed`. Providers without an HTML body concept ignore it. The HTML body is not persisted in the returned message or the send audit.
+    #[arg(long)]
+    pub html: Option<String>,
     /// Configured provider instance ID to route the send through when ownership is ambiguous. Discover exact IDs via `GET /providers`; an explicit instance is authoritative.
     #[arg(long)]
     pub provider: Option<String>,
@@ -144,4 +201,145 @@ pub struct WatchArgs {
     /// Include the opaque replay cursor alongside each streamed message for checkpoint persistence.
     #[arg(long = "include-cursor", action = clap::ArgAction::SetTrue)]
     pub include_cursor: bool,
+}
+
+/// Arguments for the generated `describe` subcommand.
+#[derive(Debug, Clone, Args)]
+pub struct DescribeArgs {
+    /// Operation name to describe; omit to describe every operation.
+    pub operation: Option<String>,
+    /// Print the contract as machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl GeneratedCommand {
+    /// Handle the generated `describe` subcommand.
+    ///
+    /// Returns the process exit code when this is `Describe`; every
+    /// other command returns `None` so the caller dispatches normally.
+    pub fn describe(&self) -> Option<i32> {
+        match self {
+            Self::Describe(args) => Some(describe_contract(args)),
+            _ => None,
+        }
+    }
+}
+
+/// The generated contract document, compiled into this binary.
+pub const GENERATED_CONTRACT_JSON: &str = include_str!("contract.json");
+
+fn describe_contract(args: &DescribeArgs) -> i32 {
+    let contract: serde_json::Value = serde_json::from_str(GENERATED_CONTRACT_JSON)
+        .expect("generated `contract.json` is valid JSON");
+    let operations = contract
+        .get("operations")
+        .and_then(serde_json::Value::as_array)
+        .expect("generated `contract.json` carries an operations array");
+    if let Some(name) = args.operation.as_deref() {
+        let Some(operation) = operations.iter().find(|operation| {
+            operation.get("name").and_then(serde_json::Value::as_str) == Some(name)
+        }) else {
+            eprintln!("unknown operation: {name}");
+            return 2;
+        };
+        if args.json {
+            return print_json(operation);
+        }
+        println!("{}", render_operation(operation));
+        return 0;
+    }
+    if args.json {
+        return print_json(&contract);
+    }
+    for (index, operation) in operations.iter().enumerate() {
+        if index > 0 {
+            println!();
+        }
+        println!("{}", render_operation(operation));
+    }
+    0
+}
+
+fn print_json(value: &serde_json::Value) -> i32 {
+    match serde_json::to_string_pretty(value) {
+        Ok(rendered) => {
+            println!("{rendered}");
+            0
+        }
+        Err(error) => {
+            eprintln!("failed to render contract: {error}");
+            1
+        }
+    }
+}
+
+fn render_operation(operation: &serde_json::Value) -> String {
+    let text = |key: &str| {
+        operation
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut lines = vec![format!(
+        "{} — {} {}",
+        text("name"),
+        text("method"),
+        text("path")
+    )];
+    let description = text("description");
+    if !description.is_empty() {
+        lines.push(format!("  {description}"));
+    }
+    let read = operation
+        .get("read")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let surfaces = operation
+        .get("surfaces")
+        .and_then(serde_json::Value::as_array)
+        .map_or_else(String::new, |items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        });
+    lines.push(format!(
+        "  read: {read}; output: {}; delivery: {}; surfaces: {surfaces}",
+        text("output_type"),
+        text("delivery")
+    ));
+    let parameters: &[serde_json::Value] = operation
+        .get("parameters")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    if parameters.is_empty() {
+        lines.push("  inputs: none".to_owned());
+    } else {
+        lines.push("  inputs:".to_owned());
+        for parameter in parameters {
+            let field = |key: &str| {
+                parameter
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            let required = parameter
+                .get("required")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            lines.push(format!(
+                "    - {} ({}, {}, {}): {}",
+                field("name"),
+                field("location"),
+                if required { "required" } else { "optional" },
+                field("type"),
+                field("description")
+            ));
+        }
+    }
+    lines.join("\n")
 }
