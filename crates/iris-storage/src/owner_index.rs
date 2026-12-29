@@ -580,6 +580,68 @@ mod tests {
         assert_eq!(error_code(&error), "owner_index_incomplete");
     }
 
+    #[test]
+    fn preserved_candidate_report_refences_through_acquisition_seam() {
+        let temporary = tempfile::tempdir().expect("tempdir");
+        let root = temporary.path().join("owner-index");
+        let store = LocalFsOwnerIndexStore::new(&root);
+        let thread = Uuid::new_v4();
+        let primary = instance("primary");
+        let secondary = instance("secondary");
+
+        store
+            .apply_acquisition(
+                &OwnerAcquisition::new(1)
+                    .with_observation(observation(thread, &primary))
+                    .with_observation(observation(thread, &secondary))
+                    .complete()
+                    .with_certificate(certificate(1, &[&primary, &secondary])),
+            )
+            .expect("epoch 1 acquisition stays ambiguous");
+        store
+            .apply_acquisition(
+                &OwnerAcquisition::new(2)
+                    .with_observation(observation(thread, &primary))
+                    .complete()
+                    .with_certificate(certificate(2, &[&primary, &secondary])),
+            )
+            .expect("epoch 2 acquisition resolves primary");
+
+        let view = AuthoritativeOwnerIndex::new(store.clone());
+        assert_eq!(
+            view.validate_owner(&thread, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("epoch-2 certificate validates primary")
+                .certificate_epoch,
+            2
+        );
+
+        store
+            .apply_acquisition(
+                &OwnerAcquisition::new(3)
+                    .with_observation(observation(thread, &secondary))
+                    .complete(),
+            )
+            .expect("epoch 3 partial acquisition records secondary");
+        let error = view
+            .validate_owner(&thread, Some(&OwnerBinding::new(&primary, 1)))
+            .expect_err("stale resolved owner is fenced at epoch 3");
+        assert_eq!(error_code(&error), "owner_ambiguous");
+
+        store
+            .publish_certificate(&certificate(3, &[&primary, &secondary]))
+            .expect("epoch 3 certificate resolves secondary");
+        assert_eq!(
+            view.validate_owner(&thread, Some(&OwnerBinding::new(&secondary, 1)))
+                .expect("epoch-3 certificate resolves secondary")
+                .certificate_epoch,
+            3
+        );
+        let error = view
+            .validate_owner(&thread, Some(&OwnerBinding::new(&primary, 1)))
+            .expect_err("superseded primary binding is rejected");
+        assert_eq!(error_code(&error), "invalid_forward_cursor");
+    }
+
     fn fs_err_write(path: &std::path::Path, bytes: &[u8]) {
         std::fs::write(path, bytes).expect("write corrupt state");
     }

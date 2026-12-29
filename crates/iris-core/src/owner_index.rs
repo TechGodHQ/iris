@@ -365,7 +365,9 @@ impl OwnerIndex {
     /// Creation is idempotent: re-applying the same `(instance, incarnation)`
     /// observation confirms the existing candidate instead of creating a second
     /// one. A different observed instance or incarnation merges a new candidate
-    /// while preserving the earlier candidates.
+    /// while preserving the earlier candidates. A preserved candidate that
+    /// reports again into a resolved record re-fences it as ambiguous at the
+    /// newer epoch; only a certificate for that epoch resolves it again.
     pub fn apply_observation(
         &mut self,
         observation: &TrustedOwnerObservation,
@@ -402,6 +404,18 @@ impl OwnerIndex {
                 candidate.provenance = provenance;
                 record.sequence = sequence;
                 record.coverage_epoch = coverage_epoch;
+                // A preserved candidate reporting into a resolved record means
+                // the instances disagree at this newer epoch: mirror the
+                // new-candidate branch and re-fence the record until a
+                // certificate for this epoch resolves it again.
+                let confirms_resolution = record.resolution.as_ref().is_some_and(|resolution| {
+                    resolution.instance_id == instance_id
+                        && resolution.instance_incarnation == incarnation
+                });
+                if record.state == OwnerRecordState::Resolved && !confirms_resolution {
+                    record.state = OwnerRecordState::Ambiguous;
+                    record.resolution = None;
+                }
             } else {
                 record.candidates.push(OwnerCandidate {
                     instance_id,
@@ -616,7 +630,10 @@ impl OwnerIndex {
     ///
     /// When `binding` is present, the resolved owner must match it exactly. A
     /// binding to a retired instance yields the retired-instance error; any
-    /// other stale binding yields the frozen cursor-binding rejection.
+    /// other stale binding yields the frozen cursor-binding rejection. A
+    /// resolution whose certificate predates the record's coverage epoch is not
+    /// authoritative while a conflicting non-retired candidate exists, because
+    /// unique resolution requires a certificate for the record's own epoch.
     pub fn validate_owner(
         &self,
         thread_id: &Uuid,
@@ -649,6 +666,16 @@ impl OwnerIndex {
             return Err(OwnerIndexError::Incomplete(
                 "resolution certificate epoch is not authoritative".into(),
             ));
+        }
+        if resolution.certificate_epoch < record.coverage_epoch {
+            let conflicting = record.candidates.iter().any(|candidate| {
+                !candidate.retired
+                    && (candidate.instance_id != resolution.instance_id
+                        || candidate.instance_incarnation != resolution.instance_incarnation)
+            });
+            if conflicting {
+                return Err(OwnerIndexError::CoverageInsufficient(thread_id.to_string()));
+            }
         }
         if let Some(binding) = binding
             && (binding.instance_id != resolution.instance_id
@@ -1052,6 +1079,155 @@ mod tests {
                 .validate_owner(&thread_id, Some(&OwnerBinding::new(&secondary, 1)))
                 .expect_err("superseded binding is rejected"),
             OwnerIndexError::BindingMismatch
+        );
+    }
+
+    #[test]
+    fn preserved_candidate_report_refences_resolved_record() {
+        let mut index = OwnerIndex::new();
+        let thread_id = Uuid::new_v4();
+        let primary = instance("primary");
+        let secondary = instance("secondary");
+
+        index
+            .apply_observation(&candidate(thread_id, &primary), 1)
+            .expect("epoch 1 primary reports");
+        index
+            .apply_observation(&candidate(thread_id, &secondary), 1)
+            .expect("epoch 1 secondary reports");
+        assert_eq!(
+            index.record(&thread_id).expect("record").state,
+            OwnerRecordState::Ambiguous
+        );
+
+        index
+            .apply_observation(&candidate(thread_id, &primary), 2)
+            .expect("epoch 2 primary reports again");
+        index.complete_acquisition(2).expect("complete epoch 2");
+        assert_eq!(
+            index
+                .apply_certificate(&closed_world(
+                    2,
+                    &[(&primary, 1), (&secondary, 1)],
+                    &[(&primary, 1), (&secondary, 1)],
+                ))
+                .expect("epoch 2 certificate"),
+            vec![thread_id]
+        );
+        let record = index.record(&thread_id).expect("record");
+        assert_eq!(record.state, OwnerRecordState::Resolved);
+        assert_eq!(
+            record.resolution.as_ref().expect("resolution").instance_id,
+            "primary"
+        );
+
+        index
+            .apply_observation(&candidate(thread_id, &secondary), 3)
+            .expect("epoch 3 preserved secondary reports again");
+        index.complete_acquisition(3).expect("complete epoch 3");
+        let record = index.record(&thread_id).expect("record");
+        assert_eq!(
+            record.state,
+            OwnerRecordState::Ambiguous,
+            "a preserved candidate's report re-fences the resolved record"
+        );
+        assert_eq!(record.coverage_epoch, 3);
+        assert_eq!(record.resolution, None);
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect_err("stale resolution is ambiguous before the epoch-3 certificate")
+                .code(),
+            "owner_ambiguous"
+        );
+
+        assert_eq!(
+            index
+                .apply_certificate(&closed_world(
+                    3,
+                    &[(&primary, 1), (&secondary, 1)],
+                    &[(&primary, 1), (&secondary, 1)],
+                ))
+                .expect("epoch 3 certificate"),
+            vec![thread_id]
+        );
+        let record = index.record(&thread_id).expect("record");
+        assert_eq!(record.state, OwnerRecordState::Resolved);
+        let resolution = record.resolution.as_ref().expect("resolution");
+        assert_eq!(resolution.instance_id, "secondary");
+        assert_eq!(resolution.certificate_epoch, 3);
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&secondary, 1)))
+                .expect("epoch-3 certificate resolves to secondary")
+                .instance_id,
+            "secondary"
+        );
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect_err("superseded binding is rejected"),
+            OwnerIndexError::BindingMismatch
+        );
+    }
+
+    #[test]
+    fn resolution_requires_certificate_at_the_record_epoch() {
+        let mut index = OwnerIndex::new();
+        let thread_id = Uuid::new_v4();
+        let primary = instance("primary");
+        let secondary = instance("secondary");
+
+        index
+            .apply_observation(&candidate(thread_id, &primary), 1)
+            .expect("epoch 1 primary reports");
+        index
+            .apply_observation(&candidate(thread_id, &secondary), 1)
+            .expect("epoch 1 secondary reports");
+        index
+            .apply_observation(&candidate(thread_id, &primary), 2)
+            .expect("epoch 2 primary reports again");
+        index.complete_acquisition(2).expect("complete epoch 2");
+        index
+            .apply_certificate(&closed_world(
+                2,
+                &[(&primary, 1), (&secondary, 1)],
+                &[(&primary, 1), (&secondary, 1)],
+            ))
+            .expect("epoch 2 certificate resolves primary");
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("epoch-2 certificate validates at epoch 2")
+                .certificate_epoch,
+            2
+        );
+
+        index
+            .apply_observation(&candidate(thread_id, &primary), 3)
+            .expect("epoch 3 primary confirms");
+        index.complete_acquisition(3).expect("complete epoch 3");
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect_err("resolution certificate predates the record epoch")
+                .code(),
+            "owner_coverage_insufficient"
+        );
+
+        index
+            .apply_certificate(&closed_world(
+                3,
+                &[(&primary, 1), (&secondary, 1)],
+                &[(&primary, 1), (&secondary, 1)],
+            ))
+            .expect("epoch 3 certificate resolves primary again");
+        assert_eq!(
+            index
+                .validate_owner(&thread_id, Some(&OwnerBinding::new(&primary, 1)))
+                .expect("current-epoch certificate validates")
+                .certificate_epoch,
+            3
         );
     }
 
