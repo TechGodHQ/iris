@@ -1833,7 +1833,7 @@ mod tests {
         .unwrap();
         batch.mutations.push(IngestMutation::UpsertThread(thread));
         batch.mutations.push(IngestMutation::AppendMessage(message));
-        let body = serde_json::to_vec(&batch).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
 
         let applied = router(ingest_state(store.clone(), "secret"))
             .oneshot(
