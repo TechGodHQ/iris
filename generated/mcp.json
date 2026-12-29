@@ -22,6 +22,7 @@
     "list_messages": {
       "before": "query",
       "limit": "query",
+      "provider_instance": "query",
       "thread_id": "path"
     },
     "list_messages_v2": {
@@ -31,7 +32,8 @@
     },
     "list_threads": {
       "cursor": "query",
-      "limit": "query"
+      "limit": "query",
+      "provider_instance": "query"
     },
     "list_threads_v2": {
       "cursor": "query",
@@ -60,6 +62,10 @@
             "description": "Maximum number of messages to return.",
             "type": "integer"
           },
+          "provider_instance": {
+            "description": "Exact configured provider instance id from `GET /providers`; when set, reads this thread only from that instance and never falls back to another.",
+            "type": "string"
+          },
           "thread_id": {
             "description": "Thread ID to list messages from.",
             "type": "string"
@@ -84,6 +90,10 @@
           "limit": {
             "description": "Maximum number of threads to return.",
             "type": "integer"
+          },
+          "provider_instance": {
+            "description": "Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.",
+            "type": "string"
           }
         },
         "required": [],

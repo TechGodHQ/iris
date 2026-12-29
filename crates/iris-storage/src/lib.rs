@@ -17,9 +17,14 @@
 use std::path::PathBuf;
 
 mod ingest;
+mod owner_index;
 mod retained;
 
 pub use ingest::LocalFsIngestStore;
+pub use owner_index::{
+    AuthoritativeOwnerIndex, LocalFsOwnerIndexStore, OWNER_INDEX_STATE_SCHEMA_VERSION,
+    OwnerAcquisition, OwnerIndexSnapshot,
+};
 
 use async_trait::async_trait;
 use chrono::Utc;

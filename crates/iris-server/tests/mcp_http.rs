@@ -8,6 +8,7 @@
 use std::{collections::BTreeMap, fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
+use chrono::{TimeZone, Utc};
 use iris_core::{AuditAction, AuditFilter, AuditLog, MessageProvider};
 use iris_providers::mock::MockProvider;
 use iris_server::SseSettings;
@@ -271,6 +272,155 @@ async fn tool_calls_share_the_rest_operation_handlers() {
         .unwrap();
     assert_eq!(send_events.len(), 1);
     assert_eq!(send_events[0].event.source_id.as_deref(), Some("thread-1"));
+
+    shutdown.send(()).unwrap();
+    server.await.unwrap();
+}
+
+struct ScopedProvider {
+    instance_id: &'static str,
+    threads: Vec<iris_core::Thread>,
+}
+
+#[async_trait::async_trait]
+impl MessageProvider for ScopedProvider {
+    fn metadata(&self) -> &iris_core::ProviderMetadata {
+        static METADATA: iris_core::ProviderMetadata = iris_core::ProviderMetadata {
+            id: "email",
+            name: "Email",
+            capabilities: &[iris_core::ProviderCapability::ListThreads],
+        };
+        &METADATA
+    }
+
+    fn id(&self) -> &str {
+        self.instance_id
+    }
+
+    async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<iris_core::Thread>> {
+        let mut threads = self.threads.clone();
+        for thread in &mut threads {
+            thread.provider_instance = Some(self.instance_id.to_owned());
+        }
+        if let Some(limit) = limit {
+            threads.truncate(limit as usize);
+        }
+        Ok(threads)
+    }
+
+    async fn list_messages(
+        &self,
+        _thread_id: &str,
+        _before: Option<chrono::DateTime<chrono::Utc>>,
+        _limit: Option<u32>,
+    ) -> iris_core::Result<Vec<iris_core::Message>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_contacts(
+        &self,
+        _limit: Option<u32>,
+    ) -> iris_core::Result<Vec<iris_core::Contact>> {
+        Ok(Vec::new())
+    }
+
+    async fn send_message(
+        &self,
+        _thread_id: &str,
+        _message: &iris_core::OutboundMessage,
+    ) -> iris_core::Result<iris_core::Message> {
+        Err(iris_core::IrisError::UnsupportedCapability {
+            provider: self.instance_id.to_owned(),
+            capability: "SendMessages".to_owned(),
+        })
+    }
+}
+
+fn scoped_thread(id: uuid::Uuid, day: u32) -> iris_core::Thread {
+    iris_core::Thread {
+        id,
+        source: "email".to_owned(),
+        provider_instance: None,
+        source_id: format!("email-{id}"),
+        title: Some(format!("Thread {day}")),
+        participants: Vec::new(),
+        last_message_at: Utc.with_ymd_and_hms(2026, 7, day, 12, 0, 0).unwrap(),
+        unread_count: None,
+        metadata: Value::Null,
+    }
+}
+
+#[tokio::test]
+async fn tool_calls_scope_list_threads_to_one_provider_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let audit: Arc<dyn AuditLog> = Arc::new(iris_audit::LocalFsAuditLog::new(tmp.path()));
+    let ops_thread = uuid::Uuid::new_v4();
+    let support_thread = uuid::Uuid::new_v4();
+    let ops = Arc::new(ScopedProvider {
+        instance_id: "email.ops",
+        threads: vec![scoped_thread(ops_thread, 15)],
+    });
+    let support = Arc::new(ScopedProvider {
+        instance_id: "email.support",
+        threads: vec![scoped_thread(support_thread, 16)],
+    });
+    let app = app_with(
+        vec![
+            ops as Arc<dyn MessageProvider>,
+            support as Arc<dyn MessageProvider>,
+        ],
+        audit,
+        tmp.path(),
+        None,
+    );
+    let (address, shutdown, server) = serve(app).await;
+
+    // limit=1 plus one instance id returns that instance's thread even though
+    // the other instance holds a newer thread.
+    let mut params = metadata();
+    params["name"] = json!("list_threads");
+    params["arguments"] = json!({
+        "limit": 1,
+        "provider_instance": "email.ops"
+    });
+    let (status, _, listed) = post_json(
+        address,
+        "tools/call",
+        Some("list_threads"),
+        params,
+        11,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let threads = listed["result"]["structuredContent"]
+        .as_array()
+        .expect("thread list");
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["id"], ops_thread.to_string());
+    assert_eq!(threads[0]["provider_instance"], "email.ops");
+
+    let mut params = metadata();
+    params["name"] = json!("list_threads");
+    params["arguments"] = json!({"provider_instance": "email.missing"});
+    let (status, _, missing) = post_json(
+        address,
+        "tools/call",
+        Some("list_threads"),
+        params,
+        12,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    let message = missing["result"]["content"][0]["text"]
+        .as_str()
+        .expect("tool error text");
+    assert!(message.contains("provider_instance"), "{message}");
+    assert!(message.contains("email.missing"), "{message}");
 
     shutdown.send(()).unwrap();
     server.await.unwrap();
