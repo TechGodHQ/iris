@@ -29,7 +29,7 @@ use iris_core::{
     ForwardCursorBinding, IrisError, LaunchChannel, Message, MessageProvider, OutboundMessage,
     PrincipalContext, PrincipalId, ProviderCapability, ProviderInstanceId, ProviderMetadata,
     ReaderGrants, ReaderOperation, RecordOutcome, Result as IrisResult, SessionAdmission,
-    SessionProof, SurfaceKind, Thread,
+    SessionProof, SurfaceKind, Thread, ThreadFilter,
 };
 use iris_mcp::McpServer;
 use iris_server::trusted_context::{
@@ -79,7 +79,11 @@ impl MessageProvider for SpyProvider {
         &METADATA
     }
 
-    async fn list_threads(&self, _limit: Option<u32>) -> IrisResult<Vec<Thread>> {
+    async fn list_threads(
+        &self,
+        _limit: Option<u32>,
+        _filter: &ThreadFilter,
+    ) -> IrisResult<Vec<Thread>> {
         self.list_calls.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
     }
@@ -189,7 +193,10 @@ async fn poll_probe(State(state): State<ProbeState>, request: AxumRequest) -> Re
         .extensions()
         .get::<ResolvedPrincipal>()
         .map(|resolved| resolved.context().principal_id.as_str().to_owned());
-    let _ = state.provider.list_threads(None).await;
+    let _ = state
+        .provider
+        .list_threads(None, &ThreadFilter::default())
+        .await;
     resolved.map_or_else(
         || {
             (

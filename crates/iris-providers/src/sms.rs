@@ -13,7 +13,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use iris_core::outbound::enforce_capability;
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
-    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread,
+    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread, ThreadFilter,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -155,6 +155,54 @@ impl SmsProvider {
             .map_err(|error| IrisError::Serialization(error.to_string()))
     }
 
+    fn threads_from_records(
+        &self,
+        records: &[TermuxSmsRecord],
+        filter: &ThreadFilter,
+        limit: Option<u32>,
+    ) -> Vec<Thread> {
+        let mut by_phone = BTreeMap::<String, (Thread, Vec<usize>)>::new();
+        for (index, record) in records.iter().enumerate() {
+            let thread = record.to_thread(self.self_number.as_deref(), &self.phone_mappings);
+            match by_phone.entry(self.thread_key_for(&record.address)) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (existing, indices) = entry.get_mut();
+                    if thread.last_message_at > existing.last_message_at {
+                        existing.last_message_at = thread.last_message_at;
+                    }
+                    existing.participants.extend(thread.participants);
+                    dedupe_contacts(&mut existing.participants);
+                    existing.unread_count =
+                        merge_unread(existing.unread_count, thread.unread_count);
+                    indices.push(index);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((thread, vec![index]));
+                }
+            }
+        }
+
+        let mut threads: Vec<_> = by_phone
+            .into_values()
+            .filter(|(thread, indices)| {
+                sms_thread_matches(
+                    thread,
+                    indices,
+                    records,
+                    self.self_number.as_deref(),
+                    &self.phone_mappings,
+                    filter,
+                )
+            })
+            .map(|(thread, _)| thread)
+            .collect();
+        threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
+        if let Some(limit) = limit {
+            threads.truncate(limit as usize);
+        }
+        threads
+    }
+
     fn message_from_record(&self, record: &TermuxSmsRecord) -> Message {
         record.to_message(self.self_number.as_deref(), &self.phone_mappings)
     }
@@ -173,27 +221,9 @@ impl MessageProvider for SmsProvider {
         &METADATA
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
-        let mut by_phone = BTreeMap::<String, Thread>::new();
-        for record in self.sms_records().await? {
-            let thread = record.to_thread(self.self_number.as_deref(), &self.phone_mappings);
-            by_phone
-                .entry(self.thread_key_for(&record.address))
-                .and_modify(|existing| {
-                    if thread.last_message_at > existing.last_message_at {
-                        existing.last_message_at = thread.last_message_at;
-                    }
-                    existing.participants.extend(thread.participants.clone());
-                    dedupe_contacts(&mut existing.participants);
-                    existing.unread_count =
-                        merge_unread(existing.unread_count, thread.unread_count);
-                })
-                .or_insert(thread);
-        }
-
-        let mut threads: Vec<_> = by_phone.into_values().collect();
-        threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
-        threads.truncate(limit.unwrap_or(50) as usize);
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
+        let records = self.sms_records().await?;
+        let threads = self.threads_from_records(&records, filter, limit);
         self.record(
             AuditAction::Normalize,
             None,
@@ -499,6 +529,48 @@ fn self_contact(self_number: Option<&str>) -> Contact {
     }
 }
 
+fn sms_thread_matches(
+    thread: &Thread,
+    indices: &[usize],
+    records: &[TermuxSmsRecord],
+    self_number: Option<&str>,
+    phone_mappings: &BTreeMap<String, String>,
+    filter: &ThreadFilter,
+) -> bool {
+    let owner_contact = self_number.map(|number| self_contact(Some(number)));
+    let sender_and_recipient_match = indices.iter().any(|index| {
+        let Some(record) = records.get(*index) else {
+            return false;
+        };
+        let counterpart = record.contact(phone_mappings);
+        let (sender, recipient) = if record.is_outbound() {
+            (owner_contact.as_ref(), Some(&counterpart))
+        } else {
+            (Some(&counterpart), owner_contact.as_ref())
+        };
+        let from_matches = filter.from.as_deref().is_none_or(|needle| {
+            sender.is_some_and(|contact| ThreadFilter::contact_matches(contact, needle))
+        });
+        let to_matches = filter.to.as_deref().is_none_or(|needle| {
+            recipient.is_some_and(|contact| ThreadFilter::contact_matches(contact, needle))
+        });
+        from_matches && to_matches
+    });
+    if !sender_and_recipient_match {
+        return false;
+    }
+    filter.query.as_deref().is_none_or(|query| {
+        thread
+            .title
+            .as_deref()
+            .is_some_and(|title| ThreadFilter::matches_text(title, query))
+            || thread
+                .participants
+                .iter()
+                .any(|contact| ThreadFilter::contact_matches(contact, query))
+    })
+}
+
 fn dedupe_contacts(contacts: &mut Vec<Contact>) {
     let mut seen = HashMap::<String, usize>::new();
     contacts.retain(|contact| match seen.entry(contact.source_id.clone()) {
@@ -663,5 +735,71 @@ mod tests {
         credentials.insert("self_number".into(), "+1 575 555 0199".into());
         let provider = SmsProvider::from_credentials(&credentials).expect("provider builds");
         assert_eq!(provider.metadata().id, "sms");
+    }
+    #[test]
+    fn sms_filters_use_each_message_sender_and_recipient() {
+        let inbound = sample_inbound();
+        let outbound: TermuxSmsRecord = serde_json::from_value(json!({
+            "_id": 13,
+            "threadid": 5,
+            "address": "+1 (575) 555-0100",
+            "body": "reply",
+            "date": 1_700_000_060_000i64,
+            "type": "sent",
+            "read": 1
+        }))
+        .expect("outbound sample parses");
+        let records = vec![inbound, outbound];
+        let provider = SmsProvider::with_options(
+            "phone".to_owned(),
+            "ssh".to_owned(),
+            Some("+1 575 555 0199".to_owned()),
+        )
+        .expect("provider builds");
+
+        let filter = ThreadFilter {
+            from: Some("555-0100".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider.threads_from_records(&records, &filter, None).len(),
+            1
+        );
+        let filter = ThreadFilter {
+            to: Some("5550199".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider.threads_from_records(&records, &filter, None).len(),
+            1
+        );
+        let filter = ThreadFilter {
+            from: Some("5550199".into()),
+            to: Some("5550100".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider.threads_from_records(&records, &filter, None).len(),
+            1
+        );
+        let filter = ThreadFilter {
+            from: Some("5550199".into()),
+            to: Some("5550199".into()),
+            ..Default::default()
+        };
+        assert!(
+            provider
+                .threads_from_records(&records, &filter, None)
+                .is_empty(),
+            "from and to must be satisfied by one single message"
+        );
+        let filter = ThreadFilter {
+            query: Some("555-0100".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider.threads_from_records(&records, &filter, None).len(),
+            1
+        );
     }
 }

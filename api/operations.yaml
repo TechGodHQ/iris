@@ -49,6 +49,21 @@ operations:
         type: string
         required: false
         location: query
+      - name: from
+        description: Case-insensitive substring match on the name or address of a message's sender.
+        type: string
+        required: false
+        location: query
+      - name: to
+        description: Case-insensitive substring match on the name or address of a message's recipient; for email this includes To, Cc and delivery-address headers.
+        type: string
+        required: false
+        location: query
+      - name: query
+        description: Case-insensitive substring match on the thread title/subject or any participant's name or address.
+        type: string
+        required: false
+        location: query
   - name: list_contacts
     description: List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     method: GET

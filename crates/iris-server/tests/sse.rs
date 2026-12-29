@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use iris_core::{
     AttachmentStore, AuditEntry, AuditFilter, AuditLog, Contact, IrisError, Message, MessageKind,
     MessageProvider, MessageStream, OutboundMessage, ProviderCapability, ProviderMetadata,
-    RecordOutcome, Result, Thread,
+    RecordOutcome, Result, Thread, ThreadFilter,
 };
 use iris_server::{SseSettings, create_app_with_sse};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -117,7 +117,11 @@ impl MessageProvider for FakeRealtimeProvider {
         &self.metadata
     }
 
-    async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(
+        &self,
+        _limit: Option<u32>,
+        _filter: &ThreadFilter,
+    ) -> Result<Vec<Thread>> {
         Ok(Vec::new())
     }
 
@@ -217,7 +221,11 @@ impl MessageProvider for PlainProvider {
     fn metadata(&self) -> &ProviderMetadata {
         &self.metadata
     }
-    async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(
+        &self,
+        _limit: Option<u32>,
+        _filter: &ThreadFilter,
+    ) -> Result<Vec<Thread>> {
         Ok(Vec::new())
     }
     async fn list_messages(

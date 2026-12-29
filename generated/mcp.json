@@ -32,8 +32,11 @@
     },
     "list_threads": {
       "cursor": "query",
+      "from": "query",
       "limit": "query",
-      "provider_instance": "query"
+      "provider_instance": "query",
+      "query": "query",
+      "to": "query"
     },
     "list_threads_v2": {
       "cursor": "query",
@@ -87,12 +90,24 @@
             "description": "Cursor; use RFC3339 timestamp or `<RFC3339>|<source>|<thread_uuid>` to avoid skipping timestamp ties.",
             "type": "string"
           },
+          "from": {
+            "description": "Case-insensitive substring match on the name or address of a message's sender.",
+            "type": "string"
+          },
           "limit": {
             "description": "Maximum number of threads to return.",
             "type": "integer"
           },
           "provider_instance": {
             "description": "Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Case-insensitive substring match on the thread title/subject or any participant's name or address.",
+            "type": "string"
+          },
+          "to": {
+            "description": "Case-insensitive substring match on the name or address of a message's recipient; for email this includes To, Cc and delivery-address headers.",
             "type": "string"
           }
         },
