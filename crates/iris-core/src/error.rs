@@ -68,6 +68,10 @@ pub enum IrisError {
     #[error("retained thread not found: {0}")]
     RetainedThreadNotFound(String),
 
+    /// A trusted owner-index rejection.
+    #[error(transparent)]
+    OwnerIndex(#[from] crate::owner_index::OwnerIndexError),
+
     /// A structured retained-history error.
     #[error(transparent)]
     Retained(#[from] crate::retained::RetainedError),

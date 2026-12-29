@@ -210,7 +210,9 @@ fn ingest_request(value: &IngestBatch, authorized: bool) -> Request<Body> {
         builder = builder.header(header::AUTHORIZATION, format!("Bearer {SECRET}"));
     }
     builder
-        .body(Body::from(serde_json::to_vec(value).unwrap()))
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({"batch": value})).unwrap(),
+        ))
         .unwrap()
 }
 

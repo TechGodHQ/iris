@@ -15,6 +15,7 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 base64 = "0.22"
+libc = "0.2"
 async-trait = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
@@ -22,4 +23,5 @@ tokio-stream = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+tempfile = "3"
 tokio = { workspace = true }

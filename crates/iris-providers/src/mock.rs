@@ -9,7 +9,7 @@ use chrono::{TimeZone, Utc};
 use iris_core::outbound::{ResolvedAttachment, enforce_capability, resolve_attachments};
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
-    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread,
+    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread, ThreadFilter,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -176,7 +176,7 @@ impl MessageProvider for MockProvider {
         &self.instance_id
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
         let threads = self.fixture.as_ref().map_or_else(
             || {
                 vec![Thread {
@@ -193,10 +193,13 @@ impl MessageProvider for MockProvider {
             },
             |fixture| fixture.threads.clone(),
         );
-        let threads: Vec<_> = threads
+        let mut threads: Vec<_> = threads
             .into_iter()
-            .take(limit.unwrap_or(50) as usize)
+            .filter(|thread| filter.matches_thread(thread))
             .collect();
+        if let Some(limit) = limit {
+            threads.truncate(limit as usize);
+        }
         self.record(
             AuditAction::Normalize,
             None,

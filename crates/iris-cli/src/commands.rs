@@ -3,7 +3,7 @@
 use clap::Args;
 use iris_core::{
     AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, IrisError, MessageProvider,
-    OutboundAttachment, OutboundMessage, RetainedError,
+    OutboundAttachment, OutboundMessage, RetainedError, ThreadFilter,
 };
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
@@ -50,6 +50,15 @@ fn get_providers_from_path(
 
 /// Execute a generated API operation command.
 pub async fn execute_generated(command: generated::GeneratedCommand) -> anyhow::Result<()> {
+    // `describe` never reaches a provider or the runtime: the generated
+    // helper prints the compiled-in contract and returns the process exit
+    // code (0 on success, 2 for an unknown operation name).
+    if let Some(exit_code) = command.describe() {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     match command {
         // `include_cursor` is intentionally CLI-only and therefore omitted by
         // `parameters_json()`. Keep the typed generated argument here so the
@@ -139,11 +148,17 @@ fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfigurati
 
 async fn list_threads(args: generated::ListThreadsArgs) -> anyhow::Result<()> {
     let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let filter = ThreadFilter {
+        from: args.from,
+        to: args.to,
+        query: args.query,
+    };
     let threads = service
         .list_threads(
             args.limit,
             args.cursor.as_deref(),
             args.provider_instance.as_deref(),
+            &filter,
             None,
         )
         .await?;

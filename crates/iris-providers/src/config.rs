@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use iris_core::{
     AttachmentStore, AuditEntry, AuditEvent, AuditFilter, AuditLog, Contact, IngestScope,
     IngestScopeRegistration, IngestScopeRegistry, Message, MessageProvider, MessageStream,
-    OutboundMessage, RealtimeStatus, RecordOutcome, Result as IrisResult, Thread,
+    OutboundMessage, RealtimeStatus, RecordOutcome, Result as IrisResult, Thread, ThreadFilter,
 };
 use serde::Deserialize;
 
@@ -605,8 +605,12 @@ impl MessageProvider for InstanceProvider {
         &self.id
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> IrisResult<Vec<Thread>> {
-        let mut threads = self.inner.list_threads(limit).await?;
+    async fn list_threads(
+        &self,
+        limit: Option<u32>,
+        filter: &ThreadFilter,
+    ) -> IrisResult<Vec<Thread>> {
+        let mut threads = self.inner.list_threads(limit, filter).await?;
         for thread in &mut threads {
             thread.provider_instance = Some(self.id.clone());
             for contact in &mut thread.participants {
@@ -1122,7 +1126,10 @@ from = "support@example.com"
         assert_eq!(providers.len(), 2);
         for provider in providers {
             let instance = provider.id().to_owned();
-            let threads = provider.list_threads(Some(1)).await.expect("list threads");
+            let threads = provider
+                .list_threads(Some(1), &ThreadFilter::default())
+                .await
+                .expect("list threads");
             let contacts = provider
                 .list_contacts(Some(1))
                 .await

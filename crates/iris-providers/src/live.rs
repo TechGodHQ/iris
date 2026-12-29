@@ -10,8 +10,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use iris_core::{Contact, IrisError, Message, MessageProvider, Thread};
+use iris_core::{Contact, IrisError, Message, MessageProvider, Thread, ThreadFilter};
 use uuid::Uuid;
+
+const DEFAULT_THREAD_PAGE_SIZE: u32 = 50;
 
 /// Best-effort thread-owner cache used by the HTTP surface.
 ///
@@ -23,7 +25,24 @@ pub trait ThreadOwnerCache: Send + Sync {
     fn cached_owner(&self, thread_id: &str) -> Option<String>;
 
     /// Remember that `provider_id` returned `threads`.
+    ///
+    /// Implementations must also drop any bounded absence recorded for these
+    /// ids: a listing that contains the id supersedes the negative entry.
     fn remember(&self, provider_id: &str, threads: &[Thread]);
+
+    /// True when a recent scan proved no configured provider lists
+    /// `thread_id` and that bounded absence has not expired yet.
+    fn cached_absence(&self, _thread_id: &str) -> bool {
+        false
+    }
+
+    /// Remember that no configured provider listed `thread_id` for a bounded
+    /// period.
+    ///
+    /// Implementations must never downgrade a positive entry recorded by a
+    /// listing: only a vacant slot or an existing bounded absence may be
+    /// (re)written.
+    fn remember_absence(&self, _thread_id: &str) {}
 }
 
 /// Typed errors from the shared live list service.
@@ -109,25 +128,39 @@ impl LiveQueryService {
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+        filter: &ThreadFilter,
         owner_cache: Option<&dyn ThreadOwnerCache>,
     ) -> Result<Vec<Thread>, LiveQueryError> {
-        let fetch_limit = if cursor.is_some() { None } else { limit };
+        // A cursor needs every thread in the provider window so global
+        // sorting and cursor matching can see beyond the first page. Without
+        // a cursor, a caller that omits `limit` keeps the historical default
+        // page size of 50 threads per provider.
+        let fetch_limit = if cursor.is_some() {
+            None
+        } else {
+            Some(limit.unwrap_or(DEFAULT_THREAD_PAGE_SIZE))
+        };
         let mut threads = if let Some(provider_instance) = provider_instance {
             let provider = self.provider_by_instance(provider_instance)?;
-            let threads = provider.list_threads(fetch_limit).await.map_err(|error| {
-                LiveQueryError::Provider {
+            let threads = provider
+                .list_threads(fetch_limit, filter)
+                .await
+                .map_err(|error| LiveQueryError::Provider {
                     provider_id: provider.id().to_owned(),
                     source: error,
-                }
-            })?;
+                })?;
             if let Some(cache) = owner_cache {
                 cache.remember(provider.id(), &threads);
             }
             threads
         } else {
             let mut threads = Vec::new();
+            let filter = filter.clone();
             for (provider, items) in self
-                .read_all(|provider| async move { provider.list_threads(fetch_limit).await })
+                .read_all(move |provider| {
+                    let filter = filter.clone();
+                    async move { provider.list_threads(fetch_limit, &filter).await }
+                })
                 .await?
             {
                 if let Some(cache) = owner_cache {
@@ -181,6 +214,84 @@ impl LiveQueryService {
         Ok(contacts)
     }
 
+    /// Resolve the provider that owns `thread_id`.
+    ///
+    /// This is the single ownership-discovery implementation shared by the
+    /// HTTP send path and [`LiveQueryService::list_messages`]. A cached owner
+    /// answers without provider I/O, and a cached bounded absence answers
+    /// [`LiveQueryError::ThreadNotFound`] without provider I/O. Otherwise one
+    /// `list_threads` task per provider is spawned at once, the same fan-out
+    /// [`Self::read_all`] uses for listings; completed results are taken in
+    /// provider order, so the first configured provider that lists the thread
+    /// wins exactly as the previous serial scan did, and the remaining probes
+    /// are aborted instead of awaited once a provider matches or fails.
+    pub async fn resolve_thread_owner(
+        &self,
+        thread_id: &str,
+        owner_cache: Option<&dyn ThreadOwnerCache>,
+    ) -> Result<Arc<dyn MessageProvider>, LiveQueryError> {
+        if let Some(cache) = owner_cache {
+            if let Some(provider_id) = cache.cached_owner(thread_id)
+                && let Some(provider) = self
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id() == provider_id)
+            {
+                return Ok(Arc::clone(provider));
+            }
+            if cache.cached_absence(thread_id) {
+                return Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()));
+            }
+        }
+        let mut probes: Vec<_> = self
+            .providers
+            .iter()
+            .map(|provider| {
+                let provider = Arc::clone(provider);
+                tokio::spawn(
+                    async move { provider.list_threads(None, &ThreadFilter::default()).await },
+                )
+            })
+            .collect();
+        for index in 0..probes.len() {
+            let outcome = {
+                let probe = &mut probes[index];
+                probe.await.unwrap_or_else(|error| {
+                    Err(IrisError::Provider {
+                        provider: self.providers[index].id().to_owned(),
+                        message: format!("provider task failed: {error}"),
+                    })
+                })
+            };
+            match outcome {
+                Ok(threads) => {
+                    let provider = Arc::clone(&self.providers[index]);
+                    if let Some(cache) = owner_cache {
+                        cache.remember(provider.id(), &threads);
+                    }
+                    if threads
+                        .iter()
+                        .any(|thread| thread.id.to_string() == thread_id)
+                    {
+                        abort_probes(&probes[index + 1..]);
+                        return Ok(provider);
+                    }
+                }
+                Err(source) => {
+                    abort_probes(&probes[index + 1..]);
+                    return Err(LiveQueryError::Provider {
+                        provider_id: self.providers[index].id().to_owned(),
+                        source,
+                    });
+                }
+            }
+        }
+        if let Some(cache) = owner_cache {
+            cache.remember_absence(thread_id);
+        }
+        Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()))
+    }
+
     /// List messages in a thread, resolving the owning provider first.
     ///
     /// A `provider_instance` input is an explicit read directive: the named
@@ -195,25 +306,25 @@ impl LiveQueryService {
         provider_instance: Option<&str>,
         owner_cache: Option<&dyn ThreadOwnerCache>,
     ) -> Result<Vec<Message>, LiveQueryError> {
-        let provider =
-            if let Some(provider_instance) = provider_instance {
-                let provider = self.provider_by_instance(provider_instance)?;
-                let threads = provider.list_threads(None).await.map_err(|error| {
-                    LiveQueryError::Provider {
-                        provider_id: provider.id().to_owned(),
-                        source: error,
-                    }
+        let provider = if let Some(provider_instance) = provider_instance {
+            let provider = self.provider_by_instance(provider_instance)?;
+            let threads = provider
+                .list_threads(None, &ThreadFilter::default())
+                .await
+                .map_err(|error| LiveQueryError::Provider {
+                    provider_id: provider.id().to_owned(),
+                    source: error,
                 })?;
-                if !threads
-                    .iter()
-                    .any(|thread| thread.id.to_string() == thread_id)
-                {
-                    return Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()));
-                }
-                provider
-            } else {
-                self.provider_for_thread(thread_id, owner_cache).await?
-            };
+            if !threads
+                .iter()
+                .any(|thread| thread.id.to_string() == thread_id)
+            {
+                return Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()));
+            }
+            provider
+        } else {
+            self.resolve_thread_owner(thread_id, owner_cache).await?
+        };
         let mut messages = provider
             .list_messages(thread_id, before, limit)
             .await
@@ -235,42 +346,6 @@ impl LiveQueryService {
             .find(|provider| provider.id() == provider_instance)
             .map(Arc::clone)
             .ok_or_else(|| LiveQueryError::UnknownProviderInstance(provider_instance.to_owned()))
-    }
-
-    async fn provider_for_thread(
-        &self,
-        thread_id: &str,
-        owner_cache: Option<&dyn ThreadOwnerCache>,
-    ) -> Result<Arc<dyn MessageProvider>, LiveQueryError> {
-        if let Some(cache) = owner_cache
-            && let Some(provider_id) = cache.cached_owner(thread_id)
-            && let Some(provider) = self
-                .providers
-                .iter()
-                .find(|provider| provider.id() == provider_id)
-        {
-            return Ok(Arc::clone(provider));
-        }
-        for provider in &self.providers {
-            let threads =
-                provider
-                    .list_threads(None)
-                    .await
-                    .map_err(|error| LiveQueryError::Provider {
-                        provider_id: provider.id().to_owned(),
-                        source: error,
-                    })?;
-            if let Some(cache) = owner_cache {
-                cache.remember(provider.id(), &threads);
-            }
-            if threads
-                .iter()
-                .any(|thread| thread.id.to_string() == thread_id)
-            {
-                return Ok(Arc::clone(provider));
-            }
-        }
-        Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()))
     }
 
     /// Run one read against every provider concurrently and return results in
@@ -315,6 +390,14 @@ impl LiveQueryService {
             }
         }
         first_error.map_or_else(|| Ok(results), Err)
+    }
+}
+
+/// Abort provider probes that are no longer needed once ownership has been
+/// decided, so a match never waits for slower remaining providers.
+fn abort_probes<T>(probes: &[tokio::task::JoinHandle<T>]) {
+    for probe in probes {
+        probe.abort();
     }
 }
 
@@ -397,7 +480,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use chrono::TimeZone;
-    use iris_core::{MessageKind, OutboundMessage, ProviderMetadata};
+    use iris_core::{MessageKind, OutboundMessage, ProviderMetadata, ThreadFilter};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -429,14 +512,24 @@ mod tests {
             &self.instance_id
         }
 
-        async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+        async fn list_threads(
+            &self,
+            limit: Option<u32>,
+            filter: &ThreadFilter,
+        ) -> iris_core::Result<Vec<Thread>> {
             if self.fail == Some("list_threads") {
                 return Err(IrisError::Provider {
                     provider: self.instance_id.clone(),
                     message: "failed".to_owned(),
                 });
             }
-            let mut threads = self.threads.clone();
+            let mut threads: Vec<_> = self
+                .threads
+                .iter()
+                .filter(|thread| filter.matches_thread(thread))
+                .cloned()
+                .collect();
+            threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
             truncate_limit(&mut threads, limit);
             Ok(threads)
         }
@@ -559,7 +652,10 @@ mod tests {
             },
         ]));
 
-        let all = service.list_threads(None, None, None, None).await.unwrap();
+        let all = service
+            .list_threads(None, None, None, &ThreadFilter::default(), None)
+            .await
+            .unwrap();
         assert_eq!(
             all.iter().map(|thread| thread.id).collect::<Vec<_>>(),
             vec![a1, b1, a2]
@@ -567,7 +663,7 @@ mod tests {
 
         let first = format!("2026-07-16T12:00:00Z|email|{a1}");
         let page = service
-            .list_threads(None, Some(&first), None, None)
+            .list_threads(None, Some(&first), None, &ThreadFilter::default(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -576,10 +672,76 @@ mod tests {
         );
 
         let limited = service
-            .list_threads(Some(2), None, None, None)
+            .list_threads(Some(2), None, None, &ThreadFilter::default(), None)
             .await
             .unwrap();
         assert_eq!(limited.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn query_filter_pages_each_match_once() {
+        let mut threads = Vec::new();
+        for index in 0..30_u32 {
+            let mut thread = thread(Uuid::new_v4(), "email", index + 1);
+            thread.title = Some(format!("alpha {index:02}"));
+            threads.push(thread);
+        }
+        for index in 0..30_u32 {
+            let mut thread = thread(Uuid::new_v4(), "email", index + 1);
+            thread.title = Some(format!("beta {index:02}"));
+            threads.push(thread);
+        }
+        let service = LiveQueryService::new(providers(vec![StaticProvider {
+            instance_id: "email".to_owned(),
+            threads,
+            ..StaticProvider::default()
+        }]));
+        let filter = ThreadFilter {
+            query: Some("alpha".into()),
+            ..Default::default()
+        };
+
+        let first = service
+            .list_threads(Some(20), None, None, &filter, None)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 20);
+        assert!(first.iter().all(|thread| {
+            thread
+                .title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("alpha"))
+        }));
+
+        let last = first.last().expect("first page has a last item");
+        let cursor = format!(
+            "{}|{}|{}",
+            last.last_message_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            last.source,
+            last.id
+        );
+        let second = service
+            .list_threads(Some(20), Some(&cursor), None, &filter, None)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 10);
+        let first_ids: std::collections::BTreeSet<_> =
+            first.iter().map(|thread| thread.id).collect();
+        assert!(
+            second.iter().all(|thread| !first_ids.contains(&thread.id)),
+            "paging must not repeat a match"
+        );
+
+        let unfiltered = service
+            .list_threads(None, None, None, &ThreadFilter::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            unfiltered.len(),
+            50,
+            "omitting limit keeps the 50-thread default"
+        );
     }
 
     #[tokio::test]
@@ -659,7 +821,7 @@ mod tests {
             ..StaticProvider::default()
         }]));
         assert!(matches!(
-            service.list_threads(None, None, Some("missing"), None).await,
+            service.list_threads(None, None, Some("missing"), &ThreadFilter::default(), None).await,
             Err(LiveQueryError::UnknownProviderInstance(instance)) if instance == "missing"
         ));
         assert!(matches!(
@@ -704,7 +866,7 @@ mod tests {
             },
         ]));
         let error = service
-            .list_threads(None, None, None, None)
+            .list_threads(None, None, None, &ThreadFilter::default(), None)
             .await
             .unwrap_err();
         assert!(

@@ -5,18 +5,28 @@
 //! I/O dependencies — providers, storage, and transport live in other crates.
 
 pub mod audit;
+pub mod credential_policy;
 pub mod error;
+pub mod forward_cursor;
 pub mod ingest;
+pub mod launcher;
 pub mod model;
 pub mod outbound;
+pub mod owner_index;
 pub mod provider;
 pub mod realtime;
 pub mod retained;
 pub mod storage;
+pub mod trusted_context;
 pub mod wire;
 
 pub use audit::{AuditAction, AuditEntry, AuditEvent, AuditFilter, AuditLog, RecordOutcome};
+pub use credential_policy::{CredentialEntry, CredentialPolicy};
 pub use error::{IrisError, Result};
+pub use forward_cursor::{
+    BindingField, FORWARD_CURSOR_BINDING_VERSION, ForwardCursorBinding, ForwardCursorError,
+    ForwardPollOperation, MAX_BINDING_FIELD_BYTES,
+};
 pub use ingest::{
     INGEST_SCOPE_SCHEMA_VERSION, INGESTED_INBOX_V1_NAMESPACE, IngestBatch, IngestCursor,
     IngestMutation, IngestOutcome, IngestScope, IngestScopeRegistration, IngestScopeRegistry,
@@ -27,9 +37,19 @@ pub use ingest::{
     ingested_thread_source_id, verify_ingested_contact, verify_ingested_message,
     verify_ingested_thread,
 };
+pub use launcher::{
+    AdmissionError, DirectInvocationProof, FixedClock, LaunchChannel, LaunchError,
+    MAX_CREDENTIAL_BYTES, MAX_SESSION_RECORD_BYTES, SessionAdmission, SessionProof, SessionRecord,
+    SurfaceKind, SystemClock, UnixClock,
+};
 pub use model::{Attachment, Contact, Message, MessageKind, Thread};
 pub use outbound::{OutboundAttachment, OutboundMessage, ResolvedAttachment};
-pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata};
+pub use owner_index::{
+    OWNER_INDEX_SCHEMA_VERSION, OwnerBinding, OwnerCandidate, OwnerCoverageCertificate, OwnerIndex,
+    OwnerIndexError, OwnerInstanceRef, OwnerProvenance, OwnerRecord, OwnerRecordState,
+    OwnerResolution, TrustedOwnerObservation,
+};
+pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata, ThreadFilter};
 pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
     RealtimeEventKind, RealtimeState, RealtimeStatus,
@@ -43,6 +63,11 @@ pub use retained::{
     compare_threads, message_bounds,
 };
 pub use storage::{AttachmentContent, AttachmentRef, AttachmentStore};
+pub use trusted_context::{
+    AuthorizationError, CredentialEpoch, CredentialRejection, IdentityError, MAX_IDENTITY_BYTES,
+    PrincipalContext, PrincipalId, PrincipalResolution, ProviderInstanceId, ReaderGrants,
+    ReaderOperation,
+};
 pub use wire::{
     FALLBACK_MIME_TYPE, PlannedAttachment, decode_attachments, infer_mime_type, plan_attachments,
 };

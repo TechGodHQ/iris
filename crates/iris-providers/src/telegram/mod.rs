@@ -19,7 +19,7 @@ use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, MessageStream, OutboundMessage, ProviderCapability,
-    ProviderMetadata, Result, Thread,
+    ProviderMetadata, Result, Thread, ThreadFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -247,11 +247,11 @@ impl TelegramProvider {
             .multipart(form)
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text(method, error)))?;
         let envelope: TelegramResponse<TelegramMessage> = response
             .json()
             .await
-            .map_err(|error| IrisError::Serialization(error.to_string()))?;
+            .map_err(|error| IrisError::Serialization(Self::reqwest_error_text(method, error)))?;
         Ok(envelope.into_result()?.to_message())
     }
 
@@ -285,6 +285,26 @@ impl TelegramProvider {
         format!("{}/file/bot{}/{}", self.base_url, self.bot_token, file_path)
     }
 
+    /// Describe a `reqwest` failure without the request URL.
+    ///
+    /// The Bot API carries the bot token in the request path, so a `reqwest`
+    /// error's Display (which includes the URL) would leak the token to
+    /// callers and logs. [`reqwest::Error::without_url`] removes it; the
+    /// source chain is appended because `reqwest`'s own Display omits the
+    /// underlying cause. `operation` names the failed Bot API method (or
+    /// `file download`) so the error still says what failed.
+    fn reqwest_error_text(operation: &str, error: reqwest::Error) -> String {
+        let error = error.without_url();
+        let mut text = format!("telegram {operation} failed: {error}");
+        let mut source = std::error::Error::source(&error);
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        text
+    }
+
     /// Download a file from Telegram and store it via the attachment store.
     ///
     /// Two-step process per the Telegram Bot API docs:
@@ -305,17 +325,16 @@ impl TelegramProvider {
             .query(&[("file_id", file_id)])
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| IrisError::Transport(Self::reqwest_error_text("getFile", error)))?;
         if !response.status().is_success() {
             return Err(IrisError::Transport(format!(
                 "telegram getFile returned HTTP {}",
                 response.status()
             )));
         }
-        let envelope: TelegramResponse<TelegramFile> = response
-            .json()
-            .await
-            .map_err(|error| IrisError::Serialization(error.to_string()))?;
+        let envelope: TelegramResponse<TelegramFile> = response.json().await.map_err(|error| {
+            IrisError::Serialization(Self::reqwest_error_text("getFile", error))
+        })?;
         let file = envelope.into_result()?;
 
         // Step 2: download bytes
@@ -324,7 +343,9 @@ impl TelegramProvider {
             .get(self.file_download_url(&file.file_path))
             .send()
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| {
+                IrisError::Transport(Self::reqwest_error_text("file download", error))
+            })?;
         if !response.status().is_success() {
             return Err(IrisError::Transport(format!(
                 "telegram file download returned HTTP {} for path {}",
@@ -332,10 +353,9 @@ impl TelegramProvider {
                 file.file_path
             )));
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let bytes = response.bytes().await.map_err(|error| {
+            IrisError::Transport(Self::reqwest_error_text("file download", error))
+        })?;
 
         let size = bytes.len() as u64;
         let reference = self
@@ -421,27 +441,37 @@ impl MessageProvider for TelegramProvider {
         self.existing_realtime_status()
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
-        let mut by_chat = BTreeMap::<i64, Thread>::new();
-        for thread in self.realtime_hub()?.snapshot_threads(self.clone()) {
-            let chat_id = thread.source_id.parse::<i64>().map_err(|_| {
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
+        let mut by_chat = BTreeMap::<i64, (Thread, Vec<Message>)>::new();
+        for event in self.realtime_hub()?.snapshot_events(self.clone()) {
+            let chat_id = event.thread.source_id.parse::<i64>().map_err(|_| {
                 IrisError::Serialization("retained Telegram thread has invalid chat id".into())
             })?;
-            by_chat
-                .entry(chat_id)
-                .and_modify(|existing| {
-                    if thread.last_message_at > existing.last_message_at {
-                        existing.last_message_at = thread.last_message_at;
+            match by_chat.entry(chat_id) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (existing, messages) = entry.get_mut();
+                    if event.thread.last_message_at > existing.last_message_at {
+                        existing.last_message_at = event.thread.last_message_at;
                     }
-                    existing.participants.extend(thread.participants.clone());
+                    existing.participants.extend(event.thread.participants);
                     dedupe_contacts(&mut existing.participants);
-                })
-                .or_insert(thread);
+                    messages.push(event.message);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((event.thread, vec![event.message]));
+                }
+            }
         }
 
-        let mut threads: Vec<_> = by_chat.into_values().collect();
+        let mut threads: Vec<_> = by_chat
+            .into_values()
+            .filter(|(thread, messages)| telegram_thread_matches(thread, messages, filter))
+            .map(|(thread, _)| thread)
+            .collect();
         threads.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
-        threads.truncate(limit.unwrap_or(50) as usize);
+        if let Some(limit) = limit {
+            threads.truncate(limit as usize);
+        }
         self.record(
             AuditAction::Normalize,
             None,
@@ -519,11 +549,13 @@ impl MessageProvider for TelegramProvider {
                 .json(&json!({ "chat_id": chat_id, "text": message.body }))
                 .send()
                 .await
-                .map_err(|error| IrisError::Transport(error.to_string()))?;
-            let envelope: TelegramResponse<TelegramMessage> = response
-                .json()
-                .await
-                .map_err(|error| IrisError::Serialization(error.to_string()))?;
+                .map_err(|error| {
+                    IrisError::Transport(Self::reqwest_error_text("sendMessage", error))
+                })?;
+            let envelope: TelegramResponse<TelegramMessage> =
+                response.json().await.map_err(|error| {
+                    IrisError::Serialization(Self::reqwest_error_text("sendMessage", error))
+                })?;
             let sent = envelope.into_result()?.to_message();
             self.record(
                 AuditAction::Send,
@@ -1002,6 +1034,50 @@ fn dedupe_contacts(contacts: &mut Vec<Contact>) {
             std::collections::hash_map::Entry::Occupied(_) => false,
         }
     });
+}
+
+/// The chat itself, used as the recipient facet for `to` filtering.
+fn telegram_chat_contact(thread: &Thread) -> Contact {
+    Contact {
+        id: contact_uuid(format!("chat:{}", thread.source_id).as_bytes()),
+        source: PROVIDER_ID.into(),
+        provider_instance: thread.provider_instance.clone(),
+        source_id: thread.source_id.clone(),
+        display_name: thread.title.clone(),
+        avatar_url: None,
+        metadata: json!({
+            "username": thread.metadata.get("username").and_then(Value::as_str),
+        }),
+    }
+}
+
+fn telegram_thread_matches(thread: &Thread, messages: &[Message], filter: &ThreadFilter) -> bool {
+    let chat = telegram_chat_contact(thread);
+    let sender_and_recipient_match = messages.iter().any(|message| {
+        let from_matches = filter
+            .from
+            .as_deref()
+            .is_none_or(|needle| ThreadFilter::contact_matches(&message.sender, needle));
+        let to_matches = filter
+            .to
+            .as_deref()
+            .is_none_or(|needle| ThreadFilter::contact_matches(&chat, needle));
+        from_matches && to_matches
+    });
+    if !sender_and_recipient_match {
+        return false;
+    }
+    filter.query.as_deref().is_none_or(|query| {
+        thread
+            .title
+            .as_deref()
+            .is_some_and(|title| ThreadFilter::matches_text(title, query))
+            || ThreadFilter::contact_matches(&chat, query)
+            || thread
+                .participants
+                .iter()
+                .any(|contact| ThreadFilter::contact_matches(contact, query))
+    })
 }
 
 fn thread_uuid(chat_id: i64) -> Uuid {
@@ -2078,5 +2154,177 @@ mod tests {
             "no base64 of [7,7,7] in audit"
         );
         assert!(!metadata_text.contains("base64"));
+    }
+
+    /// A made-up token whose shape matches a Telegram bot token (`digits:secret`).
+    /// The value is synthetic and must never appear in error text.
+    const TEST_BOT_TOKEN: &str = "424242424:AAFakeIrisRedactionToken0000000000000"; // gitleaks:allow
+
+    /// An address that refuses connections: bind an ephemeral port, then close
+    /// the listener so nothing accepts on it.
+    fn refused_base_url() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let address = listener.local_addr().expect("ephemeral address");
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn refused_send_message_error_names_operation_and_cause_without_the_token() {
+        let provider =
+            TelegramProvider::with_base_url(TEST_BOT_TOKEN, refused_base_url(), test_store())
+                .expect("provider builds");
+        let message = OutboundMessage {
+            body: "hello".to_owned(),
+            subject: None,
+            html: None,
+            attachments: Vec::new(),
+        };
+
+        let error = provider
+            .send_message("42", &message)
+            .await
+            .expect_err("a refused connection must fail the send");
+        let text = error.to_string();
+
+        assert!(
+            !text.contains(TEST_BOT_TOKEN),
+            "the bot token must not appear in the error text: {text}"
+        );
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "the request URL must not appear in the error text: {text}"
+        );
+        assert!(
+            text.contains("sendMessage"),
+            "the failed operation must stay named: {text}"
+        );
+        assert!(
+            text.to_lowercase().contains("connection refused"),
+            "the transport cause must stay visible: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn undecodable_send_message_response_names_operation_without_the_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(format!("/bot{TEST_BOT_TOKEN}/sendMessage")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{"))
+            .mount(&server)
+            .await;
+
+        let provider = TelegramProvider::with_base_url(TEST_BOT_TOKEN, server.uri(), test_store())
+            .expect("provider builds");
+        let message = OutboundMessage {
+            body: "hello".to_owned(),
+            subject: None,
+            html: None,
+            attachments: Vec::new(),
+        };
+
+        let error = provider
+            .send_message("42", &message)
+            .await
+            .expect_err("an undecodable response must fail the send");
+        let IrisError::Serialization(text) = &error else {
+            panic!("expected a serialization error, got: {error}");
+        };
+
+        assert!(
+            !text.contains(TEST_BOT_TOKEN),
+            "the bot token must not appear in the error text: {text}"
+        );
+        assert!(
+            !text.contains("http://") && !text.contains("https://"),
+            "the request URL must not appear in the error text: {text}"
+        );
+        assert!(
+            text.contains("sendMessage"),
+            "the failed operation must stay named: {text}"
+        );
+        assert!(
+            text.contains("decoding response body"),
+            "the decoding cause must stay visible: {text}"
+        );
+    }
+    fn filter_contact(source_id: &str, name: &str) -> Contact {
+        Contact {
+            id: contact_uuid(source_id.as_bytes()),
+            source: PROVIDER_ID.into(),
+            provider_instance: None,
+            source_id: source_id.to_owned(),
+            display_name: Some(name.to_owned()),
+            avatar_url: None,
+            metadata: Value::Null,
+        }
+    }
+
+    #[test]
+    fn telegram_filters_use_sender_and_chat_for_to() {
+        let thread = Thread {
+            id: thread_uuid(42),
+            source: PROVIDER_ID.into(),
+            provider_instance: None,
+            source_id: "42".into(),
+            title: Some("Team Chat".into()),
+            participants: vec![filter_contact("alice", "Alice")],
+            last_message_at: Utc.with_ymd_and_hms(2026, 7, 16, 12, 0, 0).unwrap(),
+            unread_count: None,
+            metadata: json!({ "chat_type": "group", "username": "teamchat" }),
+        };
+        let message = Message {
+            id: Uuid::new_v4(),
+            thread_id: thread.id,
+            source: PROVIDER_ID.into(),
+            source_id: "1".into(),
+            sender: filter_contact("alice", "Alice"),
+            kind: MessageKind::Text,
+            body: "hello".into(),
+            attachments: Vec::new(),
+            timestamp: thread.last_message_at,
+            is_outbound: false,
+            metadata: Value::Null,
+        };
+
+        let from_alice = ThreadFilter {
+            from: Some("alice".into()),
+            ..Default::default()
+        };
+        assert!(telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &from_alice
+        ));
+        let to_chat = ThreadFilter {
+            to: Some("team chat".into()),
+            ..Default::default()
+        };
+        assert!(telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &to_chat
+        ));
+        let query = ThreadFilter {
+            query: Some("TEAMCHAT".into()),
+            ..Default::default()
+        };
+        assert!(telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &query
+        ));
+        let from_bob = ThreadFilter {
+            from: Some("bob".into()),
+            ..Default::default()
+        };
+        assert!(!telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &from_bob
+        ));
     }
 }
