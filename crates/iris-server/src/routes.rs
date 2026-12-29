@@ -18,15 +18,21 @@ use axum::{
 };
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundMessage, ProviderCapability, RetainedError, Thread,
+    MessageProvider, OutboundMessage, ProviderCapability, ReaderOperation, RetainedError, Thread,
 };
-use iris_providers::{LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache};
+use iris_providers::{
+    ForwardPollError, LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::app::{AppState, ThreadOwnerEntry};
+use crate::trusted_context::{
+    ForwardPollContextRejection, ResolvedPrincipal, extract_forward_poll_context,
+    map_forward_poll_context_rejection,
+};
 
 /// Generated MCP/operation manifest with the per-operation parameter
 /// locations table. It is the source of truth for which query keys each
@@ -98,7 +104,11 @@ pub fn router(state: AppState) -> Router {
 pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<HeaderValue>) -> Router {
     debug_assert_ne!(generated::GENERATED_ROUTES, []);
     let generated = generated::generated_router()
-        .layer(middleware::from_fn_with_state(state.clone(), ingest_auth));
+        .layer(middleware::from_fn_with_state(state.clone(), ingest_auth))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            forward_poll_auth,
+        ));
     let router = Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
@@ -153,6 +163,13 @@ async fn api_auth(
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    // The two forward-poll routes authenticate through the trusted-context
+    // adapter, never the deployment-wide legacy token: a poll request presents
+    // the reader credential in the same Authorization header, and the
+    // protected-path adapter resolves and authorizes it before any handler.
+    if forward_poll_operation_for_path(request.uri().path()).is_some() {
+        return next.run(request).await;
+    }
     if request.uri().path() == "/health" || state.api_token.is_none() {
         return next.run(request).await;
     }
@@ -171,6 +188,61 @@ async fn api_auth(
             }),
         )
             .into_response();
+    }
+    next.run(request).await
+}
+
+/// The forward-poll reader operation a request path serves, if any.
+///
+/// The two generated poll routes are the only protected paths; every other
+/// request bypasses this adapter completely.
+fn forward_poll_operation_for_path(path: &str) -> Option<ReaderOperation> {
+    if path == "/poll/threads" {
+        return Some(ReaderOperation::PollThreads);
+    }
+    let rest = path.strip_prefix("/poll/messages/")?;
+    if rest.is_empty() || rest.contains('/') {
+        None
+    } else {
+        Some(ReaderOperation::PollMessages)
+    }
+}
+
+/// Resolve the presented credential for the two forward-poll routes.
+///
+/// Runs on request parts only, before the generated context extractor, any
+/// body-consuming extractor, the handler body or provider work. A rejection is
+/// stored as a typed extension and mapped by the generated extractor; no
+/// handler or dispatch is reached.
+async fn forward_poll_auth(
+    State(state): State<AppState>,
+    mut request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let Some(operation) = forward_poll_operation_for_path(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let Some(settings) = state.forward_poll.as_ref() else {
+        request
+            .extensions_mut()
+            .insert(ForwardPollContextRejection::Unavailable);
+        return next.run(request).await;
+    };
+    match settings.trusted_context.resolve_headers(request.headers()) {
+        Ok(context) => {
+            if context.authorize(operation).is_err() {
+                request
+                    .extensions_mut()
+                    .insert(ForwardPollContextRejection::Authorization);
+            } else {
+                request.extensions_mut().insert(ResolvedPrincipal(context));
+            }
+        }
+        Err(rejection) => {
+            request
+                .extensions_mut()
+                .insert(ForwardPollContextRejection::Credential(rejection));
+        }
     }
     next.run(request).await
 }
@@ -392,8 +464,9 @@ pub(crate) async fn execute_generated_operation(
     state: &AppState,
     operation_name: &str,
     input: generated::GeneratedOperationInput,
+    context: Option<&ResolvedPrincipal>,
 ) -> Response {
-    let response = dispatch_generated_operation(state, operation_name, input).await;
+    let response = dispatch_generated_operation(state, operation_name, input, context).await;
     log_failed_generated_operation(operation_name, response).await
 }
 
@@ -401,8 +474,11 @@ async fn dispatch_generated_operation(
     state: &AppState,
     operation_name: &str,
     input: generated::GeneratedOperationInput,
+    context: Option<&ResolvedPrincipal>,
 ) -> Response {
     match operation_name {
+        "poll_messages" => forward_poll_messages(state, input, context).await,
+        "poll_threads" => forward_poll_threads(state, input, context).await,
         "list_threads" => match list_threads(state, input).await {
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
@@ -437,6 +513,102 @@ async fn dispatch_generated_operation(
         )
             .into_response(),
     }
+}
+
+async fn forward_poll_messages(
+    state: &AppState,
+    input: generated::GeneratedOperationInput,
+    context: Option<&ResolvedPrincipal>,
+) -> Response {
+    let (Some(context), Some(settings)) = (context, state.forward_poll.as_ref()) else {
+        return forward_poll_unavailable();
+    };
+    let Some(thread_id) = input.path.get("thread_id") else {
+        return forward_poll_bad_request("thread_id is required");
+    };
+    let limit = match forward_poll_limit(&input.query) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let since = input.query.get("since").map(String::as_str);
+    match settings
+        .service
+        .poll_messages(context.context(), thread_id, since, limit)
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => forward_poll_error_response(&error),
+    }
+}
+
+async fn forward_poll_threads(
+    state: &AppState,
+    input: generated::GeneratedOperationInput,
+    context: Option<&ResolvedPrincipal>,
+) -> Response {
+    let (Some(context), Some(settings)) = (context, state.forward_poll.as_ref()) else {
+        return forward_poll_unavailable();
+    };
+    let Some(provider_instance) = input.query.get("provider_instance") else {
+        return forward_poll_bad_request("provider_instance is required");
+    };
+    let limit = match forward_poll_limit(&input.query) {
+        Ok(limit) => limit,
+        Err(response) => return response,
+    };
+    let since = input.query.get("since").map(String::as_str);
+    match settings
+        .service
+        .poll_threads(context.context(), provider_instance, since, limit)
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => forward_poll_error_response(&error),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn forward_poll_limit(
+    query: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<u32>, Response> {
+    query.get("limit").map_or_else(
+        || Ok(None),
+        |raw| {
+            raw.parse::<u32>()
+                .map(Some)
+                .map_err(|_| forward_poll_bad_request("limit must be an unsigned integer"))
+        },
+    )
+}
+
+fn forward_poll_error_response(error: &ForwardPollError) -> Response {
+    let status =
+        StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (
+        status,
+        Json(ErrorResponse {
+            error: error.code().to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+fn forward_poll_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ErrorResponse {
+            error: "forward_cursor_auth_unavailable".to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+fn forward_poll_bad_request(detail: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": "invalid_request", "detail": detail })),
+    )
+        .into_response()
 }
 
 /// Upper bound on the response bytes inspected to recover a declared error
@@ -960,16 +1132,16 @@ fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<Err
         IrisError::UnsupportedCapability { .. }
         | IrisError::Retained(_)
         | IrisError::ScopeRegistrationConflict { .. } => StatusCode::BAD_REQUEST,
-        IrisError::RealtimeUnavailable { .. } | IrisError::SlowConsumer => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        IrisError::RealtimeUnavailable { .. }
+        | IrisError::SlowConsumer
+        | IrisError::ForwardPollUnsupported { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+        IrisError::ForwardCursorEpochChanged | IrisError::OwnerIndex(_) => StatusCode::CONFLICT,
         IrisError::RealtimeRetryExhausted { .. }
         | IrisError::Provider { .. }
         | IrisError::Config(_)
         | IrisError::Transport(_)
         | IrisError::Serialization(_) => StatusCode::BAD_GATEWAY,
         IrisError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
-        IrisError::OwnerIndex(_) => StatusCode::CONFLICT,
     };
     (
         status,
@@ -987,6 +1159,7 @@ const fn capability_name(capability: ProviderCapability) -> &'static str {
         ProviderCapability::ListThreads => "list_threads",
         ProviderCapability::ListContacts => "list_contacts",
         ProviderCapability::ReceiveRealtime => "receive_realtime",
+        ProviderCapability::ForwardPolling => "forward_polling",
         ProviderCapability::MarkRead => "mark_read",
         ProviderCapability::DeleteMessages => "delete_messages",
     }
@@ -1474,6 +1647,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         }
     }
 
@@ -2065,6 +2239,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
         let _router = super::router(app_state);
     }
@@ -2336,6 +2511,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
         let app = router(app_state);
         let providers = app
@@ -2989,6 +3165,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
         let app = router(state);
         let request = Request::post(format!("/messages/{thread_id}"))
@@ -3028,6 +3205,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
         let app = router(state);
         let request = Request::post(format!("/messages/{thread_id}"))
@@ -3079,6 +3257,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
         let mut input = input_with_thread(thread_id, &[]);
         input.body = serde_json::json!({
@@ -3209,6 +3388,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
 
         // Retrieve via the HTTP handler.
@@ -3247,6 +3427,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
 
         let random_id = Uuid::new_v4();
@@ -3274,6 +3455,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
 
         let response = get_attachment_content(
@@ -3312,6 +3494,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
 
         let response = get_attachment_content(
@@ -3357,6 +3540,7 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            forward_poll: None,
         };
 
         let response = get_attachment_content(

@@ -108,6 +108,26 @@ export interface ListContactsV2Params {
 /** Result type declared as `RetainedPage<Contact>`. */
 export type ListContactsV2Result = unknown;
 
+/** Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint. */
+export interface PollMessagesParams {
+  thread_id: string;
+  since?: string;
+  limit?: number;
+}
+
+/** Result type declared as `ForwardPollPage<Message>`. */
+export type PollMessagesResult = unknown;
+
+/** Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint. */
+export interface PollThreadsParams {
+  provider_instance: string;
+  since?: string;
+  limit?: number;
+}
+
+/** Result type declared as `ForwardPollPage<Thread>`. */
+export type PollThreadsResult = unknown;
+
 /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
 export interface SendMessageParams {
   thread_id: string;
@@ -238,6 +258,37 @@ export class IrisClient {
     }
     if (params.cursor !== undefined) {
       url.searchParams.set("cursor", String(params.cursor));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint. */
+  async pollMessages(params: PollMessagesParams): Promise<PollMessagesResult> {
+    const url = this.makeUrl("/poll/messages/" + encodeURIComponent(String(params.thread_id)));
+    if (params.since !== undefined) {
+      url.searchParams.set("since", String(params.since));
+    }
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint. */
+  async pollThreads(params: PollThreadsParams): Promise<PollThreadsResult> {
+    const url = this.makeUrl("/poll/threads");
+    if (params.provider_instance !== undefined) {
+      url.searchParams.set("provider_instance", String(params.provider_instance));
+    }
+    if (params.since !== undefined) {
+      url.searchParams.set("since", String(params.since));
+    }
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
     }
     return this.request(url, {
       method: "GET",

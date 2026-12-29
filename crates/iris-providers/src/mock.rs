@@ -176,6 +176,12 @@ impl MessageProvider for MockProvider {
         &self.instance_id
     }
 
+    fn forward_polling(&self) -> Option<&dyn iris_core::ForwardPolling> {
+        self.fixture
+            .as_ref()
+            .map(|_fixture| self as &dyn iris_core::ForwardPolling)
+    }
+
     async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
         let threads = self.fixture.as_ref().map_or_else(
             || {
@@ -439,6 +445,141 @@ fn fixture_data(instance_id: &str, source: &str, id_namespace: &str) -> FixtureD
         threads,
         contacts,
         messages,
+    }
+}
+
+/// Format one deterministic mock source position.
+fn format_mock_position(index: Option<usize>) -> String {
+    index.map_or_else(|| "v1:none".to_owned(), |index| format!("v1:{index}"))
+}
+
+/// Parse one deterministic mock source position.
+fn parse_mock_position(position: &str) -> Result<Option<usize>> {
+    let Some(raw) = position.strip_prefix("v1:") else {
+        return Err(IrisError::Provider {
+            provider: METADATA.id.to_owned(),
+            message: "mock forward position has an unsupported version".to_owned(),
+        });
+    };
+    if raw == "none" {
+        return Ok(None);
+    }
+    raw.parse::<usize>()
+        .map(Some)
+        .map_err(|_| IrisError::Provider {
+            provider: METADATA.id.to_owned(),
+            message: "mock forward position is malformed".to_owned(),
+        })
+}
+
+fn sorted_fixture_messages(fixture: &FixtureData) -> Vec<&Message> {
+    let mut messages: Vec<&Message> = fixture.messages.iter().collect();
+    messages.sort_by(|left, right| {
+        left.timestamp
+            .cmp(&right.timestamp)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    messages
+}
+
+#[async_trait]
+impl iris_core::ForwardPolling for MockProvider {
+    async fn poll_messages(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<iris_core::ForwardPollPage<Message>> {
+        let fixture = self.fixture.as_ref().ok_or_else(|| IrisError::Provider {
+            provider: METADATA.id.to_owned(),
+            message: "mock forward polling requires the deterministic fixture".to_owned(),
+        })?;
+        if !fixture
+            .threads
+            .iter()
+            .any(|thread| thread.id.to_string() == thread_id)
+        {
+            return Err(IrisError::NotFound(format!(
+                "thread not found: {thread_id}"
+            )));
+        }
+        let messages: Vec<&Message> = sorted_fixture_messages(fixture)
+            .into_iter()
+            .filter(|message| message.thread_id.to_string() == thread_id)
+            .collect();
+        let Some(since) = since else {
+            let checkpoint = messages.len().checked_sub(1);
+            return Ok(iris_core::ForwardPollPage {
+                items: Vec::new(),
+                next_since: format_mock_position(checkpoint),
+            });
+        };
+        let start = parse_mock_position(since)?.map_or(0, |index| index.saturating_add(1));
+        if start >= messages.len() {
+            return Ok(iris_core::ForwardPollPage {
+                items: Vec::new(),
+                next_since: since.to_owned(),
+            });
+        }
+        let items: Vec<Message> = messages[start..]
+            .iter()
+            .take(limit as usize)
+            .map(|message| (*message).clone())
+            .collect();
+        let last = start + items.len() - 1;
+        Ok(iris_core::ForwardPollPage {
+            items,
+            next_since: format_mock_position(Some(last)),
+        })
+    }
+
+    async fn poll_threads(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<iris_core::ForwardPollPage<Thread>> {
+        let fixture = self.fixture.as_ref().ok_or_else(|| IrisError::Provider {
+            provider: METADATA.id.to_owned(),
+            message: "mock forward polling requires the deterministic fixture".to_owned(),
+        })?;
+        let messages = sorted_fixture_messages(fixture);
+        let Some(since) = since else {
+            let checkpoint = messages.len().checked_sub(1);
+            return Ok(iris_core::ForwardPollPage {
+                items: Vec::new(),
+                next_since: format_mock_position(checkpoint),
+            });
+        };
+        let start = parse_mock_position(since)?.map_or(0, |index| index.saturating_add(1));
+        if start >= messages.len() {
+            return Ok(iris_core::ForwardPollPage {
+                items: Vec::new(),
+                next_since: since.to_owned(),
+            });
+        }
+        let mut items = Vec::new();
+        let mut last = start;
+        for (offset, message) in messages[start..].iter().enumerate() {
+            let Some(thread) = fixture
+                .threads
+                .iter()
+                .find(|thread| thread.id == message.thread_id)
+            else {
+                return Err(IrisError::Provider {
+                    provider: METADATA.id.to_owned(),
+                    message: "fixture message references an unknown thread".to_owned(),
+                });
+            };
+            items.push(thread.clone());
+            last = start + offset;
+            if items.len() >= limit as usize {
+                break;
+            }
+        }
+        Ok(iris_core::ForwardPollPage {
+            items,
+            next_since: format_mock_position(Some(last)),
+        })
     }
 }
 

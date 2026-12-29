@@ -122,6 +122,67 @@ operations:
         type: string
         required: false
         location: query
+  - name: poll_messages
+    description: >-
+      Forward-poll normalized messages in one exact thread using opaque `since`
+      continuations. Hydrate with `list_messages` first if current history is
+      needed, then call without `since` to bootstrap: the response always has
+      `items: []` and a non-null `next_since` checkpoint at the snapshot's final
+      position. Persist `next_since` and replay it unchanged; a poll returns only
+      changes strictly after the saved position, an empty page returns the same
+      checkpoint, and cursors are opaque, deployment-bound and not portable.
+      Pages return at most `limit` items plus the next checkpoint.
+    method: GET
+    path: /poll/messages/{thread_id}
+    read: true
+    output_type: ForwardPollPage<Message>
+    parameters:
+      - name: thread_id
+        description: Exact Iris thread ID to poll. Ownership resolves only from the authoritative owner index.
+        type: string
+        required: true
+        location: path
+      - name: since
+        description: Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.
+        type: string
+        required: false
+        location: query
+      - name: limit
+        description: Maximum number of changes to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+  - name: poll_threads
+    description: >-
+      Forward-poll ordered thread-change observations for one exact configured
+      provider instance. Hydrate with `list_threads` first if current history is
+      needed, then call without `since` to bootstrap: the response always has
+      `items: []` and a non-null `next_since` checkpoint at the snapshot's final
+      position. Persist `next_since` and replay it unchanged; a poll returns only
+      changes strictly after the saved position, an empty page returns the same
+      checkpoint, the same thread may appear more than once in provider order,
+      and cursors are opaque, deployment-bound and not portable. There is no
+      aggregate multi-provider checkpoint.
+    method: GET
+    path: /poll/threads
+    read: true
+    output_type: ForwardPollPage<Thread>
+    parameters:
+      - name: provider_instance
+        description: Exact configured provider instance id from `GET /providers`; thread polling permits no aggregate checkpoint.
+        type: string
+        required: true
+        location: query
+      - name: since
+        description: Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.
+        type: string
+        required: false
+        location: query
+      - name: limit
+        description: Maximum number of changes to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
   - name: send_message
     description: >-
       Send a message to a thread through the owning provider. For the email

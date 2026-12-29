@@ -21,6 +21,8 @@ pub enum ProviderCapability {
     ListContacts,
     /// Supports real-time message reception (webhooks, polling, streaming).
     ReceiveRealtime,
+    /// Supports ordered forward polling with an opaque continuation.
+    ForwardPolling,
     /// Supports marking messages as read.
     MarkRead,
     /// Supports deletion of messages.
@@ -124,6 +126,15 @@ pub trait MessageProvider: Send + Sync {
     /// This must not perform I/O or initialize polling infrastructure.
     fn realtime_status(&self) -> RealtimeStatus {
         RealtimeStatus::inactive()
+    }
+
+    /// The optional ordered forward-poll capability.
+    ///
+    /// Providers that cannot guarantee an immutable, totally ordered source
+    /// position keep the default `None` and reject polling with
+    /// `forward_poll_unsupported` before any page read.
+    fn forward_polling(&self) -> Option<&dyn crate::forward_poll::ForwardPolling> {
+        None
     }
 
     /// Shut down realtime infrastructure owned by this provider.

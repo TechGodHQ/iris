@@ -87,7 +87,7 @@ async fn dispatch_mcp_tool(
             Value::Object(body)
         },
     };
-    let response = execute_generated_operation(state, name, input).await;
+    let response = execute_generated_operation(state, name, input, None).await;
     let status = response.status();
     let bytes = to_bytes(response.into_body(), MAX_TOOL_RESPONSE_BYTES)
         .await

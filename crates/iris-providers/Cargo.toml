@@ -13,6 +13,7 @@ workspace = true
 iris-core = { path = "../iris-core" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 async-trait = { workspace = true }

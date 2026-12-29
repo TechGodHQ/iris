@@ -19,6 +19,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message as SmtpMessage, Tokio1Executor};
 use mail_parser::{Address as ParsedAddress, HeaderValue, MessageParser, MimeHeaders, PartType};
 use native_tls::TlsConnector;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -32,6 +33,7 @@ const METADATA: ProviderMetadata = ProviderMetadata {
         ProviderCapability::SendAttachments,
         ProviderCapability::ListThreads,
         ProviderCapability::ListContacts,
+        ProviderCapability::ForwardPolling,
     ],
 };
 const UUID_NAMESPACE: Uuid = Uuid::from_u128(0x6e6c_4e12_1a7d_4a3c_8b53_8914_42f3_0002);
@@ -156,6 +158,252 @@ impl EmailProvider {
                 .map_err(|error| IrisError::Transport(error.to_string()))??;
         self.store_fetched_attachments(&mut messages).await?;
         Ok(messages)
+    }
+
+    /// One email forward-poll position: UIDVALIDITY epoch plus UID.
+    fn forward_position(uidvalidity: Option<u32>, uid: u32) -> String {
+        serde_json::to_string(&EmailForwardPosition {
+            version: EMAIL_FORWARD_POSITION_VERSION,
+            uidvalidity: uidvalidity.unwrap_or(0),
+            uid,
+        })
+        .expect("email forward position serializes")
+    }
+
+    /// Parse and validate one email forward-poll position.
+    fn parse_forward_position(position: &str) -> Result<EmailForwardPosition> {
+        let parsed: EmailForwardPosition =
+            serde_json::from_str(position).map_err(|_| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: "email forward position is malformed".to_owned(),
+            })?;
+        if parsed.version != EMAIL_FORWARD_POSITION_VERSION {
+            return Err(IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: "email forward position has an unsupported version".to_owned(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    /// Read the current UIDVALIDITY of the configured mailbox.
+    fn poll_messages_blocking(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, String)> {
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let client = imap::connect(
+            (self.imap_host.as_str(), self.imap_port),
+            self.imap_host.as_str(),
+            &tls,
+        )
+        .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let mut session = client
+            .login(&self.username, &self.password)
+            .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result = self.poll_messages_from_session(&mut session, thread_id, since, limit);
+        let _ = session.logout();
+        result
+    }
+
+    fn poll_messages_from_session<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<T>,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, String)> {
+        let mailbox = session
+            .examine(&self.mailbox)
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let uidvalidity = mailbox.uid_validity;
+        let saved = since.map(Self::parse_forward_position).transpose()?;
+        if let Some(saved) = &saved
+            && saved.uidvalidity != uidvalidity.unwrap_or(0)
+        {
+            return Err(IrisError::ForwardCursorEpochChanged);
+        }
+        let uids = session
+            .uid_search("ALL")
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let mut uids: Vec<u32> = uids.into_iter().collect();
+        uids.sort_unstable();
+        uids.dedup();
+        let Some(saved) = saved else {
+            let checkpoint = uids.last().copied().unwrap_or(0);
+            return Ok((Vec::new(), Self::forward_position(uidvalidity, checkpoint)));
+        };
+        let wanted: Vec<u32> = uids.into_iter().filter(|uid| *uid > saved.uid).collect();
+        let mut matched: Vec<(u32, EmailEnvelope)> = Vec::new();
+        for (uid, envelope) in Self::fetch_headers_for_uids(session, &wanted, self.page_size)? {
+            if envelope.matches_thread(thread_id) {
+                matched.push((uid, envelope));
+            }
+            if matched.len() >= limit as usize {
+                break;
+            }
+        }
+        if matched.is_empty() {
+            return Ok((
+                Vec::new(),
+                since.expect("continued poll has cursor").to_owned(),
+            ));
+        }
+        let matched: Vec<(u32, EmailEnvelope)> = matched.into_iter().take(limit as usize).collect();
+        let next_uid = matched.last().map_or(saved.uid, |(uid, _)| *uid);
+        let message_uids: Vec<u32> = matched.iter().map(|(uid, _)| *uid).collect();
+        let mut bodies = Self::fetch_bodies_for_uids(session, &message_uids, self.page_size)?;
+        bodies.sort_by_key(|(uid, _)| {
+            message_uids
+                .iter()
+                .position(|candidate| candidate == uid)
+                .unwrap_or(usize::MAX)
+        });
+        let from = self.configured_from_address();
+        let messages = bodies
+            .into_iter()
+            .map(|(_, email)| email.to_message_from(&from))
+            .collect();
+        Ok((messages, Self::forward_position(uidvalidity, next_uid)))
+    }
+
+    fn poll_threads_blocking(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Thread>, String)> {
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let client = imap::connect(
+            (self.imap_host.as_str(), self.imap_port),
+            self.imap_host.as_str(),
+            &tls,
+        )
+        .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let mut session = client
+            .login(&self.username, &self.password)
+            .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result = self.poll_threads_from_session(&mut session, since, limit);
+        let _ = session.logout();
+        result
+    }
+
+    fn poll_threads_from_session<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<T>,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Thread>, String)> {
+        let mailbox = session
+            .examine(&self.mailbox)
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let uidvalidity = mailbox.uid_validity;
+        let saved = since.map(Self::parse_forward_position).transpose()?;
+        if let Some(saved) = &saved
+            && saved.uidvalidity != uidvalidity.unwrap_or(0)
+        {
+            return Err(IrisError::ForwardCursorEpochChanged);
+        }
+        let uids = session
+            .uid_search("ALL")
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let mut uids: Vec<u32> = uids.into_iter().collect();
+        uids.sort_unstable();
+        uids.dedup();
+        let Some(saved) = saved else {
+            let checkpoint = uids.last().copied().unwrap_or(0);
+            return Ok((Vec::new(), Self::forward_position(uidvalidity, checkpoint)));
+        };
+        let wanted: Vec<u32> = uids.into_iter().filter(|uid| *uid > saved.uid).collect();
+        let mut headers = Self::fetch_headers_for_uids(session, &wanted, self.page_size)?;
+        headers.truncate(limit as usize);
+        if headers.is_empty() {
+            return Ok((
+                Vec::new(),
+                since.expect("continued poll has cursor").to_owned(),
+            ));
+        }
+        let next_uid = headers.last().map_or(saved.uid, |(uid, _)| *uid);
+        let threads = headers
+            .into_iter()
+            .map(|(_, envelope)| envelope.to_thread())
+            .collect();
+        Ok((threads, Self::forward_position(uidvalidity, next_uid)))
+    }
+
+    fn fetch_headers_for_uids<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        uids: &[u32],
+        page_size: u32,
+    ) -> Result<Vec<(u32, EmailEnvelope)>> {
+        let mut headers = Vec::new();
+        for chunk in uids.chunks(page_size.max(1) as usize) {
+            let sequence = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(sequence, "BODY.PEEK[HEADER]")
+                .map_err(|error| IrisError::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: error.to_string(),
+                })?;
+            for fetch in &fetches {
+                if let Some(raw) = fetch.header() {
+                    let mut email = parse_email(raw);
+                    email.attachments.clear();
+                    email.raw_attachments.clear();
+                    headers.push((fetch.uid.unwrap_or_default(), email));
+                }
+            }
+        }
+        headers.sort_by_key(|(uid, _)| *uid);
+        Ok(headers)
+    }
+
+    fn fetch_bodies_for_uids<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        uids: &[u32],
+        page_size: u32,
+    ) -> Result<Vec<(u32, EmailEnvelope)>> {
+        let mut bodies = Vec::new();
+        for chunk in uids.chunks(page_size.max(1) as usize) {
+            let sequence = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(sequence, "BODY.PEEK[]")
+                .map_err(|error| IrisError::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: error.to_string(),
+                })?;
+            for fetch in &fetches {
+                if let Some(raw) = fetch.body() {
+                    bodies.push((fetch.uid.unwrap_or_default(), parse_email(raw)));
+                }
+            }
+        }
+        Ok(bodies)
     }
 
     /// The blocking IMAP session has closed; persist attachment bytes via
@@ -499,6 +747,17 @@ impl EmailProviderConfig {
     }
 }
 
+/// Version tag of the opaque email forward-poll position.
+const EMAIL_FORWARD_POSITION_VERSION: u8 = 1;
+
+/// Opaque email forward-poll position: UIDVALIDITY epoch plus UID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct EmailForwardPosition {
+    version: u8,
+    uidvalidity: u32,
+    uid: u32,
+}
+
 /// Controls which UIDs [`EmailProvider::fetch_messages`] selects.
 ///
 /// At most one of `since_uid` or `limit` should be `Some`. If both are `None`,
@@ -588,6 +847,10 @@ fn threads_from_envelopes(messages: Vec<EmailEnvelope>, limit: Option<u32>) -> V
 impl MessageProvider for EmailProvider {
     fn metadata(&self) -> &ProviderMetadata {
         &METADATA
+    }
+
+    fn forward_polling(&self) -> Option<&dyn iris_core::ForwardPolling> {
+        Some(self)
     }
 
     async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
@@ -787,6 +1050,59 @@ impl EmailReplyContext {
                 }
             },
         )
+    }
+}
+
+#[async_trait]
+impl iris_core::ForwardPolling for EmailProvider {
+    async fn poll_messages(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<iris_core::ForwardPollPage<Message>> {
+        let config = self.clone();
+        let thread = thread_id.to_owned();
+        let since = since.map(str::to_owned);
+        let (messages, next_since) = tokio::task::spawn_blocking(move || {
+            config.poll_messages_blocking(&thread, since.as_deref(), limit)
+        })
+        .await
+        .map_err(|error| IrisError::Transport(error.to_string()))??;
+        self.record(
+            AuditAction::Normalize,
+            Some(thread_id.to_owned()),
+            json!({ "operation": "poll_messages", "count": messages.len() }),
+        )
+        .await?;
+        Ok(iris_core::ForwardPollPage {
+            items: messages,
+            next_since,
+        })
+    }
+
+    async fn poll_threads(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<iris_core::ForwardPollPage<Thread>> {
+        let config = self.clone();
+        let since = since.map(str::to_owned);
+        let (threads, next_since) = tokio::task::spawn_blocking(move || {
+            config.poll_threads_blocking(since.as_deref(), limit)
+        })
+        .await
+        .map_err(|error| IrisError::Transport(error.to_string()))??;
+        self.record(
+            AuditAction::Normalize,
+            None,
+            json!({ "operation": "poll_threads", "count": threads.len() }),
+        )
+        .await?;
+        Ok(iris_core::ForwardPollPage {
+            items: threads,
+            next_since,
+        })
     }
 }
 
@@ -2719,5 +3035,103 @@ mod tests {
                 .is_none(),
             "a thread outside the oldest edge must not gain a reply context"
         );
+    }
+
+    #[test]
+    fn forward_poll_bootstrap_checkpoints_at_the_snapshot_final_position() {
+        let mut script = mailbox_prelude(b"* SEARCH 7 12\r\n");
+        script.extend_from_slice(b"a4 OK done\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, "thread", None, 50)
+            .expect("bootstrap succeeds");
+        assert_eq!(messages.len(), 0);
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.version, 1);
+        assert_eq!(checkpoint.uidvalidity, 42);
+        assert_eq!(checkpoint.uid, 12);
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            !commands.contains("UID FETCH"),
+            "bootstrap performs no page read: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_poll_hydrates_only_the_exact_thread_after_the_saved_uid() {
+        let header = b"Message-ID: <poll-1@example.com>\r\nSubject: poll subject\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let full = b"Message-ID: <poll-1@example.com>\r\nSubject: poll subject\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\nhello after the checkpoint";
+        let thread_id = parse_email(header).to_thread().id.to_string();
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let mut script = mailbox_prelude(b"* SEARCH 12 13\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[]", full);
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &thread_id, Some(&position), 50)
+            .expect("continued poll succeeds");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].thread_id, Uuid::parse_str(&thread_id).unwrap());
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 13);
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 13 BODY.PEEK[HEADER]"),
+            "{commands}"
+        );
+        assert!(commands.contains("UID FETCH 13 BODY.PEEK[]"), "{commands}");
+        assert!(
+            !commands.contains("BODY[]"),
+            "plain BODY[] must never mark seen: {commands}"
+        );
+        assert!(
+            !commands.contains("STORE"),
+            "reader poll never mutates: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_poll_uidvalidity_change_is_rejected_before_listing() {
+        let script = mailbox_prelude(b"* SEARCH 13\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let stale = EmailProvider::forward_position(Some(41), 12);
+        let error = provider
+            .poll_messages_from_session(&mut session, "thread", Some(&stale), 50)
+            .expect_err("epoch change is rejected");
+        assert!(matches!(error, IrisError::ForwardCursorEpochChanged));
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            !commands.contains("UID FETCH"),
+            "no listing after epoch mismatch: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_thread_poll_emits_ordered_duplicate_snapshots() {
+        let first_header = b"Message-ID: <thread-a@example.com>\r\nSubject: same thread\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let second_header = b"Message-ID: <thread-a@example.com>\r\nSubject: same thread\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 13:00:00 +0000\r\n\r\n";
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", first_header);
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", second_header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        let (mut session, _written) = scripted_session(script);
+        let provider = test_provider();
+        let (threads, next) = provider
+            .poll_threads_from_session(&mut session, Some(&position), 50)
+            .expect("thread poll succeeds");
+        assert_eq!(threads.len(), 2, "one snapshot per source position");
+        assert_eq!(
+            threads[0].id, threads[1].id,
+            "duplicate thread observations are honest"
+        );
+        assert!(threads[0].last_message_at < threads[1].last_message_at);
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 14);
     }
 }
