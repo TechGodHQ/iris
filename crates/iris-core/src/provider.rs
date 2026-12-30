@@ -22,6 +22,8 @@ pub enum ProviderCapability {
     ListContacts,
     /// Supports real-time message reception (webhooks, polling, streaming).
     ReceiveRealtime,
+    /// Supports ordered forward polling with an opaque continuation.
+    ForwardPolling,
     /// Supports marking messages as read.
     MarkRead,
     /// Supports deletion of messages.
@@ -40,6 +42,7 @@ impl ProviderCapability {
             Self::ListThreads => "list_threads",
             Self::ListContacts => "list_contacts",
             Self::ReceiveRealtime => "receive_realtime",
+            Self::ForwardPolling => "forward_polling",
             Self::MarkRead => "mark_read",
             Self::DeleteMessages => "delete_messages",
         }
@@ -262,6 +265,33 @@ pub trait MessageProvider: Send + Sync {
     /// This must not perform I/O or initialize polling infrastructure.
     fn realtime_status(&self) -> RealtimeStatus {
         RealtimeStatus::inactive()
+    }
+
+    /// The optional ordered forward-poll capability.
+    ///
+    /// Providers that cannot guarantee an immutable, totally ordered source
+    /// position keep the default `None` and reject polling with
+    /// `forward_poll_unsupported` before any page read.
+    fn forward_polling(&self) -> Option<&dyn crate::forward_poll::ForwardPolling> {
+        None
+    }
+
+    /// Exhaustive thread snapshot for trusted owner-index acquisition.
+    ///
+    /// This is a server acquisition, not a display listing: it must observe
+    /// every thread on the configured instance and must not apply the
+    /// `list_threads` display or message-window caps. A bounded listing is
+    /// never a coverage certificate, so providers that cannot attest
+    /// completeness keep the default error and owner acquisition fails
+    /// closed with `owner_index_incomplete` instead of publishing a false
+    /// certificate.
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        Err(crate::IrisError::OwnerIndex(
+            crate::OwnerIndexError::Incomplete(format!(
+                "provider '{}' cannot attest exhaustive owner acquisition",
+                self.id()
+            )),
+        ))
     }
 
     /// Shut down realtime infrastructure owned by this provider.

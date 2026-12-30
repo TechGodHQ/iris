@@ -10,8 +10,8 @@
 //! working.
 
 pub use hydra_codegen::{
-    DescribeConfig, GenerateConfig, GeneratedArtifacts, generate_all, verify_generated,
-    write_generated,
+    DescribeConfig, GenerateConfig, GeneratedArtifacts, RequestContextConfig, RequestContextScope,
+    generate_all, verify_generated, write_generated,
 };
 pub use hydra_core::{
     ApiDefinition, Delivery, HttpMethod, Operation, Parameter, ParameterLocation, Surface,
@@ -20,6 +20,12 @@ pub use hydra_core::{
 
 /// Hydra generation knobs for iris: generated HTTP handlers dispatch to the
 /// server's shared operation executor with iris's application state.
+///
+/// Only the two forward-poll operations opt into the typed request-context
+/// seam: their generated handlers extract the already-resolved principal from
+/// request parts before any body or provider work, and pass it as a separate
+/// typed dispatch argument. Every other unary operation receives `None` and
+/// keeps its previous behavior.
 #[must_use]
 pub fn iris_generate_config() -> GenerateConfig {
     GenerateConfig {
@@ -37,5 +43,12 @@ pub fn iris_generate_config() -> GenerateConfig {
             cli: true,
             http_path: Some("/contract".to_string()),
         },
+        request_context: Some(RequestContextConfig {
+            scope: RequestContextScope::Operations,
+            operations: vec!["poll_messages".to_string(), "poll_threads".to_string()],
+            context_type: "crate::trusted_context::ResolvedPrincipal".to_string(),
+            extractor: "super::extract_forward_poll_context".to_string(),
+            rejection_mapper: "super::map_forward_poll_context_rejection".to_string(),
+        }),
     }
 }

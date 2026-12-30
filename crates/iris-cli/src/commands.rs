@@ -2,14 +2,19 @@
 
 use clap::Args;
 use iris_core::{
-    AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, IrisError, MessageProvider,
-    OutboundAttachment, OutboundMessage, ProviderDescriptor, RetainedError, ThreadFilter,
+    AuditAction, AuditFilter, AuditLog, DirectInvocationProof, ForwardCursorCipher, IngestBatch,
+    IngestOutcome, IrisError, MessageProvider, OutboundAttachment, OutboundMessage,
+    OwnerCoverageCertificate, OwnerInstanceRef, OwnerProvenance, ProviderDescriptor,
+    ProviderInstanceId, RetainedError, SystemClock, ThreadFilter, TrustedOwnerObservation,
+    UnixClock,
 };
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
 };
+use iris_providers::forward_poll::{ForwardPollError, ForwardPollService};
 use iris_providers::live::LiveQueryService;
 use iris_providers::retained::{RetainedQueryService, retained_error_json};
+use iris_storage::OwnerAcquisition;
 
 use crate::generated;
 
@@ -49,7 +54,10 @@ fn get_providers_from_path(
 }
 
 /// Execute a generated API operation command.
-pub async fn execute_generated(command: generated::GeneratedCommand) -> anyhow::Result<()> {
+pub async fn execute_generated(
+    command: generated::GeneratedCommand,
+    launch_channel: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     // `describe` never reaches a provider or the runtime: the generated
     // helper prints the compiled-in contract and returns the process exit
     // code (0 on success, 2 for an unknown operation name).
@@ -65,7 +73,12 @@ pub async fn execute_generated(command: generated::GeneratedCommand) -> anyhow::
         // runtime can honor the output mode without leaking it into HTTP.
         generated::GeneratedCommand::Watch(args) => subscribe_events(args).await,
         command => {
-            execute_generated_operation(command.operation_name(), command.parameters_json()).await
+            execute_generated_operation(
+                command.operation_name(),
+                command.parameters_json(),
+                launch_channel,
+            )
+            .await
         }
     }
 }
@@ -73,6 +86,7 @@ pub async fn execute_generated(command: generated::GeneratedCommand) -> anyhow::
 async fn execute_generated_operation(
     operation_name: &str,
     parameters: serde_json::Value,
+    launch_channel: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     match operation_name {
         "list_messages" => list_messages(serde_json::from_value(parameters)?).await,
@@ -82,6 +96,8 @@ async fn execute_generated_operation(
         "list_messages_v2" => list_messages_v2(serde_json::from_value(parameters)?).await,
         "list_threads_v2" => list_threads_v2(serde_json::from_value(parameters)?).await,
         "list_contacts_v2" => list_contacts_v2(serde_json::from_value(parameters)?).await,
+        "poll_messages" => poll_messages(serde_json::from_value(parameters)?, launch_channel).await,
+        "poll_threads" => poll_threads(serde_json::from_value(parameters)?, launch_channel).await,
         "send_message" => send_message(serde_json::from_value(parameters)?).await,
         "audit_query" => audit_query(serde_json::from_value(parameters)?).await,
         "ingest_batch" => ingest_batch(serde_json::from_value(parameters)?).await,
@@ -192,6 +208,174 @@ async fn list_contacts(args: generated::ListContactsArgs) -> anyhow::Result<()> 
         .list_contacts(args.limit, args.cursor.as_deref())
         .await?;
     print_json(&contacts)
+}
+
+fn owner_index_dir() -> std::path::PathBuf {
+    let mut path = std::env::var("IRIS_OWNER_INDEX_DIR").map_or_else(
+        |_| {
+            let mut path =
+                dirs::data_local_dir().unwrap_or_else(|| std::path::PathBuf::from("./.iris"));
+            path.push("iris");
+            path.push("owner-index");
+            path
+        },
+        std::path::PathBuf::from,
+    );
+    path.push("");
+    path
+}
+
+fn forward_poll_service(
+    config: &IrisConfig,
+    providers: Vec<std::sync::Arc<dyn MessageProvider>>,
+) -> anyhow::Result<ForwardPollService> {
+    let Some(keys) = config.resolved_forward_cursor_keys()? else {
+        anyhow::bail!("forward_cursor_auth_unavailable");
+    };
+    let owners = std::sync::Arc::new(iris_storage::AuthoritativeOwnerIndex::new(
+        iris_storage::LocalFsOwnerIndexStore::new(owner_index_dir()),
+    ));
+    let incarnations = config.resolved_instance_incarnations()?;
+    Ok(ForwardPollService::new(
+        providers,
+        Some(owners),
+        Some(std::sync::Arc::new(ForwardCursorCipher::new(keys))),
+        incarnations,
+    ))
+}
+
+fn forward_poll_settings(
+    config: &IrisConfig,
+    providers: Vec<std::sync::Arc<dyn MessageProvider>>,
+    owners: std::sync::Arc<iris_storage::AuthoritativeOwnerIndex>,
+) -> anyhow::Result<Option<iris_server::ForwardPollSettings>> {
+    let Some(keys) = config.resolved_forward_cursor_keys()? else {
+        return Ok(None);
+    };
+    let policy = config.resolved_credential_policy()?;
+    let incarnations = config.resolved_instance_incarnations()?;
+    let service = ForwardPollService::new(
+        providers,
+        Some(owners),
+        Some(std::sync::Arc::new(ForwardCursorCipher::new(keys))),
+        incarnations,
+    );
+    Ok(Some(iris_server::ForwardPollSettings {
+        trusted_context: std::sync::Arc::new(iris_server::TrustedContextConfig::new(policy)),
+        service: std::sync::Arc::new(service),
+    }))
+}
+
+/// Populate the durable owner index from one complete startup acquisition.
+///
+/// This is server acquisition (a trusted provenance), not validation-time
+/// discovery: continuation validation never performs provider I/O, and a
+/// failed acquisition leaves the index untouched so polls fail closed.
+async fn acquire_owner_index(
+    config: &IrisConfig,
+    providers: &[std::sync::Arc<dyn MessageProvider>],
+    owners: &iris_storage::AuthoritativeOwnerIndex,
+) -> anyhow::Result<()> {
+    let incarnations = config.resolved_instance_incarnations()?;
+    let epoch = {
+        let snapshot = owners.store().read_snapshot()?;
+        let now = SystemClock.now_unix();
+        snapshot
+            .coverage_epoch()
+            .map_or(now, |existing| existing.saturating_add(1).max(now))
+    };
+    let mut acquisition = OwnerAcquisition::new(epoch);
+    let mut enabled = Vec::new();
+    for provider in providers {
+        let instance = ProviderInstanceId::new(provider.id())
+            .map_err(|error| anyhow::anyhow!("invalid provider instance id: {error}"))?;
+        let incarnation = *incarnations.get(provider.id()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "provider instance '{}' has no configuration incarnation",
+                provider.id()
+            )
+        })?;
+        enabled.push(OwnerInstanceRef::new(provider.id(), incarnation));
+        // A bounded display listing is never a coverage certificate: only an
+        // exhaustive acquisition may back the closed-world certificate, and
+        // providers that cannot attest completeness fail the whole
+        // acquisition closed with `owner_index_incomplete`.
+        let threads = provider.acquisition_threads().await.map_err(|error| {
+            anyhow::anyhow!("owner acquisition for '{}' failed: {error}", provider.id())
+        })?;
+        for thread in threads {
+            acquisition = acquisition.with_observation(TrustedOwnerObservation::new(
+                thread.id,
+                instance.clone(),
+                incarnation,
+                OwnerProvenance::ServerAcquisition,
+            ));
+        }
+    }
+    let certificate = OwnerCoverageCertificate::new(epoch, enabled.clone(), enabled);
+    acquisition = acquisition.complete().with_certificate(certificate);
+    owners.store().apply_acquisition(&acquisition)?;
+    Ok(())
+}
+
+fn direct_invocation_proof(
+    config: &IrisConfig,
+    launch_channel: Option<&std::path::Path>,
+) -> anyhow::Result<DirectInvocationProof> {
+    let Some(root) = launch_channel else {
+        anyhow::bail!("forward_cursor_auth_unavailable");
+    };
+    let policy = config.resolved_credential_policy()?;
+    DirectInvocationProof::adopt(root, &policy, SystemClock.now_unix())
+        .map_err(|error| anyhow::anyhow!(error.code()))
+}
+
+fn forward_poll_cli_error(error: &ForwardPollError) -> anyhow::Error {
+    anyhow::anyhow!(error.code())
+}
+
+async fn poll_messages(
+    args: generated::PollMessagesArgs,
+    launch_channel: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let config = load_default_config()?;
+    let proof = direct_invocation_proof(&config, launch_channel)?;
+    let providers = providers_from_config(&config, &attachment_store(), &audit_log())?;
+    let service = forward_poll_service(&config, providers)?;
+    match service
+        .poll_messages(
+            proof.context(),
+            &args.thread_id,
+            args.since.as_deref(),
+            args.limit,
+        )
+        .await
+    {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(forward_poll_cli_error(&error)),
+    }
+}
+
+async fn poll_threads(
+    args: generated::PollThreadsArgs,
+    launch_channel: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let config = load_default_config()?;
+    let proof = direct_invocation_proof(&config, launch_channel)?;
+    let providers = providers_from_config(&config, &attachment_store(), &audit_log())?;
+    let service = forward_poll_service(&config, providers)?;
+    match service
+        .poll_threads(
+            proof.context(),
+            &args.provider_instance,
+            args.since.as_deref(),
+            args.limit,
+        )
+        .await
+    {
+        Ok(page) => print_json(&page),
+        Err(error) => Err(forward_poll_cli_error(&error)),
+    }
 }
 
 fn retained_service() -> anyhow::Result<RetainedQueryService> {
@@ -484,7 +668,19 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         None => load_default_config()?,
     };
     let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config)?;
-    let app = iris_server::create_app_with_ingest_sse_api_token_and_cors(
+    let owners = std::sync::Arc::new(iris_storage::AuthoritativeOwnerIndex::new(
+        iris_storage::LocalFsOwnerIndexStore::new(owner_index_dir()),
+    ));
+    let forward_poll = forward_poll_settings(&config, providers.clone(), owners.clone())?;
+    if forward_poll.is_some()
+        && let Err(error) = acquire_owner_index(&config, &providers, &owners).await
+    {
+        tracing::warn!(
+            %error,
+            "owner-index acquisition failed; forward polling stays unavailable until a complete acquisition publishes"
+        );
+    }
+    let app = iris_server::create_app_with_forward_poll(
         providers.clone(),
         store,
         audit,
@@ -493,7 +689,9 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         ingest_secrets,
         iris_server::sse::SseSettings::default(),
         api_token,
+        iris_server::IngestPublicationSettings::default(),
         cors_allowed_origins,
+        forward_poll,
     );
 
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;

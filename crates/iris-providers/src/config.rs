@@ -15,11 +15,13 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use iris_core::{
-    AttachmentStore, AuditEntry, AuditEvent, AuditFilter, AuditLog, Contact, IngestScope,
-    IngestScopeRegistration, IngestScopeRegistry, Message, MessageProvider, MessageStream,
-    OutboundMessage, RealtimeStatus, RecordOutcome, Result as IrisResult, Thread, ThreadFilter,
+    AttachmentStore, AuditEntry, AuditEvent, AuditFilter, AuditLog, Contact, CredentialEntry,
+    CredentialEpoch, CredentialPolicy, ForwardCursorKeys, IngestScope, IngestScopeRegistration,
+    IngestScopeRegistry, Message, MessageProvider, MessageStream, OutboundMessage, PrincipalId,
+    RealtimeStatus, RecordOutcome, Result as IrisResult, Thread, ThreadFilter,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::email::EmailProvider;
 use crate::instagram::InstagramProvider;
@@ -42,6 +44,51 @@ pub struct IrisConfig {
     /// Source-authorized normalized batch ingestion configuration.
     #[serde(default)]
     pub ingest: IngestConfig,
+    /// Deployment reader credentials for protected forward polling.
+    #[serde(default)]
+    pub trusted_context: TrustedContextConfig,
+    /// Forward-poll cursor key configuration; absent makes polling unavailable.
+    #[serde(default)]
+    pub forward_cursor: Option<ForwardCursorConfig>,
+}
+
+/// Deployment reader-credential policy for protected forward polling.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct TrustedContextConfig {
+    /// Admitted reader credentials.
+    #[serde(default)]
+    pub readers: Vec<ReaderCredentialConfig>,
+}
+
+/// One admitted reader credential.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReaderCredentialConfig {
+    /// Presented credential; prefer `{ env = "NAME" }` over an inline literal.
+    pub secret: SecretValue,
+    /// Stable opaque principal subject this credential resolves to.
+    pub principal_id: String,
+    /// Opaque credential generation used only for revocation/supersession.
+    pub credential_epoch: u64,
+    /// Refuse the credential before this Unix time.
+    #[serde(default)]
+    pub not_before: Option<u64>,
+    /// Refuse the credential at or after this Unix time.
+    #[serde(default)]
+    pub not_after: Option<u64>,
+}
+
+/// Forward-poll cursor key configuration.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardCursorConfig {
+    /// Current 256-bit issuing key identifier.
+    pub current_key_id: String,
+    /// Current 256-bit issuing key as 64 hex characters.
+    pub current_key_hex: SecretValue,
+    /// Prior verification keys accepted only for decoding during rotation.
+    #[serde(default)]
+    pub verification_keys: BTreeMap<String, SecretValue>,
 }
 
 /// Configuration for normalized batch ingestion.
@@ -310,6 +357,81 @@ impl IrisConfig {
             .collect()
     }
 
+    /// Resolve the deployment reader-credential policy.
+    ///
+    /// A missing environment-backed secret is a startup error: a credential that
+    /// cannot be resolved must never become a silently absent grant.
+    pub fn resolved_credential_policy(&self) -> anyhow::Result<CredentialPolicy> {
+        let mut entries = Vec::with_capacity(self.trusted_context.readers.len());
+        for reader in &self.trusted_context.readers {
+            let secret = reader.secret.resolve()?;
+            if secret.trim().is_empty() {
+                anyhow::bail!("trusted_context.readers secret must not be empty");
+            }
+            let principal = PrincipalId::new(reader.principal_id.clone())
+                .map_err(|error| anyhow::anyhow!("invalid reader principal_id: {error}"))?;
+            let mut entry = CredentialEntry::reader(
+                secret,
+                principal,
+                CredentialEpoch::new(reader.credential_epoch),
+            );
+            if let Some(not_before) = reader.not_before {
+                entry = entry.with_not_before(not_before);
+            }
+            if let Some(not_after) = reader.not_after {
+                entry = entry.with_not_after(not_after);
+            }
+            entries.push(entry);
+        }
+        Ok(CredentialPolicy::new(entries))
+    }
+
+    /// Resolve the forward-poll cursor key configuration, if present.
+    pub fn resolved_forward_cursor_keys(&self) -> anyhow::Result<Option<ForwardCursorKeys>> {
+        let Some(config) = &self.forward_cursor else {
+            return Ok(None);
+        };
+        let current = decode_cursor_key(&config.current_key_hex.resolve()?)?;
+        let mut keys = ForwardCursorKeys::new(config.current_key_id.clone(), current)
+            .map_err(|error| anyhow::anyhow!("invalid forward cursor current key: {error}"))?;
+        for (key_id, value) in &config.verification_keys {
+            let key = decode_cursor_key(&value.resolve()?)?;
+            keys = keys
+                .with_verification_key(key_id.clone(), key)
+                .map_err(|error| {
+                    anyhow::anyhow!("invalid forward cursor verification key: {error}")
+                })?;
+        }
+        Ok(Some(keys))
+    }
+
+    /// Derive one configuration-lifetime incarnation per enabled instance.
+    ///
+    /// The value is deterministic over the instance identity, static provider
+    /// type and complete resolved credential map, so a configuration change
+    /// produces a new incarnation without a separate mutable registry.
+    pub fn resolved_instance_incarnations(&self) -> anyhow::Result<BTreeMap<String, u64>> {
+        let mut incarnations = BTreeMap::new();
+        for provider in self.resolved_enabled_providers()? {
+            let mut hasher = Sha256::new();
+            hasher.update(provider.id.as_bytes());
+            hasher.update([0_u8]);
+            hasher.update(provider.provider_type.as_bytes());
+            for (name, value) in &provider.credentials {
+                hasher.update([0_u8]);
+                hasher.update(name.as_bytes());
+                hasher.update([0_u8]);
+                hasher.update(value.as_bytes());
+            }
+            let digest = hasher.finalize();
+            let mut bytes = [0_u8; 8];
+            bytes.copy_from_slice(&digest[..8]);
+            let incarnation = u64::from_be_bytes(bytes).max(1);
+            incarnations.insert(provider.id, incarnation);
+        }
+        Ok(incarnations)
+    }
+
     /// Resolve and validate the installation-scope registry.
     ///
     /// The registry never infers an installation ID and never loads state; it
@@ -470,6 +592,31 @@ impl SecretValue {
     }
 }
 
+/// Decode exactly 32 bytes from 64 hex characters (case-insensitive).
+fn decode_cursor_key(value: &str) -> anyhow::Result<[u8; 32]> {
+    let value = value.trim();
+    if value.len() != 64 {
+        anyhow::bail!("cursor key must be exactly 64 hex characters (256 bits)");
+    }
+    let mut key = [0_u8; 32];
+    let (chunks, _remainder) = value.as_bytes().as_chunks::<2>();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let high = hex_nibble(chunk[0])?;
+        let low = hex_nibble(chunk[1])?;
+        key[index] = (high << 4) | low;
+    }
+    Ok(key)
+}
+
+fn hex_nibble(byte: u8) -> anyhow::Result<u8> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(anyhow::anyhow!("cursor key contains a non-hex character")),
+    }
+}
+
 /// Build providers from the default config path.
 pub fn providers_from_default_config(
     attachments: &Arc<dyn AttachmentStore>,
@@ -605,6 +752,23 @@ impl MessageProvider for InstanceProvider {
         &self.id
     }
 
+    fn forward_polling(&self) -> Option<&dyn iris_core::ForwardPolling> {
+        self.inner
+            .forward_polling()
+            .map(|_| self as &dyn iris_core::ForwardPolling)
+    }
+
+    async fn acquisition_threads(&self) -> IrisResult<Vec<Thread>> {
+        let mut threads = self.inner.acquisition_threads().await?;
+        for thread in &mut threads {
+            thread.provider_instance = Some(self.id.clone());
+            for contact in &mut thread.participants {
+                contact.provider_instance = Some(self.id.clone());
+            }
+        }
+        Ok(threads)
+    }
+
     async fn list_threads(
         &self,
         limit: Option<u32>,
@@ -655,6 +819,46 @@ impl MessageProvider for InstanceProvider {
 
     async fn shutdown_realtime(&self) -> IrisResult<()> {
         self.inner.shutdown_realtime().await
+    }
+}
+
+/// Decorate forward-poll thread snapshots with the configured instance
+/// identity, exactly as `list_threads` does, so a consumer polling an exact
+/// instance can tell which instance produced the snapshot.
+#[async_trait]
+impl iris_core::ForwardPolling for InstanceProvider {
+    async fn poll_messages(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> IrisResult<iris_core::ForwardPollPage<iris_core::Message>> {
+        let polling = self.inner.forward_polling().ok_or_else(|| {
+            iris_core::IrisError::ForwardPollUnsupported {
+                provider: self.id.clone(),
+            }
+        })?;
+        polling.poll_messages(thread_id, since, limit).await
+    }
+
+    async fn poll_threads(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> IrisResult<iris_core::ForwardPollPage<Thread>> {
+        let polling = self.inner.forward_polling().ok_or_else(|| {
+            iris_core::IrisError::ForwardPollUnsupported {
+                provider: self.id.clone(),
+            }
+        })?;
+        let mut page = polling.poll_threads(since, limit).await?;
+        for thread in &mut page.items {
+            thread.provider_instance = Some(self.id.clone());
+            for contact in &mut thread.participants {
+                contact.provider_instance = Some(self.id.clone());
+            }
+        }
+        Ok(page)
     }
 }
 
@@ -1287,5 +1491,37 @@ enabled = true
                 assert_eq!(resolved[0].credentials["ig_user_id"], "17841400000000000");
             },
         );
+    }
+
+    #[tokio::test]
+    async fn instance_provider_decorates_forward_poll_threads() {
+        let inner: Arc<dyn MessageProvider> =
+            Arc::new(MockProvider::new().with_fixture("mock-source", "mock-source"));
+        let provider = InstanceProvider {
+            id: "mock-instance".to_owned(),
+            inner,
+        };
+        let polling = provider
+            .forward_polling()
+            .expect("fixture-backed mock supports polling");
+        let page = polling
+            .poll_threads(Some("v1:none"), 10)
+            .await
+            .expect("poll succeeds");
+        assert!(!page.items.is_empty(), "fixture exposes thread snapshots");
+        for thread in page.items {
+            assert_eq!(
+                thread.provider_instance.as_deref(),
+                Some("mock-instance"),
+                "poll_threads must carry the configured instance identity"
+            );
+            for contact in thread.participants {
+                assert_eq!(
+                    contact.provider_instance.as_deref(),
+                    Some("mock-instance"),
+                    "participants must carry the configured instance identity"
+                );
+            }
+        }
     }
 }
