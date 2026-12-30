@@ -1,4 +1,561 @@
 {
+  "models": {
+    "Attachment": {
+      "additionalProperties": false,
+      "properties": {
+        "filename": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "mime_type": {
+          "type": "string"
+        },
+        "size": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "mime_type",
+        "url",
+        "filename",
+        "size"
+      ],
+      "type": "object"
+    },
+    "AttachmentContentStatus": {
+      "enum": [
+        "complete",
+        "reference_only",
+        "mixed",
+        "not_applicable"
+      ],
+      "type": "string"
+    },
+    "AuditAction": {
+      "enum": [
+        "normalize",
+        "send",
+        "fetch_attachment"
+      ],
+      "type": "string"
+    },
+    "AuditEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "event": {
+          "$ref": "#/models/AuditEvent"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "prev_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "self_hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "event",
+        "prev_hash",
+        "self_hash"
+      ],
+      "type": "object"
+    },
+    "AuditEntryList": {
+      "items": {
+        "$ref": "#/models/AuditEntry"
+      },
+      "type": "array"
+    },
+    "AuditEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/models/AuditAction"
+        },
+        "metadata": {},
+        "provider": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timestamp": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "provider",
+        "source_id",
+        "timestamp",
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "Contact": {
+      "additionalProperties": false,
+      "properties": {
+        "avatar_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "metadata": {},
+        "provider_instance": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "source_id",
+        "display_name",
+        "avatar_url",
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "ContactList": {
+      "items": {
+        "$ref": "#/models/Contact"
+      },
+      "type": "array"
+    },
+    "CoverageStatus": {
+      "enum": [
+        "complete",
+        "partial",
+        "not_acquired"
+      ],
+      "type": "string"
+    },
+    "CoverageSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "as_of_generation": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "attachment_content": {
+          "$ref": "#/models/AttachmentContentStatus"
+        },
+        "newest_available_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "oldest_available_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/models/CoverageStatus"
+        }
+      },
+      "required": [
+        "status",
+        "as_of_generation",
+        "oldest_available_at",
+        "newest_available_at",
+        "attachment_content",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "ForwardPollMessagePage": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/models/Message"
+          },
+          "type": "array"
+        },
+        "next_since": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "items",
+        "next_since"
+      ],
+      "type": "object"
+    },
+    "ForwardPollThreadPage": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/models/Thread"
+          },
+          "type": "array"
+        },
+        "next_since": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "items",
+        "next_since"
+      ],
+      "type": "object"
+    },
+    "IngestBatchOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "committed_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "outcome": {
+          "enum": [
+            "applied",
+            "already_applied",
+            "already_present"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "Message": {
+      "additionalProperties": false,
+      "properties": {
+        "attachments": {
+          "items": {
+            "$ref": "#/models/Attachment"
+          },
+          "type": "array"
+        },
+        "body": {
+          "type": "string"
+        },
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "is_outbound": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/models/MessageKind"
+        },
+        "metadata": {},
+        "sender": {
+          "$ref": "#/models/Contact"
+        },
+        "source": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": "string"
+        },
+        "thread_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "timestamp": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "thread_id",
+        "source",
+        "source_id",
+        "sender",
+        "kind",
+        "body",
+        "attachments",
+        "timestamp",
+        "is_outbound",
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "MessageKind": {
+      "enum": [
+        "text",
+        "rich_text",
+        "image",
+        "audio",
+        "video",
+        "file",
+        "sticker",
+        "location",
+        "system",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "MessageList": {
+      "items": {
+        "$ref": "#/models/Message"
+      },
+      "type": "array"
+    },
+    "ProviderDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider_type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "provider_type",
+        "name",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "ProviderDescriptorList": {
+      "items": {
+        "$ref": "#/models/ProviderDescriptor"
+      },
+      "type": "array"
+    },
+    "RetainedContactPage": {
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "#/models/CoverageSummary"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/models/Contact"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot": {
+          "$ref": "#/models/SnapshotMetadata"
+        }
+      },
+      "required": [
+        "items",
+        "next_cursor",
+        "snapshot",
+        "coverage"
+      ],
+      "type": "object"
+    },
+    "RetainedMessagePage": {
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "#/models/CoverageSummary"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/models/Message"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot": {
+          "$ref": "#/models/SnapshotMetadata"
+        }
+      },
+      "required": [
+        "items",
+        "next_cursor",
+        "snapshot",
+        "coverage"
+      ],
+      "type": "object"
+    },
+    "RetainedThreadPage": {
+      "additionalProperties": false,
+      "properties": {
+        "coverage": {
+          "$ref": "#/models/CoverageSummary"
+        },
+        "items": {
+          "items": {
+            "$ref": "#/models/Thread"
+          },
+          "type": "array"
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot": {
+          "$ref": "#/models/SnapshotMetadata"
+        }
+      },
+      "required": [
+        "items",
+        "next_cursor",
+        "snapshot",
+        "coverage"
+      ],
+      "type": "object"
+    },
+    "SnapshotMetadata": {
+      "additionalProperties": false,
+      "properties": {
+        "captured_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "commit_generation": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "schema_version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema_version",
+        "commit_generation",
+        "captured_at"
+      ],
+      "type": "object"
+    },
+    "Thread": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "last_message_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "metadata": {},
+        "participants": {
+          "items": {
+            "$ref": "#/models/Contact"
+          },
+          "type": "array"
+        },
+        "provider_instance": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "source_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unread_count": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "source",
+        "source_id",
+        "title",
+        "participants",
+        "last_message_at",
+        "unread_count",
+        "metadata"
+      ],
+      "type": "object"
+    },
+    "ThreadList": {
+      "items": {
+        "$ref": "#/models/Thread"
+      },
+      "type": "array"
+    }
+  },
   "operations": [
     {
       "cli_command": null,
@@ -7,6 +564,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "audit_query",
+      "output_schema": "AuditEntryList",
       "output_type": "Vec<AuditEntry>",
       "parameters": [
         {
@@ -68,6 +626,7 @@
       "http_error_responses": [],
       "method": "POST",
       "name": "ingest_batch",
+      "output_schema": "IngestBatchOutcome",
       "output_type": "json",
       "parameters": [
         {
@@ -123,6 +682,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_contacts",
+      "output_schema": "ContactList",
       "output_type": "Vec<Contact>",
       "parameters": [
         {
@@ -156,6 +716,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_contacts_v2",
+      "output_schema": "RetainedContactPage",
       "output_type": "RetainedPage<Contact>",
       "parameters": [
         {
@@ -189,6 +750,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_messages",
+      "output_schema": "MessageList",
       "output_type": "Vec<Message>",
       "parameters": [
         {
@@ -236,6 +798,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_messages_v2",
+      "output_schema": "RetainedMessagePage",
       "output_type": "RetainedPage<Message>",
       "parameters": [
         {
@@ -276,6 +839,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_providers",
+      "output_schema": "ProviderDescriptorList",
       "output_type": "Vec<ProviderDescriptor>",
       "parameters": [],
       "path": "/providers",
@@ -294,6 +858,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_threads",
+      "output_schema": "ThreadList",
       "output_type": "Vec<Thread>",
       "parameters": [
         {
@@ -355,6 +920,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "list_threads_v2",
+      "output_schema": "RetainedThreadPage",
       "output_type": "RetainedPage<Thread>",
       "parameters": [
         {
@@ -388,6 +954,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "poll_messages",
+      "output_schema": "ForwardPollMessagePage",
       "output_type": "ForwardPollPage<Message>",
       "parameters": [
         {
@@ -428,6 +995,7 @@
       "http_error_responses": [],
       "method": "GET",
       "name": "poll_threads",
+      "output_schema": "ForwardPollThreadPage",
       "output_type": "ForwardPollPage<Thread>",
       "parameters": [
         {
@@ -468,6 +1036,7 @@
       "http_error_responses": [],
       "method": "POST",
       "name": "send_message",
+      "output_schema": "Message",
       "output_type": "Message",
       "parameters": [
         {
@@ -597,6 +1166,7 @@
       ],
       "method": "GET",
       "name": "subscribe_events",
+      "output_schema": "Message",
       "output_type": "SSE stream",
       "parameters": [
         {
