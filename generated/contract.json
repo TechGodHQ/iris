@@ -384,6 +384,86 @@
     {
       "cli_command": null,
       "delivery": "unary",
+      "description": "Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "poll_messages",
+      "output_type": "ForwardPollPage<Message>",
+      "parameters": [
+        {
+          "description": "Maximum number of changes to return (1-200; default 50).",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        },
+        {
+          "description": "Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.",
+          "location": "query",
+          "name": "since",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Exact Iris thread ID to poll. Ownership resolves only from the authoritative owner index.",
+          "location": "path",
+          "name": "thread_id",
+          "required": true,
+          "type": "string"
+        }
+      ],
+      "path": "/poll/messages/{thread_id}",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
+      "description": "Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "poll_threads",
+      "output_type": "ForwardPollPage<Thread>",
+      "parameters": [
+        {
+          "description": "Maximum number of changes to return (1-200; default 50).",
+          "location": "query",
+          "name": "limit",
+          "required": false,
+          "type": "u32"
+        },
+        {
+          "description": "Exact configured provider instance id from `GET /providers`; thread polling permits no aggregate checkpoint.",
+          "location": "query",
+          "name": "provider_instance",
+          "required": true,
+          "type": "string"
+        },
+        {
+          "description": "Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.",
+          "location": "query",
+          "name": "since",
+          "required": false,
+          "type": "string"
+        }
+      ],
+      "path": "/poll/threads",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
+      "cli_command": null,
+      "delivery": "unary",
       "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.",
       "http_error_responses": [],
       "method": "POST",

@@ -7,13 +7,28 @@ use std::{
 
 use axum::{Router, http::HeaderValue};
 use iris_core::{AttachmentStore, AuditLog, IngestStore, MessageProvider};
+use iris_providers::ForwardPollService;
 
 use crate::{
     publication::{IngestPublicationSettings, IngestPublisher},
     replay_broker::ReplayBroker,
     routes,
     sse::SseSettings,
+    trusted_context::TrustedContextConfig,
 };
+
+/// Forward-poll runtime settings.
+///
+/// Holds the trusted-context policy and the shared poll service. Absent
+/// settings protect nothing and make the two poll routes unavailable, leaving
+/// every existing surface unchanged.
+#[derive(Clone)]
+pub struct ForwardPollSettings {
+    /// Deployment credential policy and protected-operation mapping.
+    pub trusted_context: Arc<TrustedContextConfig>,
+    /// Shared zero-I/O-validation poll service.
+    pub service: Arc<ForwardPollService>,
+}
 
 /// One best-effort thread-owner cache entry.
 ///
@@ -57,6 +72,8 @@ pub struct AppState {
     pub(crate) replay_broker: ReplayBroker,
     /// Optional static bearer token for the general HTTP API.
     pub api_token: Option<Arc<str>>,
+    /// Optional forward-poll trusted context and service.
+    pub forward_poll: Option<ForwardPollSettings>,
 }
 
 /// Creates the Axum application with all routes wired.
@@ -243,6 +260,40 @@ pub fn create_app_with_ingest_sse_api_token_publication_and_cors(
     publication: IngestPublicationSettings,
     cors_allowed_origins: Vec<HeaderValue>,
 ) -> Router {
+    create_app_with_forward_poll(
+        providers,
+        attachments,
+        audit,
+        ingest,
+        ingest_sources,
+        ingest_secrets,
+        sse,
+        api_token,
+        publication,
+        cors_allowed_origins,
+        None,
+    )
+}
+
+/// Creates the application with optional forward-poll trusted context.
+///
+/// With `forward_poll: None` the two generated poll routes remain mounted but
+/// unavailable (503 `forward_cursor_auth_unavailable`) and every existing
+/// surface is byte-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn create_app_with_forward_poll(
+    providers: Vec<Arc<dyn MessageProvider>>,
+    attachments: Arc<dyn AttachmentStore>,
+    audit: Arc<dyn AuditLog>,
+    ingest: Option<Arc<dyn IngestStore>>,
+    ingest_sources: impl IntoIterator<Item = String>,
+    ingest_secrets: BTreeMap<String, String>,
+    sse: SseSettings,
+    api_token: Option<String>,
+    publication: IngestPublicationSettings,
+    cors_allowed_origins: Vec<HeaderValue>,
+    forward_poll: Option<ForwardPollSettings>,
+) -> Router {
     let ingest_sources = ingest_sources.into_iter().collect();
     // A blank configuration value must never turn into a valid empty bearer token.
     let ingest_secrets = ingest_secrets
@@ -263,6 +314,7 @@ pub fn create_app_with_ingest_sse_api_token_publication_and_cors(
         api_token: api_token
             .filter(|token| !token.trim().is_empty())
             .map(Arc::from),
+        forward_poll,
     };
     if let Some(store) = state.ingest.clone() {
         let publisher = IngestPublisher::new(store, state.replay_broker.clone(), publication);

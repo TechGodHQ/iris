@@ -2,10 +2,46 @@
 
 use std::sync::Arc;
 
-use iris_core::{AttachmentStore, AuditLog};
+use iris_core::{
+    AttachmentStore, AuditLog, ForwardCursorCipher, SessionAdmission, SessionProof, SurfaceKind,
+    SystemClock, UnixClock,
+};
 use iris_mcp::{McpServer, run_jsonrpc};
-use iris_providers::config::{load_default_config, providers_from_default_config};
+use iris_providers::config::{IrisConfig, load_default_config, providers_from_default_config};
+use iris_providers::forward_poll::ForwardPollService;
 use tokio::io::BufReader;
+
+fn owner_index_dir() -> std::path::PathBuf {
+    std::env::var("IRIS_OWNER_INDEX_DIR").map_or_else(
+        |_| {
+            let mut path =
+                dirs::data_local_dir().unwrap_or_else(|| std::path::PathBuf::from("./.iris"));
+            path.push("iris");
+            path.push("owner-index");
+            path
+        },
+        std::path::PathBuf::from,
+    )
+}
+
+fn forward_poll_service(
+    config: &IrisConfig,
+    providers: Vec<Arc<dyn iris_core::MessageProvider>>,
+) -> anyhow::Result<Option<ForwardPollService>> {
+    let Some(keys) = config.resolved_forward_cursor_keys()? else {
+        return Ok(None);
+    };
+    let owners = Arc::new(iris_storage::AuthoritativeOwnerIndex::new(
+        iris_storage::LocalFsOwnerIndexStore::new(owner_index_dir()),
+    ));
+    let incarnations = config.resolved_instance_incarnations()?;
+    Ok(Some(ForwardPollService::new(
+        providers,
+        Some(owners),
+        Some(Arc::new(ForwardCursorCipher::new(keys))),
+        incarnations,
+    )))
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     });
     let audit: Arc<dyn AuditLog> = Arc::new(iris_audit::LocalFsAuditLog::new(audit_dir));
     let providers = providers_from_default_config(&store, &audit)?;
-    let server = McpServer::new(providers, audit);
+    let server = McpServer::new(providers.clone(), audit);
     let config = load_default_config()?;
     let server = if config.ingest.sources.is_empty() {
         server
@@ -50,9 +86,30 @@ async fn main() -> anyhow::Result<()> {
         let registry = config.resolved_ingest_scopes()?;
         server.with_ingest(
             Arc::new(iris_storage::LocalFsIngestStore::new(ingest_dir, registry)),
-            config.ingest.sources,
+            config.ingest.sources.clone(),
             ingest_secrets.into_keys(),
         )
+    };
+    let server = match forward_poll_service(&config, providers)? {
+        Some(service) => server.with_forward_poll(Arc::new(service)),
+        None => server,
+    };
+    let server = match std::env::var("IRIS_LAUNCH_CHANNEL") {
+        Ok(root) if !root.trim().is_empty() => {
+            let policy = config.resolved_credential_policy()?;
+            let proof = SessionProof::adopt(
+                std::path::Path::new(&root),
+                &policy,
+                SystemClock.now_unix(),
+                SurfaceKind::LocalMcp,
+            )?;
+            server.with_session_admission(Arc::new(SessionAdmission::new(
+                proof,
+                policy,
+                Arc::new(SystemClock),
+            )))
+        }
+        _ => server,
     };
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
