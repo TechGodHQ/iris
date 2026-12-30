@@ -3,7 +3,7 @@
 use clap::Args;
 use iris_core::{
     AuditAction, AuditFilter, AuditLog, IngestBatch, IngestOutcome, IrisError, MessageProvider,
-    OutboundAttachment, OutboundMessage, RetainedError, ThreadFilter,
+    OutboundAttachment, OutboundMessage, ProviderDescriptor, RetainedError, ThreadFilter,
 };
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
@@ -78,6 +78,7 @@ async fn execute_generated_operation(
         "list_messages" => list_messages(serde_json::from_value(parameters)?).await,
         "list_threads" => list_threads(serde_json::from_value(parameters)?).await,
         "list_contacts" => list_contacts(serde_json::from_value(parameters)?).await,
+        "list_providers" => list_providers(),
         "list_messages_v2" => list_messages_v2(serde_json::from_value(parameters)?).await,
         "list_threads_v2" => list_threads_v2(serde_json::from_value(parameters)?).await,
         "list_contacts_v2" => list_contacts_v2(serde_json::from_value(parameters)?).await,
@@ -407,10 +408,13 @@ async fn query_audit_entries(
 }
 
 /// List registered configured provider instances, including their static type.
-pub fn list_providers() -> anyhow::Result<()> {
+fn list_providers() -> anyhow::Result<()> {
     for provider in get_providers(&attachment_store())? {
-        let meta = provider.metadata();
-        println!("  {} ({}) — {}", provider.id(), meta.id, meta.name);
+        let descriptor = ProviderDescriptor::from_provider(provider.as_ref());
+        println!(
+            "  {} ({}) — {}",
+            descriptor.id, descriptor.provider_type, descriptor.name
+        );
     }
     Ok(())
 }

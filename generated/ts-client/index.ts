@@ -24,6 +24,9 @@ export type Contact = Record<string, unknown>;
 /** Opaque domain model `Message`; refine this alias in the consumer. */
 export type Message = Record<string, unknown>;
 
+/** Opaque domain model `ProviderDescriptor`; refine this alias in the consumer. */
+export type ProviderDescriptor = Record<string, unknown>;
+
 /** Opaque domain model `Thread`; refine this alias in the consumer. */
 export type Thread = Record<string, unknown>;
 
@@ -82,6 +85,13 @@ export interface ListContactsParams {
 
 /** Result type declared as `Vec<Contact>`. */
 export type ListContactsResult = Array<Contact>;
+
+/** List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned. */
+export interface ListProvidersParams {
+}
+
+/** Result type declared as `Vec<ProviderDescriptor>`. */
+export type ListProvidersResult = Array<ProviderDescriptor>;
 
 /** List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider. */
 export interface ListMessagesV2Params {
@@ -209,6 +219,14 @@ export class IrisClient {
     if (params.cursor !== undefined) {
       url.searchParams.set("cursor", String(params.cursor));
     }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned. */
+  async listProviders(): Promise<ListProvidersResult> {
+    const url = this.makeUrl("/providers");
     return this.request(url, {
       method: "GET",
     });

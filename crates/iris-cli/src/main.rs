@@ -28,8 +28,6 @@ enum Commands {
     /// Run a generated API operation.
     #[command(flatten)]
     Generated(generated::GeneratedCommand),
-    /// List registered providers.
-    Providers,
     /// Serve the HTTP API.
     Serve(commands::ServeArgs),
 }
@@ -42,7 +40,6 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Generated(command) => commands::execute_generated(command).await,
-        Commands::Providers => commands::list_providers(),
         Commands::Serve(args) => commands::serve(args).await,
     }
 }
