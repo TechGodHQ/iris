@@ -15,20 +15,164 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-/** Opaque domain model `AuditEntry`; refine this alias in the consumer. */
-export type AuditEntry = Record<string, unknown>;
+/** Declared response model `Attachment`. */
+export interface Attachment {
+  filename: string | null;
+  id: string;
+  mime_type: string;
+  size: number | null;
+  url: string;
+}
 
-/** Opaque domain model `Contact`; refine this alias in the consumer. */
-export type Contact = Record<string, unknown>;
+/** Declared response model `AttachmentContentStatus`. */
+export type AttachmentContentStatus = "complete" | "reference_only" | "mixed" | "not_applicable";
 
-/** Opaque domain model `Message`; refine this alias in the consumer. */
-export type Message = Record<string, unknown>;
+/** Declared response model `AuditAction`. */
+export type AuditAction = "normalize" | "send" | "fetch_attachment";
 
-/** Opaque domain model `ProviderDescriptor`; refine this alias in the consumer. */
-export type ProviderDescriptor = Record<string, unknown>;
+/** Declared response model `AuditEntry`. */
+export interface AuditEntry {
+  event: AuditEvent;
+  id: string;
+  prev_hash: string | null;
+  self_hash: string;
+}
 
-/** Opaque domain model `Thread`; refine this alias in the consumer. */
-export type Thread = Record<string, unknown>;
+/** Declared response model `AuditEntryList`. */
+export type AuditEntryList = AuditEntry[];
+
+/** Declared response model `AuditEvent`. */
+export interface AuditEvent {
+  action: AuditAction;
+  metadata: JsonValue;
+  provider: string;
+  source_id: string | null;
+  timestamp: string;
+}
+
+/** Declared response model `Contact`. */
+export interface Contact {
+  avatar_url: string | null;
+  display_name: string | null;
+  id: string;
+  metadata: JsonValue;
+  provider_instance?: string;
+  source: string;
+  source_id: string;
+}
+
+/** Declared response model `ContactList`. */
+export type ContactList = Contact[];
+
+/** Declared response model `CoverageStatus`. */
+export type CoverageStatus = "complete" | "partial" | "not_acquired";
+
+/** Declared response model `CoverageSummary`. */
+export interface CoverageSummary {
+  as_of_generation: number;
+  attachment_content: AttachmentContentStatus;
+  newest_available_at: string | null;
+  oldest_available_at: string | null;
+  reason: string | null;
+  status: CoverageStatus;
+}
+
+/** Declared response model `ForwardPollMessagePage`. */
+export interface ForwardPollMessagePage {
+  items: Message[];
+  next_since: string;
+}
+
+/** Declared response model `ForwardPollThreadPage`. */
+export interface ForwardPollThreadPage {
+  items: Thread[];
+  next_since: string;
+}
+
+/** Declared response model `IngestBatchOutcome`. */
+export interface IngestBatchOutcome {
+  committed_at?: string;
+  outcome: "applied" | "already_applied" | "already_present";
+}
+
+/** Declared response model `Message`. */
+export interface Message {
+  attachments: Attachment[];
+  body: string;
+  id: string;
+  is_outbound: boolean;
+  kind: MessageKind;
+  metadata: JsonValue;
+  sender: Contact;
+  source: string;
+  source_id: string;
+  thread_id: string;
+  timestamp: string;
+}
+
+/** Declared response model `MessageKind`. */
+export type MessageKind = "text" | "rich_text" | "image" | "audio" | "video" | "file" | "sticker" | "location" | "system" | "unknown";
+
+/** Declared response model `MessageList`. */
+export type MessageList = Message[];
+
+/** Declared response model `ProviderDescriptor`. */
+export interface ProviderDescriptor {
+  capabilities: string[];
+  id: string;
+  name: string;
+  provider_type: string;
+}
+
+/** Declared response model `ProviderDescriptorList`. */
+export type ProviderDescriptorList = ProviderDescriptor[];
+
+/** Declared response model `RetainedContactPage`. */
+export interface RetainedContactPage {
+  coverage: CoverageSummary;
+  items: Contact[];
+  next_cursor: string | null;
+  snapshot: SnapshotMetadata;
+}
+
+/** Declared response model `RetainedMessagePage`. */
+export interface RetainedMessagePage {
+  coverage: CoverageSummary;
+  items: Message[];
+  next_cursor: string | null;
+  snapshot: SnapshotMetadata;
+}
+
+/** Declared response model `RetainedThreadPage`. */
+export interface RetainedThreadPage {
+  coverage: CoverageSummary;
+  items: Thread[];
+  next_cursor: string | null;
+  snapshot: SnapshotMetadata;
+}
+
+/** Declared response model `SnapshotMetadata`. */
+export interface SnapshotMetadata {
+  captured_at: string;
+  commit_generation: number;
+  schema_version: string;
+}
+
+/** Declared response model `Thread`. */
+export interface Thread {
+  id: string;
+  last_message_at: string;
+  metadata: JsonValue;
+  participants: Contact[];
+  provider_instance?: string;
+  source: string;
+  source_id: string;
+  title: string | null;
+  unread_count: number | null;
+}
+
+/** Declared response model `ThreadList`. */
+export type ThreadList = Thread[];
 
 /** Construction options for the generated client. */
 export interface ClientOptions {
@@ -61,8 +205,8 @@ export interface ListMessagesParams {
   provider_instance?: string;
 }
 
-/** Result type declared as `Vec<Message>`. */
-export type ListMessagesResult = Array<Message>;
+/** Result type declared as `Vec<Message>` with schema `MessageList`. */
+export type ListMessagesResult = MessageList;
 
 /** List conversation threads across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it. */
 export interface ListThreadsParams {
@@ -74,8 +218,8 @@ export interface ListThreadsParams {
   query?: string;
 }
 
-/** Result type declared as `Vec<Thread>`. */
-export type ListThreadsResult = Array<Thread>;
+/** Result type declared as `Vec<Thread>` with schema `ThreadList`. */
+export type ListThreadsResult = ThreadList;
 
 /** List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it. */
 export interface ListContactsParams {
@@ -83,15 +227,15 @@ export interface ListContactsParams {
   cursor?: string;
 }
 
-/** Result type declared as `Vec<Contact>`. */
-export type ListContactsResult = Array<Contact>;
+/** Result type declared as `Vec<Contact>` with schema `ContactList`. */
+export type ListContactsResult = ContactList;
 
 /** List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned. */
 export interface ListProvidersParams {
 }
 
-/** Result type declared as `Vec<ProviderDescriptor>`. */
-export type ListProvidersResult = Array<ProviderDescriptor>;
+/** Result type declared as `Vec<ProviderDescriptor>` with schema `ProviderDescriptorList`. */
+export type ListProvidersResult = ProviderDescriptorList;
 
 /** List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider. */
 export interface ListMessagesV2Params {
@@ -100,8 +244,8 @@ export interface ListMessagesV2Params {
   cursor?: string;
 }
 
-/** Result type declared as `RetainedPage<Message>`. */
-export type ListMessagesV2Result = unknown;
+/** Result type declared as `RetainedPage<Message>` with schema `RetainedMessagePage`. */
+export type ListMessagesV2Result = RetainedMessagePage;
 
 /** List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider. */
 export interface ListThreadsV2Params {
@@ -109,8 +253,8 @@ export interface ListThreadsV2Params {
   cursor?: string;
 }
 
-/** Result type declared as `RetainedPage<Thread>`. */
-export type ListThreadsV2Result = unknown;
+/** Result type declared as `RetainedPage<Thread>` with schema `RetainedThreadPage`. */
+export type ListThreadsV2Result = RetainedThreadPage;
 
 /** List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider. */
 export interface ListContactsV2Params {
@@ -118,8 +262,28 @@ export interface ListContactsV2Params {
   cursor?: string;
 }
 
-/** Result type declared as `RetainedPage<Contact>`. */
-export type ListContactsV2Result = unknown;
+/** Result type declared as `RetainedPage<Contact>` with schema `RetainedContactPage`. */
+export type ListContactsV2Result = RetainedContactPage;
+
+/** Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint. */
+export interface PollMessagesParams {
+  thread_id: string;
+  since?: string;
+  limit?: number;
+}
+
+/** Result type declared as `ForwardPollPage<Message>` with schema `ForwardPollMessagePage`. */
+export type PollMessagesResult = ForwardPollMessagePage;
+
+/** Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint. */
+export interface PollThreadsParams {
+  provider_instance: string;
+  since?: string;
+  limit?: number;
+}
+
+/** Result type declared as `ForwardPollPage<Thread>` with schema `ForwardPollThreadPage`. */
+export type PollThreadsResult = ForwardPollThreadPage;
 
 /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
 export interface SendMessageParams {
@@ -131,7 +295,7 @@ export interface SendMessageParams {
   attachments?: Array<{ data_base64: string; filename?: string; mime_type: string } | { stored_id: string }>;
 }
 
-/** Result type declared as `Message`. */
+/** Result type declared as `Message` with schema `Message`. */
 export type SendMessageResult = Message;
 
 /** Query tamper-evident provider audit events. */
@@ -144,16 +308,16 @@ export interface AuditQueryParams {
   limit?: number;
 }
 
-/** Result type declared as `Vec<AuditEntry>`. */
-export type AuditQueryResult = Array<AuditEntry>;
+/** Result type declared as `Vec<AuditEntry>` with schema `AuditEntryList`. */
+export type AuditQueryResult = AuditEntryList;
 
 /** Transactionally ingest a normalized, replayable source batch. */
 export interface IngestBatchParams {
   batch: { audit?: { [key: string]: unknown }; cursor?: { [key: string]: unknown }; mutations: Array<{ [key: string]: unknown }>; replay_key: string; source: string };
 }
 
-/** Result type declared as `json`. */
-export type IngestBatchResult = JsonValue;
+/** Result type declared as `json` with schema `IngestBatchOutcome`. */
+export type IngestBatchResult = IngestBatchOutcome;
 
 /** Typed fetch client for the operations declared by this project. */
 export class IrisClient {
@@ -268,6 +432,37 @@ export class IrisClient {
     }
     if (params.cursor !== undefined) {
       url.searchParams.set("cursor", String(params.cursor));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint. */
+  async pollMessages(params: PollMessagesParams): Promise<PollMessagesResult> {
+    const url = this.makeUrl("/poll/messages/" + encodeURIComponent(String(params.thread_id)));
+    if (params.since !== undefined) {
+      url.searchParams.set("since", String(params.since));
+    }
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
+    }
+    return this.request(url, {
+      method: "GET",
+    });
+  }
+
+  /** Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint. */
+  async pollThreads(params: PollThreadsParams): Promise<PollThreadsResult> {
+    const url = this.makeUrl("/poll/threads");
+    if (params.provider_instance !== undefined) {
+      url.searchParams.set("provider_instance", String(params.provider_instance));
+    }
+    if (params.since !== undefined) {
+      url.searchParams.set("since", String(params.since));
+    }
+    if (params.limit !== undefined) {
+      url.searchParams.set("limit", String(params.limit));
     }
     return this.request(url, {
       method: "GET",

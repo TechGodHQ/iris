@@ -43,6 +43,16 @@
       "cursor": "query",
       "limit": "query"
     },
+    "poll_messages": {
+      "limit": "query",
+      "since": "query",
+      "thread_id": "path"
+    },
+    "poll_threads": {
+      "limit": "query",
+      "provider_instance": "query",
+      "since": "query"
+    },
     "send_message": {
       "attachments": "body",
       "body": "body",
@@ -80,7 +90,166 @@
         ],
         "type": "object"
       },
-      "name": "list_messages"
+      "name": "list_messages",
+      "outputSchema": {
+        "$defs": {
+          "Attachment": {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "size": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "mime_type",
+              "url",
+              "filename",
+              "size"
+            ],
+            "type": "object"
+          },
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "Message": {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "$ref": "#/$defs/Attachment"
+                },
+                "type": "array"
+              },
+              "body": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "is_outbound": {
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/MessageKind"
+              },
+              "metadata": {},
+              "sender": {
+                "$ref": "#/$defs/Contact"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "source",
+              "source_id",
+              "sender",
+              "kind",
+              "body",
+              "attachments",
+              "timestamp",
+              "is_outbound",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "MessageKind": {
+            "enum": [
+              "text",
+              "rich_text",
+              "image",
+              "audio",
+              "video",
+              "file",
+              "sticker",
+              "location",
+              "system",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "MessageList": {
+            "items": {
+              "$ref": "#/$defs/Message"
+            },
+            "type": "array"
+          }
+        },
+        "$ref": "#/$defs/MessageList",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List conversation threads across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.",
@@ -115,7 +284,112 @@
         "required": [],
         "type": "object"
       },
-      "name": "list_threads"
+      "name": "list_threads",
+      "outputSchema": {
+        "$defs": {
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "Thread": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_message_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "metadata": {},
+              "participants": {
+                "items": {
+                  "$ref": "#/$defs/Contact"
+                },
+                "type": "array"
+              },
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unread_count": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "title",
+              "participants",
+              "last_message_at",
+              "unread_count",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "ThreadList": {
+            "items": {
+              "$ref": "#/$defs/Thread"
+            },
+            "type": "array"
+          }
+        },
+        "$ref": "#/$defs/ThreadList",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.",
@@ -134,7 +408,59 @@
         "required": [],
         "type": "object"
       },
-      "name": "list_contacts"
+      "name": "list_contacts",
+      "outputSchema": {
+        "$defs": {
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "ContactList": {
+            "items": {
+              "$ref": "#/$defs/Contact"
+            },
+            "type": "array"
+          }
+        },
+        "$ref": "#/$defs/ContactList",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.",
@@ -144,7 +470,46 @@
         "required": [],
         "type": "object"
       },
-      "name": "list_providers"
+      "name": "list_providers",
+      "outputSchema": {
+        "$defs": {
+          "ProviderDescriptor": {
+            "additionalProperties": false,
+            "properties": {
+              "capabilities": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "provider_type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "provider_type",
+              "name",
+              "capabilities"
+            ],
+            "type": "object"
+          },
+          "ProviderDescriptorList": {
+            "items": {
+              "$ref": "#/$defs/ProviderDescriptor"
+            },
+            "type": "array"
+          }
+        },
+        "$ref": "#/$defs/ProviderDescriptorList",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.",
@@ -169,7 +534,273 @@
         ],
         "type": "object"
       },
-      "name": "list_messages_v2"
+      "name": "list_messages_v2",
+      "outputSchema": {
+        "$defs": {
+          "Attachment": {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "size": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "mime_type",
+              "url",
+              "filename",
+              "size"
+            ],
+            "type": "object"
+          },
+          "AttachmentContentStatus": {
+            "enum": [
+              "complete",
+              "reference_only",
+              "mixed",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "CoverageStatus": {
+            "enum": [
+              "complete",
+              "partial",
+              "not_acquired"
+            ],
+            "type": "string"
+          },
+          "CoverageSummary": {
+            "additionalProperties": false,
+            "properties": {
+              "as_of_generation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attachment_content": {
+                "$ref": "#/$defs/AttachmentContentStatus"
+              },
+              "newest_available_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "oldest_available_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/CoverageStatus"
+              }
+            },
+            "required": [
+              "status",
+              "as_of_generation",
+              "oldest_available_at",
+              "newest_available_at",
+              "attachment_content",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "Message": {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "$ref": "#/$defs/Attachment"
+                },
+                "type": "array"
+              },
+              "body": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "is_outbound": {
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/MessageKind"
+              },
+              "metadata": {},
+              "sender": {
+                "$ref": "#/$defs/Contact"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "source",
+              "source_id",
+              "sender",
+              "kind",
+              "body",
+              "attachments",
+              "timestamp",
+              "is_outbound",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "MessageKind": {
+            "enum": [
+              "text",
+              "rich_text",
+              "image",
+              "audio",
+              "video",
+              "file",
+              "sticker",
+              "location",
+              "system",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "RetainedMessagePage": {
+            "additionalProperties": false,
+            "properties": {
+              "coverage": {
+                "$ref": "#/$defs/CoverageSummary"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/Message"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "snapshot": {
+                "$ref": "#/$defs/SnapshotMetadata"
+              }
+            },
+            "required": [
+              "items",
+              "next_cursor",
+              "snapshot",
+              "coverage"
+            ],
+            "type": "object"
+          },
+          "SnapshotMetadata": {
+            "additionalProperties": false,
+            "properties": {
+              "captured_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "commit_generation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "schema_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "schema_version",
+              "commit_generation",
+              "captured_at"
+            ],
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/RetainedMessagePage",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.",
@@ -188,7 +819,219 @@
         "required": [],
         "type": "object"
       },
-      "name": "list_threads_v2"
+      "name": "list_threads_v2",
+      "outputSchema": {
+        "$defs": {
+          "AttachmentContentStatus": {
+            "enum": [
+              "complete",
+              "reference_only",
+              "mixed",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "CoverageStatus": {
+            "enum": [
+              "complete",
+              "partial",
+              "not_acquired"
+            ],
+            "type": "string"
+          },
+          "CoverageSummary": {
+            "additionalProperties": false,
+            "properties": {
+              "as_of_generation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attachment_content": {
+                "$ref": "#/$defs/AttachmentContentStatus"
+              },
+              "newest_available_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "oldest_available_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/CoverageStatus"
+              }
+            },
+            "required": [
+              "status",
+              "as_of_generation",
+              "oldest_available_at",
+              "newest_available_at",
+              "attachment_content",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "RetainedThreadPage": {
+            "additionalProperties": false,
+            "properties": {
+              "coverage": {
+                "$ref": "#/$defs/CoverageSummary"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/Thread"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "snapshot": {
+                "$ref": "#/$defs/SnapshotMetadata"
+              }
+            },
+            "required": [
+              "items",
+              "next_cursor",
+              "snapshot",
+              "coverage"
+            ],
+            "type": "object"
+          },
+          "SnapshotMetadata": {
+            "additionalProperties": false,
+            "properties": {
+              "captured_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "commit_generation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "schema_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "schema_version",
+              "commit_generation",
+              "captured_at"
+            ],
+            "type": "object"
+          },
+          "Thread": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_message_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "metadata": {},
+              "participants": {
+                "items": {
+                  "$ref": "#/$defs/Contact"
+                },
+                "type": "array"
+              },
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unread_count": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "title",
+              "participants",
+              "last_message_at",
+              "unread_count",
+              "metadata"
+            ],
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/RetainedThreadPage",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.",
@@ -207,7 +1050,506 @@
         "required": [],
         "type": "object"
       },
-      "name": "list_contacts_v2"
+      "name": "list_contacts_v2",
+      "outputSchema": {
+        "$defs": {
+          "AttachmentContentStatus": {
+            "enum": [
+              "complete",
+              "reference_only",
+              "mixed",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "CoverageStatus": {
+            "enum": [
+              "complete",
+              "partial",
+              "not_acquired"
+            ],
+            "type": "string"
+          },
+          "CoverageSummary": {
+            "additionalProperties": false,
+            "properties": {
+              "as_of_generation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "attachment_content": {
+                "$ref": "#/$defs/AttachmentContentStatus"
+              },
+              "newest_available_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "oldest_available_at": {
+                "format": "date-time",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "status": {
+                "$ref": "#/$defs/CoverageStatus"
+              }
+            },
+            "required": [
+              "status",
+              "as_of_generation",
+              "oldest_available_at",
+              "newest_available_at",
+              "attachment_content",
+              "reason"
+            ],
+            "type": "object"
+          },
+          "RetainedContactPage": {
+            "additionalProperties": false,
+            "properties": {
+              "coverage": {
+                "$ref": "#/$defs/CoverageSummary"
+              },
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/Contact"
+                },
+                "type": "array"
+              },
+              "next_cursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "snapshot": {
+                "$ref": "#/$defs/SnapshotMetadata"
+              }
+            },
+            "required": [
+              "items",
+              "next_cursor",
+              "snapshot",
+              "coverage"
+            ],
+            "type": "object"
+          },
+          "SnapshotMetadata": {
+            "additionalProperties": false,
+            "properties": {
+              "captured_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "commit_generation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "schema_version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "schema_version",
+              "commit_generation",
+              "captured_at"
+            ],
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/RetainedContactPage",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
+    },
+    {
+      "description": "Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum number of changes to return (1-200; default 50).",
+            "type": "integer"
+          },
+          "since": {
+            "description": "Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.",
+            "type": "string"
+          },
+          "thread_id": {
+            "description": "Exact Iris thread ID to poll. Ownership resolves only from the authoritative owner index.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      "name": "poll_messages",
+      "outputSchema": {
+        "$defs": {
+          "Attachment": {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "size": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "mime_type",
+              "url",
+              "filename",
+              "size"
+            ],
+            "type": "object"
+          },
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "ForwardPollMessagePage": {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/Message"
+                },
+                "type": "array"
+              },
+              "next_since": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "items",
+              "next_since"
+            ],
+            "type": "object"
+          },
+          "Message": {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "$ref": "#/$defs/Attachment"
+                },
+                "type": "array"
+              },
+              "body": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "is_outbound": {
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/MessageKind"
+              },
+              "metadata": {},
+              "sender": {
+                "$ref": "#/$defs/Contact"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "source",
+              "source_id",
+              "sender",
+              "kind",
+              "body",
+              "attachments",
+              "timestamp",
+              "is_outbound",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "MessageKind": {
+            "enum": [
+              "text",
+              "rich_text",
+              "image",
+              "audio",
+              "video",
+              "file",
+              "sticker",
+              "location",
+              "system",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "$ref": "#/$defs/ForwardPollMessagePage",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
+    },
+    {
+      "description": "Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum number of changes to return (1-200; default 50).",
+            "type": "integer"
+          },
+          "provider_instance": {
+            "description": "Exact configured provider instance id from `GET /providers`; thread polling permits no aggregate checkpoint.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_instance"
+        ],
+        "type": "object"
+      },
+      "name": "poll_threads",
+      "outputSchema": {
+        "$defs": {
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "ForwardPollThreadPage": {
+            "additionalProperties": false,
+            "properties": {
+              "items": {
+                "items": {
+                  "$ref": "#/$defs/Thread"
+                },
+                "type": "array"
+              },
+              "next_since": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "items",
+              "next_since"
+            ],
+            "type": "object"
+          },
+          "Thread": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_message_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "metadata": {},
+              "participants": {
+                "items": {
+                  "$ref": "#/$defs/Contact"
+                },
+                "type": "array"
+              },
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "unread_count": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "title",
+              "participants",
+              "last_message_at",
+              "unread_count",
+              "metadata"
+            ],
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/ForwardPollThreadPage",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.",
@@ -280,7 +1622,160 @@
         ],
         "type": "object"
       },
-      "name": "send_message"
+      "name": "send_message",
+      "outputSchema": {
+        "$defs": {
+          "Attachment": {
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "mime_type": {
+                "type": "string"
+              },
+              "size": {
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "mime_type",
+              "url",
+              "filename",
+              "size"
+            ],
+            "type": "object"
+          },
+          "Contact": {
+            "additionalProperties": false,
+            "properties": {
+              "avatar_url": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "display_name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "metadata": {},
+              "provider_instance": {
+                "type": "string"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "source_id",
+              "display_name",
+              "avatar_url",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "Message": {
+            "additionalProperties": false,
+            "properties": {
+              "attachments": {
+                "items": {
+                  "$ref": "#/$defs/Attachment"
+                },
+                "type": "array"
+              },
+              "body": {
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "is_outbound": {
+                "type": "boolean"
+              },
+              "kind": {
+                "$ref": "#/$defs/MessageKind"
+              },
+              "metadata": {},
+              "sender": {
+                "$ref": "#/$defs/Contact"
+              },
+              "source": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "thread_id",
+              "source",
+              "source_id",
+              "sender",
+              "kind",
+              "body",
+              "attachments",
+              "timestamp",
+              "is_outbound",
+              "metadata"
+            ],
+            "type": "object"
+          },
+          "MessageKind": {
+            "enum": [
+              "text",
+              "rich_text",
+              "image",
+              "audio",
+              "video",
+              "file",
+              "sticker",
+              "location",
+              "system",
+              "unknown"
+            ],
+            "type": "string"
+          }
+        },
+        "$ref": "#/$defs/Message",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "Query tamper-evident provider audit events.",
@@ -315,7 +1810,85 @@
         "required": [],
         "type": "object"
       },
-      "name": "audit_query"
+      "name": "audit_query",
+      "outputSchema": {
+        "$defs": {
+          "AuditAction": {
+            "enum": [
+              "normalize",
+              "send",
+              "fetch_attachment"
+            ],
+            "type": "string"
+          },
+          "AuditEntry": {
+            "additionalProperties": false,
+            "properties": {
+              "event": {
+                "$ref": "#/$defs/AuditEvent"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "prev_hash": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "self_hash": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "event",
+              "prev_hash",
+              "self_hash"
+            ],
+            "type": "object"
+          },
+          "AuditEntryList": {
+            "items": {
+              "$ref": "#/$defs/AuditEntry"
+            },
+            "type": "array"
+          },
+          "AuditEvent": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "$ref": "#/$defs/AuditAction"
+              },
+              "metadata": {},
+              "provider": {
+                "type": "string"
+              },
+              "source_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "timestamp": {
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "provider",
+              "source_id",
+              "timestamp",
+              "metadata"
+            ],
+            "type": "object"
+          }
+        },
+        "$ref": "#/$defs/AuditEntryList",
+        "$schema": "https://json-schema.org/draft/2020-12/schema"
+      }
     },
     {
       "description": "Transactionally ingest a normalized, replayable source batch.",
@@ -358,7 +1931,29 @@
         ],
         "type": "object"
       },
-      "name": "ingest_batch"
+      "name": "ingest_batch",
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "committed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "applied",
+              "already_applied",
+              "already_present"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome"
+        ],
+        "type": "object"
+      }
     }
   ]
 }

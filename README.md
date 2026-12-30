@@ -1,6 +1,6 @@
 # Iris
 
-> One API for your Telegram and email. Read and send from a CLI, an HTTP API or MCP. Self-hosted. MIT.
+> One API for your Telegram, SMS and email. Read and send from a CLI, an HTTP API or MCP. Self-hosted. MIT.
 
 ## Why
 
@@ -10,7 +10,7 @@ Every messaging service has its own API, its own data model and its own login. I
 
 - **Telegram:** through a bot, so Iris sees the chats your bot is in.
 - **Email:** over IMAP and SMTP, with as many mailboxes as you want.
-- **SMS:** planned.
+- **SMS:** through Termux:API on an Android phone over SSH, reading and sending.
 
 To add another source, you implement one Rust trait.
 
@@ -178,6 +178,9 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_EMAIL_FROM` | From address for sent mail | `IRIS_EMAIL_USERNAME` |
 | `IRIS_EMAIL_PAGE_SIZE` | Messages per IMAP page | `50` |
 | `IRIS_EMAIL_MAX_MESSAGES` | Maximum messages per fetch | `500` |
+| `IRIS_SMS_SSH_HOST` | SSH host for the SMS bridge | required for SMS |
+| `IRIS_SMS_SSH_COMMAND` | SSH command for the SMS bridge | `ssh` |
+| `IRIS_SMS_SELF_NUMBER` | Owner number identifying your own SMS messages | unset |
 
 ```toml
 [providers.mock]

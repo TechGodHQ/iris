@@ -72,6 +72,18 @@ pub enum IrisError {
     #[error(transparent)]
     OwnerIndex(#[from] crate::owner_index::OwnerIndexError),
 
+    /// A provider cannot establish the ordered position forward polling needs.
+    #[error("provider '{provider}' does not support forward polling")]
+    ForwardPollUnsupported {
+        /// Provider or configured instance that rejected the capability.
+        provider: String,
+    },
+
+    /// The provider's source epoch changed since the cursor was minted
+    /// (email UIDVALIDITY).
+    #[error("forward cursor epoch changed")]
+    ForwardCursorEpochChanged,
+
     /// A structured retained-history error.
     #[error(transparent)]
     Retained(#[from] crate::retained::RetainedError),
