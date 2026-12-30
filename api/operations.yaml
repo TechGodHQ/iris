@@ -81,6 +81,13 @@ operations:
         type: string
         required: false
         location: query
+  - name: list_providers
+    description: List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.
+    method: GET
+    path: /providers
+    read: true
+    output_type: Vec<ProviderDescriptor>
+    cli_command: providers
   - name: list_messages_v2
     description: List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
     method: GET

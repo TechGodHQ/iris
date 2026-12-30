@@ -61,6 +61,7 @@ pub const GENERATED_ROUTES: &[GeneratedRoute] = &[
     GeneratedRoute { name: "list_messages", method: "GET", path: "/messages/{thread_id}" },
     GeneratedRoute { name: "list_threads", method: "GET", path: "/threads" },
     GeneratedRoute { name: "list_contacts", method: "GET", path: "/contacts" },
+    GeneratedRoute { name: "list_providers", method: "GET", path: "/providers" },
     GeneratedRoute { name: "list_messages_v2", method: "GET", path: "/v2/messages/{thread_id}" },
     GeneratedRoute { name: "list_threads_v2", method: "GET", path: "/v2/threads" },
     GeneratedRoute { name: "list_contacts_v2", method: "GET", path: "/v2/contacts" },
@@ -85,6 +86,7 @@ pub const GENERATED_INPUT_NAMES: &[GeneratedInputNames] = &[
     GeneratedInputNames { name: "list_messages", path: &["thread_id"], query: &["limit", "before", "provider_instance"], body: &[] },
     GeneratedInputNames { name: "list_threads", path: &[], query: &["limit", "cursor", "provider_instance", "from", "to", "query"], body: &[] },
     GeneratedInputNames { name: "list_contacts", path: &[], query: &["limit", "cursor"], body: &[] },
+    GeneratedInputNames { name: "list_providers", path: &[], query: &[], body: &[] },
     GeneratedInputNames { name: "list_messages_v2", path: &["thread_id"], query: &["limit", "cursor"], body: &[] },
     GeneratedInputNames { name: "list_threads_v2", path: &[], query: &["limit", "cursor"], body: &[] },
     GeneratedInputNames { name: "list_contacts_v2", path: &[], query: &["limit", "cursor"], body: &[] },
@@ -158,6 +160,7 @@ pub fn generated_router() -> Router<crate::app::AppState> {
         .route("/messages/{thread_id}", get(list_messages))
         .route("/threads", get(list_threads))
         .route("/contacts", get(list_contacts))
+        .route("/providers", get(list_providers))
         .route("/v2/messages/{thread_id}", get(list_messages_v2))
         .route("/v2/threads", get(list_threads_v2))
         .route("/v2/contacts", get(list_contacts_v2))
@@ -307,6 +310,27 @@ async fn list_contacts(
     super::execute_generated_operation(
         &state,
         "list_contacts",
+        GeneratedOperationInput {
+            path: BTreeMap::new(),
+            query,
+            body: Value::Null,
+        },
+        None,
+    )
+    .await
+}
+
+async fn list_providers(
+    State(state): State<crate::app::AppState>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    let input_names = declared_input_names("list_providers").expect("generated operation input names are present");
+    if let Some(response) = reject_undeclared_query(&input_names, &query) {
+        return response;
+    }
+    super::execute_generated_operation(
+        &state,
+        "list_providers",
         GeneratedOperationInput {
             path: BTreeMap::new(),
             query,

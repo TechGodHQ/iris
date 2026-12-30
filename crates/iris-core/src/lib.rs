@@ -60,7 +60,9 @@ pub use owner_index::{
     OwnerIndexError, OwnerInstanceRef, OwnerProvenance, OwnerRecord, OwnerRecordState,
     OwnerResolution, TrustedOwnerObservation,
 };
-pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata, ThreadFilter};
+pub use provider::{
+    MessageProvider, ProviderCapability, ProviderDescriptor, ProviderMetadata, ThreadFilter,
+};
 pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
     RealtimeEventKind, RealtimeState, RealtimeStatus,

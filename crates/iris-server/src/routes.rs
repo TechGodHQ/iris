@@ -18,7 +18,7 @@ use axum::{
 };
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundMessage, ProviderCapability, ReaderOperation, RetainedError, Thread,
+    MessageProvider, OutboundMessage, ProviderDescriptor, ReaderOperation, RetainedError, Thread,
     ThreadFilter,
 };
 use iris_providers::{
@@ -85,16 +85,6 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ProviderResponse {
-    /// Configured provider instance id (for example `email.ops-codefold`).
-    pub id: String,
-    /// Static provider type (for example `email`).
-    pub provider_type: &'static str,
-    pub name: &'static str,
-    pub capabilities: Vec<&'static str>,
-}
-
 pub fn router(state: AppState) -> Router {
     router_with_cors(state, Vec::new())
 }
@@ -116,7 +106,6 @@ pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<Header
     let router = Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
-        .route("/providers", get(list_providers))
         .route("/v1/attachments/{id}/content", get(get_attachment_content))
         .merge(generated);
     // Bind generated SSE operations before applying state (the generated
@@ -378,23 +367,11 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "providers": providers }))
 }
 
-async fn list_providers(State(state): State<AppState>) -> Json<Vec<ProviderResponse>> {
+fn list_providers(state: &AppState) -> Json<Vec<ProviderDescriptor>> {
     let providers: Vec<_> = state
         .providers
         .iter()
-        .map(|p| {
-            let m = p.metadata();
-            ProviderResponse {
-                id: p.id().to_owned(),
-                provider_type: m.id,
-                name: m.name,
-                capabilities: m
-                    .capabilities
-                    .iter()
-                    .map(|capability| capability_name(*capability))
-                    .collect(),
-            }
-        })
+        .map(|provider| ProviderDescriptor::from_provider(provider.as_ref()))
         .collect();
     Json(providers)
 }
@@ -491,6 +468,7 @@ async fn dispatch_generated_operation(
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
         },
+        "list_providers" => list_providers(state).into_response(),
         "list_messages" => match list_messages(state, input).await {
             Ok(response) => response.into_response(),
             Err(response) => response.into_response(),
@@ -1160,20 +1138,6 @@ fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<Err
     )
 }
 
-const fn capability_name(capability: ProviderCapability) -> &'static str {
-    match capability {
-        ProviderCapability::ListMessages => "list_messages",
-        ProviderCapability::SendMessages => "send_messages",
-        ProviderCapability::SendAttachments => "send_attachments",
-        ProviderCapability::ListThreads => "list_threads",
-        ProviderCapability::ListContacts => "list_contacts",
-        ProviderCapability::ReceiveRealtime => "receive_realtime",
-        ProviderCapability::ForwardPolling => "forward_polling",
-        ProviderCapability::MarkRead => "mark_read",
-        ProviderCapability::DeleteMessages => "delete_messages",
-    }
-}
-
 /// Query parameter names declared for `operation` in the generated
 /// `generated/mcp.json` locations table.
 ///
@@ -1292,7 +1256,7 @@ mod tests {
     use iris_core::{
         AttachmentContent, AttachmentRef, AttachmentStore, AuditAction, AuditEvent, AuditLog,
         IngestBatch, IngestCursor, IngestMutation, IngestOutcome, IngestStore, IrisError,
-        MessageKind, ProviderMetadata, RealtimeState, RealtimeStatus,
+        MessageKind, ProviderCapability, ProviderMetadata, RealtimeState, RealtimeStatus,
     };
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
@@ -2541,6 +2505,51 @@ mod tests {
 
             assert_eq!(status, StatusCode::BAD_REQUEST, "cursor: {cursor}");
             assert_ne!(body.error, "");
+        }
+    }
+
+    #[tokio::test]
+    async fn list_providers_returns_exact_instance_json_without_credentials() {
+        let app = router(state(vec![
+            FakeProvider::new_instance("email.ops", "email", "Operations Email"),
+            FakeProvider::new_instance("email.support", "email", "Support Email"),
+            FakeProvider::new_instance("telegram.main", "telegram", "Telegram"),
+        ]));
+        let response = app
+            .oneshot(Request::get("/providers").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let providers: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            providers,
+            serde_json::json!([
+                {"id":"email.ops","provider_type":"email","name":"Operations Email","capabilities":["list_threads","list_messages","list_contacts","send_messages"]},
+                {"id":"email.support","provider_type":"email","name":"Support Email","capabilities":["list_threads","list_messages","list_contacts","send_messages"]},
+                {"id":"telegram.main","provider_type":"telegram","name":"Telegram","capabilities":["list_threads","list_messages","list_contacts","send_messages"]}
+            ])
+        );
+        // Discovery carries no credentials, usernames, addresses or hosts.
+        let text = std::str::from_utf8(&body).expect("provider JSON is UTF-8");
+        for forbidden in ["@", "://", "token", "password", "secret", "username"] {
+            assert!(
+                !text.contains(forbidden),
+                "provider discovery leaked {forbidden:?}: {text}"
+            );
+        }
+        for provider in providers.as_array().expect("array") {
+            let fields = provider
+                .as_object()
+                .expect("object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                vec!["capabilities", "id", "name", "provider_type"],
+                "provider discovery fields changed"
+            );
         }
     }
 

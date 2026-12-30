@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, AuditLog, Contact, IngestBatch, IngestOutcome,
     IngestStore, IrisError, Message, MessageProvider, OutboundMessage, PrincipalContext,
-    RetainedError, RetainedPage, SessionAdmission, Thread, ThreadFilter,
+    ProviderDescriptor, RetainedError, RetainedPage, SessionAdmission, Thread, ThreadFilter,
 };
 use iris_providers::forward_poll::ForwardPollService;
 use iris_providers::live::LiveQueryService;
@@ -143,6 +143,7 @@ impl McpServer {
             }
         }
         let result = match request.name.as_str() {
+            "list_providers" => serde_json::to_value(self.list_providers())?,
             "list_threads" => serde_json::to_value(self.list_threads(&request.arguments).await?)?,
             "list_contacts" => serde_json::to_value(self.list_contacts(&request.arguments).await?)?,
             "list_messages" => serde_json::to_value(self.list_messages(&request.arguments).await?)?,
@@ -179,6 +180,15 @@ impl McpServer {
         };
 
         Ok(tool_result(&result, false))
+    }
+
+    /// Every configured provider instance, in the same order the HTTP
+    /// `list_providers` operation and the CLI report.
+    fn list_providers(&self) -> Vec<ProviderDescriptor> {
+        self.providers
+            .iter()
+            .map(|provider| ProviderDescriptor::from_provider(provider.as_ref()))
+            .collect()
     }
 
     async fn list_threads(&self, arguments: &Value) -> anyhow::Result<Vec<Thread>> {
@@ -838,6 +848,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tools_call_list_providers_returns_configured_instances_in_order() {
+        let providers: Vec<Arc<dyn MessageProvider>> = vec![
+            Arc::new(ScopedFakeProvider {
+                instance_id: "email.ops",
+                threads: Vec::new(),
+            }),
+            Arc::new(ScopedFakeProvider {
+                instance_id: "email.support",
+                threads: Vec::new(),
+            }),
+        ];
+        let server = McpServer::new(
+            providers,
+            Arc::new(iris_audit::LocalFsAuditLog::new("/tmp/iris-mcp-test-audit")),
+        );
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": "list_providers", "arguments": {}}
+            }))
+            .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        let providers: Vec<Value> = serde_json::from_str(text).expect("provider array");
+        assert_eq!(
+            providers
+                .iter()
+                .map(|provider| provider["id"].as_str().expect("id"))
+                .collect::<Vec<_>>(),
+            vec!["email.ops", "email.support"]
+        );
+        assert_eq!(
+            providers[0],
+            json!({
+                "id": "email.ops",
+                "provider_type": "email",
+                "name": "Email",
+                "capabilities": ["list_threads"]
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn tools_call_executes_against_mock_provider() {
         let response = server()
             .handle_jsonrpc(json!({
@@ -911,10 +968,11 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         let tools = lines[0]["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         assert!(tools.iter().any(|tool| tool["name"] == "list_messages_v2"));
         assert!(tools.iter().any(|tool| tool["name"] == "list_threads_v2"));
         assert!(tools.iter().any(|tool| tool["name"] == "list_contacts_v2"));
+        assert!(tools.iter().any(|tool| tool["name"] == "list_providers"));
         assert!(tools.iter().any(|tool| tool["name"] == "poll_messages"));
         assert!(tools.iter().any(|tool| tool["name"] == "poll_threads"));
         assert_eq!(lines[1]["result"]["isError"], false);

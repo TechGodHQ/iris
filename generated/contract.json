@@ -270,6 +270,24 @@
       ]
     },
     {
+      "cli_command": "providers",
+      "delivery": "unary",
+      "description": "List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.",
+      "http_error_responses": [],
+      "method": "GET",
+      "name": "list_providers",
+      "output_type": "Vec<ProviderDescriptor>",
+      "parameters": [],
+      "path": "/providers",
+      "read": true,
+      "surfaces": [
+        "http",
+        "cli",
+        "mcp",
+        "ts_client"
+      ]
+    },
+    {
       "cli_command": null,
       "delivery": "unary",
       "description": "List conversation threads across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.",

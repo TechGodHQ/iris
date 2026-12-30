@@ -30,6 +30,7 @@
       "limit": "query",
       "thread_id": "path"
     },
+    "list_providers": {},
     "list_threads": {
       "cursor": "query",
       "from": "query",
@@ -144,6 +145,16 @@
         "type": "object"
       },
       "name": "list_contacts"
+    },
+    {
+      "description": "List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_providers"
     },
     {
       "description": "List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.",
