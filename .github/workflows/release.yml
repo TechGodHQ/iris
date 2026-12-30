@@ -61,7 +61,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
+          # No registry-url on purpose: it would make setup-node export a
+          # placeholder NODE_AUTH_TOKEN and write an _authToken entry into the
+          # npm userconfig, which selects token auth and skips OIDC publishing.
           cache: npm
           cache-dependency-path: generated/ts-client/package-lock.json
 
@@ -98,9 +100,26 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Guard - publish without an npm token
+        working-directory: generated/ts-client
+        run: |
+          set -euo pipefail
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NODE_AUTH_TOKEN is set; npm would use token auth instead of OIDC trusted publishing"
+            exit 1
+          fi
+          for npmrc in "$(npm config get userconfig)" .npmrc; do
+            [ -f "$npmrc" ] || continue
+            if grep -Eq '_authToken[[:space:]]*=' "$npmrc"; then
+              echo "::error::_authToken is present in $npmrc; npm would use token auth instead of OIDC trusted publishing"
+              exit 1
+            fi
+          done
+          echo "no npm token configured; the publish step will use OIDC trusted publishing"
+
       - name: Publish public npm package (OIDC trusted publishing)
         working-directory: generated/ts-client
-        # OIDC trusted publishing: no NODE_AUTH_TOKEN here on purpose — its
-        # presence would make npm fall back to token auth and skip OIDC.
+        # OIDC trusted publishing: this step runs with no NODE_AUTH_TOKEN and no
+        # _authToken npmrc entry, so npm takes the OIDC path instead of token auth.
         if: steps.published.outputs.skip != 'true'
-        run: npm publish --access public
+        run: npm publish --access public --registry https://registry.npmjs.org
