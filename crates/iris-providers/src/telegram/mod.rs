@@ -2251,6 +2251,32 @@ mod tests {
             "the decoding cause must stay visible: {text}"
         );
     }
+
+    #[tokio::test]
+    async fn owner_acquisition_fails_closed_instead_of_certifying_the_event_buffer() {
+        // The realtime hub only retains the newest 512 events, and the buffer
+        // is empty at cold start; a bounded retained-event snapshot must never
+        // be published as closed-world coverage.
+        let provider = TelegramProvider::with_base_url(
+            "123:abc",
+            "https://api.telegram.invalid",
+            test_store(),
+        )
+        .expect("provider builds");
+        let error = provider
+            .acquisition_threads()
+            .await
+            .expect_err("a retained event buffer must never back a coverage certificate");
+        match error {
+            IrisError::OwnerIndex(iris_core::OwnerIndexError::Incomplete(message)) => {
+                assert!(
+                    message.contains("cannot attest exhaustive owner acquisition"),
+                    "unexpected incomplete message: {message}"
+                );
+            }
+            other => panic!("expected owner_index_incomplete, got: {other}"),
+        }
+    }
     fn filter_contact(source_id: &str, name: &str) -> Contact {
         Contact {
             id: contact_uuid(source_id.as_bytes()),

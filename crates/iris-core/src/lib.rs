@@ -8,6 +8,8 @@ pub mod audit;
 pub mod credential_policy;
 pub mod error;
 pub mod forward_cursor;
+pub mod forward_cursor_cipher;
+pub mod forward_poll;
 pub mod ingest;
 pub mod launcher;
 pub mod model;
@@ -27,6 +29,15 @@ pub use error::{IrisError, Result};
 pub use forward_cursor::{
     BindingField, FORWARD_CURSOR_BINDING_VERSION, ForwardCursorBinding, ForwardCursorError,
     ForwardPollOperation, MAX_BINDING_FIELD_BYTES,
+};
+pub use forward_cursor_cipher::{
+    CURSOR_PLAINTEXT_VERSION, CURSOR_TOKEN_VERSION, CursorKey, CursorKeyError, ForwardCursorCipher,
+    ForwardCursorCryptoError, ForwardCursorKeys, MAX_CURSOR_PLAINTEXT_BYTES,
+    MAX_CURSOR_TOKEN_BYTES, MAX_KEY_ID_BYTES,
+};
+pub use forward_poll::{
+    DEFAULT_FORWARD_POLL_LIMIT, ForwardPollPage, ForwardPolling, MAX_FORWARD_POLL_LIMIT,
+    TrustedOwnerIndex,
 };
 pub use ingest::{
     INGEST_SCOPE_SCHEMA_VERSION, INGESTED_INBOX_V1_NAMESPACE, IngestBatch, IngestCursor,

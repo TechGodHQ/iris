@@ -391,6 +391,19 @@ impl AuthoritativeOwnerIndex {
     }
 }
 
+impl iris_core::TrustedOwnerIndex for AuthoritativeOwnerIndex {
+    fn validate_owner(
+        &self,
+        thread_id: &Uuid,
+        binding: Option<&OwnerBinding>,
+    ) -> std::result::Result<OwnerResolution, iris_core::OwnerIndexError> {
+        Self::validate_owner(self, thread_id, binding).map_err(|error| match error {
+            IrisError::OwnerIndex(owner_error) => owner_error,
+            other => iris_core::OwnerIndexError::Incomplete(other.to_string()),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
