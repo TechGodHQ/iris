@@ -14,6 +14,7 @@ pub mod ingest;
 pub mod launcher;
 pub mod model;
 pub mod outbound;
+pub mod outbound_capture;
 pub mod owner_index;
 pub mod provider;
 pub mod realtime;
@@ -55,6 +56,11 @@ pub use launcher::{
 };
 pub use model::{Attachment, Contact, Message, MessageKind, Thread};
 pub use outbound::{OutboundAttachment, OutboundMessage, ResolvedAttachment};
+pub use outbound_capture::{
+    AcceptedOutboundIdentity, AcceptedOutboundResult, OUTBOUND_CAPTURE_SCHEMA_VERSION,
+    OutboundCapture, OutboundCaptureConflict, OutboundCaptureFailure, OutboundCaptureIdentity,
+    OutboundCaptureOutcome, OutboundCaptureWriter, ReconciliationKey,
+};
 pub use owner_index::{
     OWNER_INDEX_SCHEMA_VERSION, OwnerBinding, OwnerCandidate, OwnerCoverageCertificate, OwnerIndex,
     OwnerIndexError, OwnerInstanceRef, OwnerProvenance, OwnerRecord, OwnerRecordState,
