@@ -1,0 +1,29 @@
+[package]
+name = "iris-claude-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin durable receipt boundary for Claude Code hook occurrences submitted to Iris"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+iris-core = { path = "../../crates/iris-core" }
+iris-providers = { path = "../../crates/iris-providers" }
+chrono = { workspace = true }
+fs2 = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+wiremock = { workspace = true }

@@ -9,6 +9,7 @@ members = [
     "crates/iris-cli",
     "crates/iris-mcp",
     "crates/iris-codegen",
+    "contrib/claude-hooks",
 ]
 
 [workspace.package]
