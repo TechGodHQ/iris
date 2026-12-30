@@ -246,6 +246,32 @@ impl Fixture {
             .cloned()
             .ok_or_else(|| "CLI did not emit an array".to_owned())
     }
+
+    /// `iris providers` keeps its human-readable one-line-per-instance format;
+    /// extract the configured ids in emitted order for cross-surface equality.
+    fn cli_provider_ids(&self) -> Result<Vec<String>, String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_iris"))
+            .env("IRIS_CONFIG", &self.config_path)
+            .env("IRIS_AUDIT_DIR", &self.audit_dir)
+            .env("IRIS_ATTACHMENT_DIR", &self.attachment_dir)
+            .arg("providers")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+        stdout
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                line.trim()
+                    .split_once(" (")
+                    .map(|(id, _)| id.to_owned())
+                    .ok_or_else(|| format!("unparseable providers line: {line}"))
+            })
+            .collect()
+    }
 }
 
 fn mcp_items(response: &Value) -> Result<Vec<Value>, String> {
@@ -1160,4 +1186,97 @@ async fn assert_scoped_read_errors_are_typed(surface: &dyn ListSurface) {
         foreign.contains("thread not found"),
         "{name}: a thread outside the named instance must be an error: {foreign}"
     );
+}
+
+/// The generated contract declares `list_providers` as a zero-input read
+/// operation, and the manifest carries it with no inputs on any surface.
+#[test]
+fn generated_list_providers_declares_no_inputs() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../generated/mcp.json");
+    let manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read generated contract"))
+            .expect("generated contract is JSON");
+    let tool = manifest["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|tool| tool["name"].as_str() == Some("list_providers"))
+        .expect("generated contract has list_providers");
+    assert_eq!(
+        tool["inputSchema"]["properties"],
+        json!({}),
+        "list_providers must declare no inputs"
+    );
+    assert_eq!(tool["inputSchema"]["required"], json!([]));
+    assert_eq!(
+        manifest["locations"]["list_providers"],
+        json!({}),
+        "list_providers must carry an empty locations entry"
+    );
+}
+
+/// ISSUE-121 acceptance: HTTP, `/mcp`, stdio MCP and the CLI report the same
+/// configured instance ids in the same order, with the same JSON fields the
+/// hand-written route returned and no credentials, usernames, hosts or
+/// addresses.
+#[tokio::test]
+async fn list_providers_matches_across_http_mcp_and_cli() {
+    let fixture = Fixture::start().await;
+    let http = fixture
+        .http_items("/providers", &[])
+        .await
+        .expect("http providers");
+    let mcp_http = fixture
+        .mcp_http_items("list_providers", json!({}))
+        .await
+        .expect("/mcp providers");
+    let stdio = fixture
+        .stdio_items("list_providers", json!({}))
+        .await
+        .expect("stdio providers");
+    let cli = fixture.cli_provider_ids().expect("cli providers");
+
+    let ids = |items: &[Value]| {
+        items
+            .iter()
+            .map(|provider| provider["id"].as_str().expect("provider id").to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&http),
+        vec!["mock.alpha", "mock.beta", "mock.other"],
+        "http: configured instance order"
+    );
+    assert_eq!(ids(&mcp_http), ids(&http), "/mcp: id order");
+    assert_eq!(ids(&stdio), ids(&http), "stdio-mcp: id order");
+    assert_eq!(cli, ids(&http), "cli: id order");
+
+    for (surface, items) in [("http", &http), ("/mcp", &mcp_http), ("stdio-mcp", &stdio)] {
+        for provider in items {
+            assert_eq!(
+                provider["provider_type"].as_str(),
+                Some("mock"),
+                "{surface}: static provider type"
+            );
+            let mut fields = provider
+                .as_object()
+                .expect("provider object")
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            fields.sort();
+            assert_eq!(
+                fields,
+                vec!["capabilities", "id", "name", "provider_type"],
+                "{surface}: discovery fields changed"
+            );
+        }
+        let text = serde_json::to_string(items).expect("provider JSON");
+        for forbidden in ["@", "://", "token", "password", "secret", "username"] {
+            assert!(
+                !text.contains(forbidden),
+                "{surface}: provider discovery leaked {forbidden:?}: {text}"
+            );
+        }
+    }
 }

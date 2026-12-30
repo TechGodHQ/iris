@@ -12,6 +12,8 @@ pub enum GeneratedCommand {
     ListThreads(ListThreadsArgs),
     /// List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     ListContacts(ListContactsArgs),
+    /// List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.
+    Providers(ProvidersArgs),
     /// List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
     ListMessagesV2(ListMessagesV2Args),
     /// List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
@@ -36,6 +38,7 @@ impl GeneratedCommand {
             Self::ListMessages(_) => "list_messages",
             Self::ListThreads(_) => "list_threads",
             Self::ListContacts(_) => "list_contacts",
+            Self::Providers(_) => "list_providers",
             Self::ListMessagesV2(_) => "list_messages_v2",
             Self::ListThreadsV2(_) => "list_threads_v2",
             Self::ListContactsV2(_) => "list_contacts_v2",
@@ -52,6 +55,7 @@ impl GeneratedCommand {
             Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone(), "provider_instance": args.provider_instance.clone()}),
             Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone(), "from": args.from.clone(), "to": args.to.clone(), "query": args.query.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::Providers(_args) => serde_json::json!({}),
             Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListThreadsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListContactsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
@@ -109,6 +113,10 @@ pub struct ListContactsArgs {
     /// Contact ID cursor; returns contacts after this ID in deterministic sort order.
     #[arg(long)]
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ProvidersArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
