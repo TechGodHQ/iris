@@ -188,9 +188,12 @@ async fn discovery_reports_iris_and_the_generated_tool_list() {
             "list_messages",
             "list_threads",
             "list_contacts",
+            "list_providers",
             "list_messages_v2",
             "list_threads_v2",
             "list_contacts_v2",
+            "poll_messages",
+            "poll_threads",
             "send_message",
             "audit_query",
             "ingest_batch"
@@ -520,7 +523,7 @@ async fn mcp_mount_requires_the_rest_bearer_token() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(authorized["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(authorized["result"]["tools"].as_array().unwrap().len(), 12);
 
     shutdown.send(()).unwrap();
     server.await.unwrap();

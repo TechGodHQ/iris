@@ -402,7 +402,6 @@ impl LocalFsIngestStore {
         Ok(state)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn apply_sync(&self, batch: IngestBatch) -> Result<IngestOutcome> {
         batch.validate_scope()?;
         let scope = batch.scope();
@@ -423,107 +422,7 @@ impl LocalFsIngestStore {
 
         let result = (|| {
             let mut state = self.read_state_locked()?;
-            if let Some(existing) = state
-                .scope_registrations
-                .get(&scope.source)
-                .and_then(|scopes| scopes.get(&scope.installation_id))
-                && existing != &registration_id
-            {
-                return Err(IrisError::ScopeRegistrationConflict {
-                    scope_source: scope.source.clone(),
-                    installation_id: scope.installation_id.clone(),
-                });
-            }
-
-            let hash = batch.canonical_hash()?;
-            let source = scope.source.clone();
-            let installation_id = scope.installation_id.clone();
-            let replay_key = batch.replay_key.clone();
-            if let Some(existing) = state
-                .replays
-                .get(&source)
-                .and_then(|scopes| scopes.get(&installation_id))
-                .and_then(|replays| replays.get(&replay_key))
-            {
-                return Ok(if existing.hash == hash {
-                    IngestOutcome::AlreadyApplied {
-                        committed_at: existing.committed_at,
-                    }
-                } else {
-                    IngestOutcome::ReplayConflict
-                });
-            }
-
-            let (effect, manifest) = apply_mutations(&mut state, &scope, batch.mutations)?;
-            match effect {
-                BatchEffect::Applied => {}
-                BatchEffect::AlreadyPresent => {
-                    // A distinct replay key re-delivered only immutable
-                    // messages already stored (for example before archival).
-                    // Retain replay evidence while leaving the generation,
-                    // cursor, audit, last_message_at and publication outbox
-                    // untouched.
-                    let committed_at = Utc::now();
-                    state
-                        .replays
-                        .entry(source)
-                        .or_default()
-                        .entry(installation_id)
-                        .or_default()
-                        .insert(replay_key, ReplayRecord { hash, committed_at });
-                    write_state_atomically(&self.state_path(), &state)?;
-                    return Ok(IngestOutcome::AlreadyPresent);
-                }
-                BatchEffect::ArchivedThread => return Ok(IngestOutcome::ArchivedThread),
-                BatchEffect::MessageConflict => return Ok(IngestOutcome::MessageConflict),
-            }
-            state.generation = state.generation.saturating_add(1);
-            if let Some(cursor) = batch.cursor {
-                state
-                    .cursors
-                    .entry(cursor.source)
-                    .or_default()
-                    .insert(cursor.installation_id, cursor.value);
-            }
-            let committed_at = Utc::now();
-            if let Some(audit) = batch.audit {
-                state.audit.push(audit);
-            }
-            state
-                .replays
-                .entry(source.clone())
-                .or_default()
-                .entry(installation_id.clone())
-                .or_default()
-                .insert(
-                    replay_key.clone(),
-                    ReplayRecord {
-                        hash: hash.clone(),
-                        committed_at,
-                    },
-                );
-            state
-                .scope_registrations
-                .entry(source.clone())
-                .or_default()
-                .insert(installation_id.clone(), registration_id);
-            // The publication record shares the same atomic snapshot
-            // boundary as the normalized mutations, replay evidence and
-            // generation. A failed or conflicting batch never reaches here.
-            state.commits.push(IngestedCommit {
-                source,
-                installation_id,
-                replay_key,
-                canonical_hash: hash,
-                commit_generation: state.generation,
-                committed_at,
-                messages: manifest.messages,
-                contacts: manifest.contacts,
-                threads: manifest.threads,
-                archives: manifest.archives,
-            });
-            write_state_atomically(&self.state_path(), &state)?;
-            Ok(IngestOutcome::Applied { committed_at })
+            self.apply_locked(&mut state, batch, &registration_id)
         })();
 
         // A successful rename is already committed. Dropping the lock will
@@ -531,6 +430,119 @@ impl LocalFsIngestStore {
         // misreport a committed batch as failed.
         let _ = lock.unlock();
         result
+    }
+
+    /// Apply one validated batch to a snapshot while the caller holds the
+    /// exclusive state lock.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn apply_locked(
+        &self,
+        state: &mut IngestState,
+        batch: IngestBatch,
+        registration_id: &str,
+    ) -> Result<IngestOutcome> {
+        let scope = batch.scope();
+        if let Some(existing) = state
+            .scope_registrations
+            .get(&scope.source)
+            .and_then(|scopes| scopes.get(&scope.installation_id))
+            && existing.as_str() != registration_id
+        {
+            return Err(IrisError::ScopeRegistrationConflict {
+                scope_source: scope.source.clone(),
+                installation_id: scope.installation_id.clone(),
+            });
+        }
+
+        let hash = batch.canonical_hash()?;
+        let source = scope.source.clone();
+        let installation_id = scope.installation_id.clone();
+        let replay_key = batch.replay_key.clone();
+        if let Some(existing) = state
+            .replays
+            .get(&source)
+            .and_then(|scopes| scopes.get(&installation_id))
+            .and_then(|replays| replays.get(&replay_key))
+        {
+            return Ok(if existing.hash == hash {
+                IngestOutcome::AlreadyApplied {
+                    committed_at: existing.committed_at,
+                }
+            } else {
+                IngestOutcome::ReplayConflict
+            });
+        }
+
+        let (effect, manifest) = apply_mutations(state, &scope, batch.mutations)?;
+        match effect {
+            BatchEffect::Applied => {}
+            BatchEffect::AlreadyPresent => {
+                // A distinct replay key re-delivered only immutable
+                // messages already stored (for example before archival).
+                // Retain replay evidence while leaving the generation,
+                // cursor, audit, last_message_at and publication outbox
+                // untouched.
+                let committed_at = Utc::now();
+                state
+                    .replays
+                    .entry(source)
+                    .or_default()
+                    .entry(installation_id)
+                    .or_default()
+                    .insert(replay_key, ReplayRecord { hash, committed_at });
+                write_state_atomically(&self.state_path(), state)?;
+                return Ok(IngestOutcome::AlreadyPresent);
+            }
+            BatchEffect::ArchivedThread => return Ok(IngestOutcome::ArchivedThread),
+            BatchEffect::MessageConflict => return Ok(IngestOutcome::MessageConflict),
+        }
+        state.generation = state.generation.saturating_add(1);
+        if let Some(cursor) = batch.cursor {
+            state
+                .cursors
+                .entry(cursor.source)
+                .or_default()
+                .insert(cursor.installation_id, cursor.value);
+        }
+        let committed_at = Utc::now();
+        if let Some(audit) = batch.audit {
+            state.audit.push(audit);
+        }
+        state
+            .replays
+            .entry(source.clone())
+            .or_default()
+            .entry(installation_id.clone())
+            .or_default()
+            .insert(
+                replay_key.clone(),
+                ReplayRecord {
+                    hash: hash.clone(),
+                    committed_at,
+                },
+            );
+        state
+            .scope_registrations
+            .entry(source.clone())
+            .or_default()
+            .insert(installation_id.clone(), registration_id.to_owned());
+        // The publication record shares the same atomic snapshot
+        // boundary as the normalized mutations, replay evidence and
+        // generation. A failed or conflicting batch never reaches here.
+        state.commits.push(IngestedCommit {
+            source,
+            installation_id,
+            replay_key,
+            canonical_hash: hash,
+            commit_generation: state.generation,
+            committed_at,
+            messages: manifest.messages,
+            contacts: manifest.contacts,
+            threads: manifest.threads,
+            archives: manifest.archives,
+        });
+        write_state_atomically(&self.state_path(), state)?;
+        Ok(IngestOutcome::Applied { committed_at })
     }
 }
 
@@ -849,7 +861,7 @@ pub fn archived_generation(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayRecord {
-    hash: String,
+    pub(crate) hash: String,
     committed_at: DateTime<Utc>,
 }
 

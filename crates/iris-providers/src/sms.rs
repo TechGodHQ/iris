@@ -125,6 +125,14 @@ impl SmsProvider {
         Ok(provider)
     }
 
+    /// The newest 1,000 SMS records.
+    ///
+    /// `termux-sms-list -l 1000` returns at most the newest 1,000 messages, so
+    /// this listing is a bounded display snapshot, never an exhaustive owner
+    /// acquisition. `SmsProvider` therefore keeps the default
+    /// `acquisition_threads` error: owner acquisition fails the whole
+    /// certificate closed with `owner_index_incomplete` instead of publishing
+    /// closed-world coverage over a bounded window.
     async fn sms_records(&self) -> Result<Vec<TermuxSmsRecord>> {
         let output = self.run_termux(&["termux-sms-list", "-l", "1000"]).await?;
         serde_json::from_str(&output).map_err(|error| IrisError::Serialization(error.to_string()))
@@ -736,6 +744,31 @@ mod tests {
         let provider = SmsProvider::from_credentials(&credentials).expect("provider builds");
         assert_eq!(provider.metadata().id, "sms");
     }
+
+    #[tokio::test]
+    async fn owner_acquisition_fails_closed_instead_of_certifying_a_bounded_listing() {
+        // `termux-sms-list -l 1000` is the newest-1,000-message window, so the
+        // provider must never publish it as a closed-world certificate. The
+        // intentionally invalid ssh command proves no listing is attempted:
+        // a bounded acquisition would surface a transport error instead of
+        // the fail-closed incomplete error.
+        let provider =
+            SmsProvider::with_options("phone", "/nonexistent/ssh", None).expect("provider builds");
+        let error = provider
+            .acquisition_threads()
+            .await
+            .expect_err("a bounded listing must never back a coverage certificate");
+        match error {
+            IrisError::OwnerIndex(iris_core::OwnerIndexError::Incomplete(message)) => {
+                assert!(
+                    message.contains("cannot attest exhaustive owner acquisition"),
+                    "unexpected incomplete message: {message}"
+                );
+            }
+            other => panic!("expected owner_index_incomplete, got: {other}"),
+        }
+    }
+
     #[test]
     fn sms_filters_use_each_message_sender_and_recipient() {
         let inbound = sample_inbound();

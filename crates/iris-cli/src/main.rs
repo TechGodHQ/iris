@@ -19,6 +19,15 @@ mod watch;
     long_about = "Iris normalizes messages from multiple sources (Telegram, SMS, Email, etc.) into a unified API."
 )]
 struct Cli {
+    /// Protected launcher channel directory supplied by the launch wrapper for
+    /// direct CLI reader proofs. Poll commands fail closed without it.
+    #[arg(
+        long,
+        global = true,
+        env = "IRIS_LAUNCH_CHANNEL",
+        hide_env_values = true
+    )]
+    launch_channel: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -28,8 +37,6 @@ enum Commands {
     /// Run a generated API operation.
     #[command(flatten)]
     Generated(generated::GeneratedCommand),
-    /// List registered providers.
-    Providers,
     /// Serve the HTTP API.
     Serve(commands::ServeArgs),
 }
@@ -39,10 +46,15 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
+    let Cli {
+        command,
+        launch_channel,
+    } = cli;
 
-    match cli.command {
-        Commands::Generated(command) => commands::execute_generated(command).await,
-        Commands::Providers => commands::list_providers(),
+    match command {
+        Commands::Generated(command) => {
+            commands::execute_generated(command, launch_channel.as_deref()).await
+        }
         Commands::Serve(args) => commands::serve(args).await,
     }
 }

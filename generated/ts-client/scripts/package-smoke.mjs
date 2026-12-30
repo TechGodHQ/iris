@@ -88,7 +88,7 @@ try {
   );
   await writeFile(
     join(consumer, "smoke.ts"),
-    `import { IrisClient, type ListThreadsResult } from "@techgod/iris-client";\n\nconst client = new IrisClient({ baseUrl: "http://127.0.0.1:9876" });\nconst typedCall = (value: IrisClient): Promise<ListThreadsResult> =>\n  value.listThreads({ limit: 1 });\nvoid typedCall;\nvoid client;\n`,
+    `import { IrisClient, type ListProvidersResult, type ListThreadsResult } from "@techgod/iris-client";\n\nconst client = new IrisClient({ baseUrl: "http://127.0.0.1:9876" });\nconst typedCall = (value: IrisClient): Promise<ListThreadsResult> =>\n  value.listThreads({ limit: 1 });\nvoid typedCall; const typedProviders = (value: IrisClient): Promise<ListProvidersResult> => value.listProviders(); void typedProviders;\nvoid client;\n`,
   );
 
   run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund"], consumer);
@@ -112,7 +112,12 @@ if (!baseUrl) {
   const client = new pkg.IrisClient({ baseUrl, token: process.env.IRIS_API_TOKEN });
   const threads = await client.listThreads({ limit: 1 });
   if (!Array.isArray(threads)) throw new Error("listThreads did not return an array");
-  console.log(JSON.stringify({ packageImport: "ok", healthStatus: health.status, threadCount: threads.length }));
+  const providers = await client.listProviders();
+  if (!Array.isArray(providers)) throw new Error("listProviders did not return an array");
+  if (providers.some((provider) => typeof provider.id !== "string")) {
+    throw new Error("listProviders returned an entry without a string id");
+  }
+  console.log(JSON.stringify({ packageImport: "ok", healthStatus: health.status, threadCount: threads.length, providerCount: providers.length, providerIds: providers.map((provider) => provider.id) }));
 }
 `;
   const probeOutput = run(

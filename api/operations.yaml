@@ -1,4 +1,279 @@
 # Iris API operation definition — single source of truth for generated surfaces.
+#
+# Declared response models (IRIS-103 Part 2). Every operation declares the
+# exact shape it returns through `output_schema`; the declarations are
+# projected into the contract document, the MCP output schemas and the
+# generated TypeScript client by Hydra. Models mirror the serde JSON of the
+# Rust types in `crates/iris-core/src/{model,audit,retained,forward_poll,provider}.rs`,
+# including fields that serialize as `null`.
+models:
+  MessageKind:
+    type: string
+    enum: [text, rich_text, image, audio, video, file, sticker, location, system, unknown]
+  Contact:
+    type: object
+    required: [id, source, source_id, display_name, avatar_url, metadata]
+    properties:
+      id:
+        type: string
+        format: uuid
+      source:
+        type: string
+      provider_instance:
+        type: string
+      source_id:
+        type: string
+      display_name:
+        type: [string, "null"]
+      avatar_url:
+        type: [string, "null"]
+      metadata: {}
+  Attachment:
+    type: object
+    required: [id, mime_type, url, filename, size]
+    properties:
+      id:
+        type: string
+        format: uuid
+      mime_type:
+        type: string
+      url:
+        type: string
+      filename:
+        type: [string, "null"]
+      size:
+        type: [integer, "null"]
+        minimum: 0
+  Message:
+    type: object
+    required: [id, thread_id, source, source_id, sender, kind, body, attachments, timestamp, is_outbound, metadata]
+    properties:
+      id:
+        type: string
+        format: uuid
+      thread_id:
+        type: string
+        format: uuid
+      source:
+        type: string
+      source_id:
+        type: string
+      sender:
+        $ref: "#/models/Contact"
+      kind:
+        $ref: "#/models/MessageKind"
+      body:
+        type: string
+      attachments:
+        type: array
+        items:
+          $ref: "#/models/Attachment"
+      timestamp:
+        type: string
+        format: date-time
+      is_outbound:
+        type: boolean
+      metadata: {}
+  Thread:
+    type: object
+    required: [id, source, source_id, title, participants, last_message_at, unread_count, metadata]
+    properties:
+      id:
+        type: string
+        format: uuid
+      source:
+        type: string
+      provider_instance:
+        type: string
+      source_id:
+        type: string
+      title:
+        type: [string, "null"]
+      participants:
+        type: array
+        items:
+          $ref: "#/models/Contact"
+      last_message_at:
+        type: string
+        format: date-time
+      unread_count:
+        type: [integer, "null"]
+        minimum: 0
+      metadata: {}
+  ProviderDescriptor:
+    type: object
+    required: [id, provider_type, name, capabilities]
+    properties:
+      id:
+        type: string
+      provider_type:
+        type: string
+      name:
+        type: string
+      capabilities:
+        type: array
+        items:
+          type: string
+  AuditAction:
+    type: string
+    enum: [normalize, send, fetch_attachment]
+  AuditEvent:
+    type: object
+    required: [action, provider, source_id, timestamp, metadata]
+    properties:
+      action:
+        $ref: "#/models/AuditAction"
+      provider:
+        type: string
+      source_id:
+        type: [string, "null"]
+      timestamp:
+        type: string
+        format: date-time
+      metadata: {}
+  AuditEntry:
+    type: object
+    required: [id, event, prev_hash, self_hash]
+    properties:
+      id:
+        type: string
+        format: uuid
+      event:
+        $ref: "#/models/AuditEvent"
+      prev_hash:
+        type: [string, "null"]
+      self_hash:
+        type: string
+  SnapshotMetadata:
+    type: object
+    required: [schema_version, commit_generation, captured_at]
+    properties:
+      schema_version:
+        type: string
+      commit_generation:
+        type: integer
+        minimum: 0
+      captured_at:
+        type: string
+        format: date-time
+  CoverageStatus:
+    type: string
+    enum: [complete, partial, not_acquired]
+  AttachmentContentStatus:
+    type: string
+    enum: [complete, reference_only, mixed, not_applicable]
+  CoverageSummary:
+    type: object
+    required: [status, as_of_generation, oldest_available_at, newest_available_at, attachment_content, reason]
+    properties:
+      status:
+        $ref: "#/models/CoverageStatus"
+      as_of_generation:
+        type: integer
+        minimum: 0
+      oldest_available_at:
+        type: [string, "null"]
+        format: date-time
+      newest_available_at:
+        type: [string, "null"]
+        format: date-time
+      attachment_content:
+        $ref: "#/models/AttachmentContentStatus"
+      reason:
+        type: [string, "null"]
+  RetainedMessagePage:
+    type: object
+    required: [items, next_cursor, snapshot, coverage]
+    properties:
+      items:
+        type: array
+        items:
+          $ref: "#/models/Message"
+      next_cursor:
+        type: [string, "null"]
+      snapshot:
+        $ref: "#/models/SnapshotMetadata"
+      coverage:
+        $ref: "#/models/CoverageSummary"
+  RetainedThreadPage:
+    type: object
+    required: [items, next_cursor, snapshot, coverage]
+    properties:
+      items:
+        type: array
+        items:
+          $ref: "#/models/Thread"
+      next_cursor:
+        type: [string, "null"]
+      snapshot:
+        $ref: "#/models/SnapshotMetadata"
+      coverage:
+        $ref: "#/models/CoverageSummary"
+  RetainedContactPage:
+    type: object
+    required: [items, next_cursor, snapshot, coverage]
+    properties:
+      items:
+        type: array
+        items:
+          $ref: "#/models/Contact"
+      next_cursor:
+        type: [string, "null"]
+      snapshot:
+        $ref: "#/models/SnapshotMetadata"
+      coverage:
+        $ref: "#/models/CoverageSummary"
+  ForwardPollMessagePage:
+    type: object
+    required: [items, next_since]
+    properties:
+      items:
+        type: array
+        items:
+          $ref: "#/models/Message"
+      next_since:
+        type: string
+  ForwardPollThreadPage:
+    type: object
+    required: [items, next_since]
+    properties:
+      items:
+        type: array
+        items:
+          $ref: "#/models/Thread"
+      next_since:
+        type: string
+  MessageList:
+    type: array
+    items:
+      $ref: "#/models/Message"
+  ThreadList:
+    type: array
+    items:
+      $ref: "#/models/Thread"
+  ContactList:
+    type: array
+    items:
+      $ref: "#/models/Contact"
+  ProviderDescriptorList:
+    type: array
+    items:
+      $ref: "#/models/ProviderDescriptor"
+  AuditEntryList:
+    type: array
+    items:
+      $ref: "#/models/AuditEntry"
+  IngestBatchOutcome:
+    type: object
+    required: [outcome]
+    properties:
+      outcome:
+        type: string
+        enum: [applied, already_applied, already_present]
+      committed_at:
+        type: string
+        format: date-time
+
 operations:
   - name: list_messages
     description: List normalized messages in a thread.
@@ -6,6 +281,7 @@ operations:
     path: /messages/{thread_id}
     read: true
     output_type: Vec<Message>
+    output_schema: MessageList
     parameters:
       - name: thread_id
         description: Thread ID to list messages from.
@@ -33,6 +309,7 @@ operations:
     path: /threads
     read: true
     output_type: Vec<Thread>
+    output_schema: ThreadList
     parameters:
       - name: limit
         description: Maximum number of threads to return.
@@ -70,6 +347,7 @@ operations:
     path: /contacts
     read: true
     output_type: Vec<Contact>
+    output_schema: ContactList
     parameters:
       - name: limit
         description: Maximum number of contacts to return.
@@ -81,12 +359,21 @@ operations:
         type: string
         required: false
         location: query
+  - name: list_providers
+    description: List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.
+    method: GET
+    path: /providers
+    read: true
+    output_type: Vec<ProviderDescriptor>
+    output_schema: ProviderDescriptorList
+    cli_command: providers
   - name: list_messages_v2
     description: List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
     method: GET
     path: /v2/messages/{thread_id}
     read: true
     output_type: RetainedPage<Message>
+    output_schema: RetainedMessagePage
     parameters:
       - name: thread_id
         description: Exact canonical retained thread ID.
@@ -109,6 +396,7 @@ operations:
     path: /v2/threads
     read: true
     output_type: RetainedPage<Thread>
+    output_schema: RetainedThreadPage
     parameters:
       - name: limit
         description: Maximum number of retained threads to return (1-200; default 50).
@@ -126,6 +414,7 @@ operations:
     path: /v2/contacts
     read: true
     output_type: RetainedPage<Contact>
+    output_schema: RetainedContactPage
     parameters:
       - name: limit
         description: Maximum number of retained contacts to return (1-200; default 50).
@@ -135,6 +424,69 @@ operations:
       - name: cursor
         description: Opaque durable cursor returned by the previous page; omit to open a new snapshot.
         type: string
+        required: false
+        location: query
+  - name: poll_messages
+    description: >-
+      Forward-poll normalized messages in one exact thread using opaque `since`
+      continuations. Hydrate with `list_messages` first if current history is
+      needed, then call without `since` to bootstrap: the response always has
+      `items: []` and a non-null `next_since` checkpoint at the snapshot's final
+      position. Persist `next_since` and replay it unchanged; a poll returns only
+      changes strictly after the saved position, an empty page returns the same
+      checkpoint, and cursors are opaque, deployment-bound and not portable.
+      Pages return at most `limit` items plus the next checkpoint.
+    method: GET
+    path: /poll/messages/{thread_id}
+    read: true
+    output_type: ForwardPollPage<Message>
+    output_schema: ForwardPollMessagePage
+    parameters:
+      - name: thread_id
+        description: Exact Iris thread ID to poll. Ownership resolves only from the authoritative owner index.
+        type: string
+        required: true
+        location: path
+      - name: since
+        description: Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.
+        type: string
+        required: false
+        location: query
+      - name: limit
+        description: Maximum number of changes to return (1-200; default 50).
+        type: u32
+        required: false
+        location: query
+  - name: poll_threads
+    description: >-
+      Forward-poll ordered thread-change observations for one exact configured
+      provider instance. Hydrate with `list_threads` first if current history is
+      needed, then call without `since` to bootstrap: the response always has
+      `items: []` and a non-null `next_since` checkpoint at the snapshot's final
+      position. Persist `next_since` and replay it unchanged; a poll returns only
+      changes strictly after the saved position, an empty page returns the same
+      checkpoint, the same thread may appear more than once in provider order,
+      and cursors are opaque, deployment-bound and not portable. There is no
+      aggregate multi-provider checkpoint.
+    method: GET
+    path: /poll/threads
+    read: true
+    output_type: ForwardPollPage<Thread>
+    output_schema: ForwardPollThreadPage
+    parameters:
+      - name: provider_instance
+        description: Exact configured provider instance id from `GET /providers`; thread polling permits no aggregate checkpoint.
+        type: string
+        required: true
+        location: query
+      - name: since
+        description: Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.
+        type: string
+        required: false
+        location: query
+      - name: limit
+        description: Maximum number of changes to return (1-200; default 50).
+        type: u32
         required: false
         location: query
   - name: send_message
@@ -152,6 +504,7 @@ operations:
     path: /messages/{thread_id}
     read: false
     output_type: Message
+    output_schema: Message
     parameters:
       - name: thread_id
         description: Thread ID to send the message to.
@@ -229,6 +582,7 @@ operations:
     path: /audit
     read: true
     output_type: Vec<AuditEntry>
+    output_schema: AuditEntryList
     parameters:
       - name: provider
         description: Include only events emitted by this provider.
@@ -266,6 +620,7 @@ operations:
     path: /ingest
     read: false
     output_type: json
+    output_schema: IngestBatchOutcome
     parameters:
       - name: batch
         description: Serialized normalized `IngestBatch`. The server computes its canonical hash; `batch_hash` is forbidden.
@@ -297,6 +652,7 @@ operations:
     path: /v1/events
     read: true
     output_type: SSE stream
+    output_schema: Message
     delivery: sse
     surfaces: [http, cli]
     cli_command: watch

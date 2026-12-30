@@ -8,9 +8,10 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, AuditLog, Contact, IngestBatch, IngestOutcome,
-    IngestStore, IrisError, Message, MessageProvider, OutboundMessage, RetainedError, RetainedPage,
-    SessionAdmission, Thread, ThreadFilter,
+    IngestStore, IrisError, Message, MessageProvider, OutboundMessage, PrincipalContext,
+    ProviderDescriptor, RetainedError, RetainedPage, SessionAdmission, Thread, ThreadFilter,
 };
+use iris_providers::forward_poll::ForwardPollService;
 use iris_providers::live::LiveQueryService;
 use iris_providers::retained::{RetainedQueryService, retained_error_json};
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,7 @@ pub struct McpServer {
     ingest_sources: BTreeSet<String>,
     ingest_secret_sources: BTreeSet<String>,
     session: Option<Arc<SessionAdmission>>,
+    forward_poll: Option<Arc<ForwardPollService>>,
 }
 
 impl McpServer {
@@ -55,6 +57,7 @@ impl McpServer {
             ingest_sources: BTreeSet::new(),
             ingest_secret_sources: BTreeSet::new(),
             session: None,
+            forward_poll: None,
         }
     }
 
@@ -73,15 +76,18 @@ impl McpServer {
     }
 
     /// Attach the launch-verified session admission gate.
-    ///
-    /// With a gate attached, every `tools/call` re-checks the active session
-    /// record and the deployment policy before dispatch; a withdrawn, replaced,
-    /// expired or revoked session returns a failed tool result and performs no
-    /// provider work. Without a gate the server keeps its existing behavior
-    /// exactly.
     #[must_use]
     pub fn with_session_admission(mut self, admission: Arc<SessionAdmission>) -> Self {
         self.session = Some(admission);
+        self
+    }
+
+    /// Attach the shared forward-poll service. Without it (or without a
+    /// launch-verified session) both poll tools fail closed with
+    /// `forward_cursor_auth_unavailable`.
+    #[must_use]
+    pub fn with_forward_poll(mut self, service: Arc<ForwardPollService>) -> Self {
+        self.forward_poll = Some(service);
         self
     }
 
@@ -120,13 +126,24 @@ impl McpServer {
     }
 
     async fn tools_call(&self, params: Value) -> anyhow::Result<Value> {
-        if let Some(admission) = self.session.as_ref()
-            && let Err(rejection) = admission.admit()
-        {
-            return Ok(tool_result(&json!({ "error": rejection.code() }), true));
-        }
         let request: ToolCallRequest = serde_json::from_value(params)?;
+        if let Some(admission) = self.session.as_ref() {
+            match admission.admit() {
+                Err(rejection) => {
+                    return Ok(tool_result(&json!({ "error": rejection.code() }), true));
+                }
+                Ok(context) => {
+                    // A launch-verified reader session holds exactly the five
+                    // read grants: any write, ingest, audit or administrative
+                    // tool is denied before dispatch.
+                    if context.authorize_name(&request.name).is_err() {
+                        return Ok(tool_error("insufficient_scope"));
+                    }
+                }
+            }
+        }
         let result = match request.name.as_str() {
+            "list_providers" => serde_json::to_value(self.list_providers())?,
             "list_threads" => serde_json::to_value(self.list_threads(&request.arguments).await?)?,
             "list_contacts" => serde_json::to_value(self.list_contacts(&request.arguments).await?)?,
             "list_messages" => serde_json::to_value(self.list_messages(&request.arguments).await?)?,
@@ -145,10 +162,33 @@ impl McpServer {
             "send_message" => serde_json::to_value(self.send_message(&request.arguments).await?)?,
             "audit_query" => serde_json::to_value(self.audit_query(&request.arguments).await?)?,
             "ingest_batch" => serde_json::to_value(self.ingest_batch(&request.arguments).await?)?,
+            "poll_messages" => {
+                let args: PollMessagesArgs = serde_json::from_value(request.arguments.clone())?;
+                match self.forward_poll_messages(&args).await {
+                    Ok(page) => json!(page),
+                    Err(code) => return Ok(tool_error(&code)),
+                }
+            }
+            "poll_threads" => {
+                let args: PollThreadsArgs = serde_json::from_value(request.arguments.clone())?;
+                match self.forward_poll_threads(&args).await {
+                    Ok(page) => json!(page),
+                    Err(code) => return Ok(tool_error(&code)),
+                }
+            }
             other => anyhow::bail!("unknown Iris MCP tool: {other}"),
         };
 
         Ok(tool_result(&result, false))
+    }
+
+    /// Every configured provider instance, in the same order the HTTP
+    /// `list_providers` operation and the CLI report.
+    fn list_providers(&self) -> Vec<ProviderDescriptor> {
+        self.providers
+            .iter()
+            .map(|provider| ProviderDescriptor::from_provider(provider.as_ref()))
+            .collect()
     }
 
     async fn list_threads(&self, arguments: &Value) -> anyhow::Result<Vec<Thread>> {
@@ -196,6 +236,50 @@ impl McpServer {
                 None,
             )
             .await?)
+    }
+
+    async fn forward_poll_messages(
+        &self,
+        args: &PollMessagesArgs,
+    ) -> std::result::Result<iris_core::ForwardPollPage<Message>, String> {
+        let context = self.admit_poll_principal()?;
+        let service = self
+            .forward_poll
+            .as_ref()
+            .ok_or_else(|| "forward_cursor_auth_unavailable".to_owned())?;
+        service
+            .poll_messages(&context, &args.thread_id, args.since.as_deref(), args.limit)
+            .await
+            .map_err(|error| error.code().to_owned())
+    }
+
+    async fn forward_poll_threads(
+        &self,
+        args: &PollThreadsArgs,
+    ) -> std::result::Result<iris_core::ForwardPollPage<Thread>, String> {
+        let context = self.admit_poll_principal()?;
+        let service = self
+            .forward_poll
+            .as_ref()
+            .ok_or_else(|| "forward_cursor_auth_unavailable".to_owned())?;
+        service
+            .poll_threads(
+                &context,
+                &args.provider_instance,
+                args.since.as_deref(),
+                args.limit,
+            )
+            .await
+            .map_err(|error| error.code().to_owned())
+    }
+
+    fn admit_poll_principal(&self) -> std::result::Result<PrincipalContext, String> {
+        let Some(admission) = self.session.as_ref() else {
+            return Err("forward_cursor_auth_unavailable".to_owned());
+        };
+        admission
+            .admit()
+            .map_err(|rejection| rejection.code().to_owned())
     }
 
     fn retained_service(&self) -> std::result::Result<RetainedQueryService, IrisError> {
@@ -384,6 +468,14 @@ fn tool_result(value: &Value, is_error: bool) -> Value {
     })
 }
 
+/// Failed tool result carrying the exact stable `{"error":"<code>"}` text.
+fn tool_error(code: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": format!("{{\"error\":\"{code}\"}}")}],
+        "isError": true,
+    })
+}
+
 fn success_response(id: &Value, result: &Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
@@ -429,6 +521,22 @@ struct ListMessagesArgs {
     limit: Option<u32>,
     before: Option<String>,
     provider_instance: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PollMessagesArgs {
+    thread_id: String,
+    since: Option<String>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PollThreadsArgs {
+    provider_instance: String,
+    since: Option<String>,
+    limit: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -740,6 +848,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tools_call_list_providers_returns_configured_instances_in_order() {
+        let providers: Vec<Arc<dyn MessageProvider>> = vec![
+            Arc::new(ScopedFakeProvider {
+                instance_id: "email.ops",
+                threads: Vec::new(),
+            }),
+            Arc::new(ScopedFakeProvider {
+                instance_id: "email.support",
+                threads: Vec::new(),
+            }),
+        ];
+        let server = McpServer::new(
+            providers,
+            Arc::new(iris_audit::LocalFsAuditLog::new("/tmp/iris-mcp-test-audit")),
+        );
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": "list_providers", "arguments": {}}
+            }))
+            .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        let providers: Vec<Value> = serde_json::from_str(text).expect("provider array");
+        assert_eq!(
+            providers
+                .iter()
+                .map(|provider| provider["id"].as_str().expect("id"))
+                .collect::<Vec<_>>(),
+            vec!["email.ops", "email.support"]
+        );
+        assert_eq!(
+            providers[0],
+            json!({
+                "id": "email.ops",
+                "provider_type": "email",
+                "name": "Email",
+                "capabilities": ["list_threads"]
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn tools_call_executes_against_mock_provider() {
         let response = server()
             .handle_jsonrpc(json!({
@@ -813,10 +968,13 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         let tools = lines[0]["result"]["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 12);
         assert!(tools.iter().any(|tool| tool["name"] == "list_messages_v2"));
         assert!(tools.iter().any(|tool| tool["name"] == "list_threads_v2"));
         assert!(tools.iter().any(|tool| tool["name"] == "list_contacts_v2"));
+        assert!(tools.iter().any(|tool| tool["name"] == "list_providers"));
+        assert!(tools.iter().any(|tool| tool["name"] == "poll_messages"));
+        assert!(tools.iter().any(|tool| tool["name"] == "poll_threads"));
         assert_eq!(lines[1]["result"]["isError"], false);
     }
 

@@ -222,6 +222,21 @@ fn channel_path(root: &Path, name: &str) -> PathBuf {
 
 fn write_channel_file(root: &Path, name: &str, bytes: &[u8]) -> Result<(), LaunchError> {
     let directory = verify_channel_directory(root)?;
+    write_channel_file_for_owner(root, name, bytes, directory.uid())
+}
+
+/// Create and fill one channel entry whose control is verified against
+/// `expected_uid` before any secret byte is written.
+///
+/// A failed owner/mode check, a failed write, a failed sync or a failed
+/// post-write re-check removes the entry before returning: a failed channel must
+/// never leave a credential file on disk.
+fn write_channel_file_for_owner(
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    expected_uid: u32,
+) -> Result<(), LaunchError> {
     let path = channel_path(root, name);
     let mut file = OpenOptions::new()
         .write(true)
@@ -229,13 +244,27 @@ fn write_channel_file(root: &Path, name: &str, bytes: &[u8]) -> Result<(), Launc
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    let metadata = file.metadata()?;
-    if metadata.uid() != directory.uid() || metadata.mode() & 0o077 != 0 {
-        return Err(LaunchError::InsecureChannel);
+    let result = (|| {
+        let metadata = file.metadata()?;
+        if metadata.uid() != expected_uid || metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+            return Err(LaunchError::InsecureChannel);
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        // Re-read the opened descriptor: the checks above trusted the metadata
+        // before the secret was written, and this confirms the entry did not
+        // change identity or exposure during the write.
+        let metadata = file.metadata()?;
+        if metadata.uid() != expected_uid || metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+            return Err(LaunchError::InsecureChannel);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(&path);
     }
-    Ok(())
+    result
 }
 
 /// Read one channel entry, verifying control before and after opening.
@@ -729,6 +758,31 @@ mod tests {
         .expect_err("stale session record blocks create_new");
         assert!(matches!(error, LaunchError::Io(_)));
         assert!(!channel_path(&root, CREDENTIAL_FILE_NAME).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_owner_check_leaves_no_channel_entry() {
+        let root = channel_dir("owner-check");
+        let directory = prepare_channel_directory(&root).expect("channel dir");
+        let error = write_channel_file_for_owner(
+            &root,
+            CREDENTIAL_FILE_NAME,
+            b"secret",
+            directory.uid().wrapping_add(1),
+        )
+        .expect_err("owner mismatch is rejected");
+        assert!(matches!(error, LaunchError::InsecureChannel));
+        assert!(
+            !channel_path(&root, CREDENTIAL_FILE_NAME).exists(),
+            "a failed verification must remove the credential entry"
+        );
+        // The cleanup leaves the channel usable for a correctly owned write.
+        write_channel_file(&root, CREDENTIAL_FILE_NAME, b"secret").expect("write succeeds");
+        assert_eq!(
+            fs::read(channel_path(&root, CREDENTIAL_FILE_NAME)).expect("read"),
+            b"secret"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::outbound::OutboundMessage;
 use crate::{Contact, Message, MessageStream, RealtimeStatus, Result, Thread};
@@ -21,10 +22,31 @@ pub enum ProviderCapability {
     ListContacts,
     /// Supports real-time message reception (webhooks, polling, streaming).
     ReceiveRealtime,
+    /// Supports ordered forward polling with an opaque continuation.
+    ForwardPolling,
     /// Supports marking messages as read.
     MarkRead,
     /// Supports deletion of messages.
     DeleteMessages,
+}
+
+impl ProviderCapability {
+    /// The stable lowercase token exposed by the generated `list_providers`
+    /// operation and its CLI, HTTP, MCP and TypeScript projections.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ListMessages => "list_messages",
+            Self::SendMessages => "send_messages",
+            Self::SendAttachments => "send_attachments",
+            Self::ListThreads => "list_threads",
+            Self::ListContacts => "list_contacts",
+            Self::ReceiveRealtime => "receive_realtime",
+            Self::ForwardPolling => "forward_polling",
+            Self::MarkRead => "mark_read",
+            Self::DeleteMessages => "delete_messages",
+        }
+    }
 }
 
 /// Static metadata about a provider.
@@ -43,6 +65,42 @@ impl ProviderMetadata {
     pub fn has_realtime(&self) -> bool {
         self.capabilities
             .contains(&ProviderCapability::ReceiveRealtime)
+    }
+}
+
+/// One configured provider instance as reported by the generated
+/// `list_providers` operation.
+///
+/// The shape carries only discovery data: the configured instance id, its
+/// static provider type, its display name and its capability tokens. It never
+/// carries credentials, usernames, addresses or hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDescriptor {
+    /// Configured provider instance id (for example `email.ops-codefold`).
+    pub id: String,
+    /// Static provider type (for example `email`).
+    pub provider_type: String,
+    /// Human-readable provider name.
+    pub name: String,
+    /// Capability tokens supported by this instance, in declaration order.
+    pub capabilities: Vec<String>,
+}
+
+impl ProviderDescriptor {
+    /// Describe one configured provider instance from its live metadata.
+    #[must_use]
+    pub fn from_provider(provider: &dyn MessageProvider) -> Self {
+        let metadata = provider.metadata();
+        Self {
+            id: provider.id().to_owned(),
+            provider_type: metadata.id.to_owned(),
+            name: metadata.name.to_owned(),
+            capabilities: metadata
+                .capabilities
+                .iter()
+                .map(|capability| capability.as_str().to_owned())
+                .collect(),
+        }
     }
 }
 
@@ -207,6 +265,33 @@ pub trait MessageProvider: Send + Sync {
     /// This must not perform I/O or initialize polling infrastructure.
     fn realtime_status(&self) -> RealtimeStatus {
         RealtimeStatus::inactive()
+    }
+
+    /// The optional ordered forward-poll capability.
+    ///
+    /// Providers that cannot guarantee an immutable, totally ordered source
+    /// position keep the default `None` and reject polling with
+    /// `forward_poll_unsupported` before any page read.
+    fn forward_polling(&self) -> Option<&dyn crate::forward_poll::ForwardPolling> {
+        None
+    }
+
+    /// Exhaustive thread snapshot for trusted owner-index acquisition.
+    ///
+    /// This is a server acquisition, not a display listing: it must observe
+    /// every thread on the configured instance and must not apply the
+    /// `list_threads` display or message-window caps. A bounded listing is
+    /// never a coverage certificate, so providers that cannot attest
+    /// completeness keep the default error and owner acquisition fails
+    /// closed with `owner_index_incomplete` instead of publishing a false
+    /// certificate.
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        Err(crate::IrisError::OwnerIndex(
+            crate::OwnerIndexError::Incomplete(format!(
+                "provider '{}' cannot attest exhaustive owner acquisition",
+                self.id()
+            )),
+        ))
     }
 
     /// Shut down realtime infrastructure owned by this provider.
