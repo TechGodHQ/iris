@@ -32,7 +32,7 @@ use iris_core::model::Attachment;
 use iris_core::outbound::enforce_capability;
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
-    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread,
+    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread, ThreadFilter,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -478,15 +478,19 @@ impl MessageProvider for InstagramProvider {
         &METADATA
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
         let limit = effective_limit(limit);
         let account = self.resolve_account_id().await?;
+        // Filters run over the whole conversation page before the output
+        // limit truncates it; an unfiltered call keeps the historical page.
+        let fetch_limit = if filter.is_empty() { limit } else { MAX_LIMIT };
         let mut threads: Vec<Thread> = self
-            .conversations(limit)
+            .conversations(fetch_limit)
             .await?
             .iter()
             .map(|conversation| Self::thread_from_conversation(conversation, account))
             .collect::<Result<_>>()?;
+        threads.retain(|thread| instagram_thread_matches(thread, filter));
         threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
         threads.truncate(limit as usize);
         self.record(
@@ -902,6 +906,40 @@ fn normalized_content(message: &GraphMessage) -> (MessageKind, Vec<Attachment>, 
     (kind, attachments, attachment_types)
 }
 
+/// Whether a conversation thread matches the sender, recipient and text
+/// filters.
+///
+/// The conversation listing exposes the participants (the conversation's
+/// senders and recipients) and the derived title, but not per-message bodies,
+/// so `from` and `to` match against the participant set and `query` matches
+/// the title or any participant. All fields combine with AND and are
+/// case-insensitive substring matches.
+fn instagram_thread_matches(thread: &Thread, filter: &ThreadFilter) -> bool {
+    let participant_matches = |needle: &str| {
+        thread
+            .participants
+            .iter()
+            .any(|contact| ThreadFilter::contact_matches(contact, needle))
+    };
+    if let Some(from) = filter.from.as_deref()
+        && !participant_matches(from)
+    {
+        return false;
+    }
+    if let Some(to) = filter.to.as_deref()
+        && !participant_matches(to)
+    {
+        return false;
+    }
+    filter.query.as_deref().is_none_or(|query| {
+        thread
+            .title
+            .as_deref()
+            .is_some_and(|title| ThreadFilter::matches_text(title, query))
+            || participant_matches(query)
+    })
+}
+
 /// Human-readable thread title from participants, excluding the configured account.
 fn thread_title(participants: &[Contact], account: &str) -> Option<String> {
     let mut names: Vec<&str> = participants
@@ -1040,7 +1078,7 @@ mod tests {
             .await;
 
         let threads = provider(&server)
-            .list_threads(None)
+            .list_threads(None, &ThreadFilter::default())
             .await
             .expect("threads list");
 
@@ -1055,6 +1093,205 @@ mod tests {
             threads[0].last_message_at.to_rfc3339(),
             "2026-12-15T10:00:00+00:00"
         );
+    }
+
+    #[tokio::test]
+    async fn filters_conversations_by_sender_recipient_and_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
+            .and(query_param("fields", CONVERSATION_FIELDS))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": "t_alice",
+                        "updated_time": "2026-12-15T10:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-alice", "username": "alice"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    },
+                    {
+                        "id": "t_bob",
+                        "updated_time": "2026-12-15T09:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-bob", "username": "bob"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    },
+                    {
+                        "id": "t_carol",
+                        "updated_time": "2026-12-15T08:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-carol", "name": "Carol Jones"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    }
+                ]
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let source_ids = |threads: Vec<Thread>| {
+            threads
+                .into_iter()
+                .map(|thread| thread.source_id)
+                .collect::<Vec<_>>()
+        };
+
+        let from_alice = ThreadFilter {
+            from: Some("alice".to_owned()),
+            ..ThreadFilter::default()
+        };
+        assert_eq!(
+            source_ids(
+                provider(&server)
+                    .list_threads(None, &from_alice)
+                    .await
+                    .expect("from filter")
+            ),
+            vec!["t_alice"]
+        );
+
+        let to_bob = ThreadFilter {
+            to: Some("bob".to_owned()),
+            ..ThreadFilter::default()
+        };
+        assert_eq!(
+            source_ids(
+                provider(&server)
+                    .list_threads(None, &to_bob)
+                    .await
+                    .expect("to filter")
+            ),
+            vec!["t_bob"]
+        );
+
+        let query = ThreadFilter {
+            query: Some("carol jones".to_owned()),
+            ..ThreadFilter::default()
+        };
+        assert_eq!(
+            source_ids(
+                provider(&server)
+                    .list_threads(None, &query)
+                    .await
+                    .expect("query filter")
+            ),
+            vec!["t_carol"]
+        );
+    }
+
+    #[tokio::test]
+    async fn combines_thread_filters_with_and() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
+            .and(query_param("fields", CONVERSATION_FIELDS))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": "t_alice",
+                        "updated_time": "2026-12-15T10:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-alice", "username": "alice"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    },
+                    {
+                        "id": "t_bob",
+                        "updated_time": "2026-12-15T09:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-bob", "username": "bob"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    }
+                ]
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let from_alice_to_brand = ThreadFilter {
+            from: Some("alice".to_owned()),
+            to: Some("mybrand".to_owned()),
+            query: None,
+        };
+        let threads = provider(&server)
+            .list_threads(None, &from_alice_to_brand)
+            .await
+            .expect("combined filter");
+        assert_eq!(
+            threads
+                .into_iter()
+                .map(|thread| thread.source_id)
+                .collect::<Vec<_>>(),
+            vec!["t_alice"]
+        );
+
+        let from_alice_to_bob = ThreadFilter {
+            from: Some("alice".to_owned()),
+            to: Some("bob".to_owned()),
+            query: None,
+        };
+        let threads = provider(&server)
+            .list_threads(None, &from_alice_to_bob)
+            .await
+            .expect("non-matching combined filter");
+        assert_eq!(threads, Vec::<Thread>::new());
+    }
+
+    #[tokio::test]
+    async fn filters_conversations_before_applying_the_thread_limit() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/v23.0/{ACCOUNT}/conversations")))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
+            .and(query_param("fields", CONVERSATION_FIELDS))
+            .and(query_param("limit", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": "t_alice",
+                        "updated_time": "2026-12-15T10:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-alice", "username": "alice"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    },
+                    {
+                        "id": "t_bob",
+                        "updated_time": "2026-12-15T09:00:00+0000",
+                        "participants": {"data": [
+                            {"id": "igsid-bob", "username": "bob"},
+                            {"id": ACCOUNT, "username": "mybrand"}
+                        ]}
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let from_bob = ThreadFilter {
+            from: Some("bob".to_owned()),
+            ..ThreadFilter::default()
+        };
+        let threads = provider(&server)
+            .list_threads(Some(1), &from_bob)
+            .await
+            .expect("filtered list");
+
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "t_bob");
     }
 
     #[tokio::test]
@@ -1359,7 +1596,7 @@ mod tests {
             .await;
 
         let error = provider(&server)
-            .list_threads(None)
+            .list_threads(None, &ThreadFilter::default())
             .await
             .expect_err("graph error surfaces");
         assert!(matches!(
