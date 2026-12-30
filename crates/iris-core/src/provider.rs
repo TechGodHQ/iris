@@ -48,6 +48,86 @@ impl ProviderMetadata {
     }
 }
 
+/// Optional case-insensitive substring filters for thread listings.
+///
+/// All three fields are combined with AND. A provider that knows which message
+/// a thread's sender and recipient belong to must require a single message to
+/// satisfy both `from` and `to`; `query` matches the thread title/subject or
+/// any participant. A source with no recipient data never matches `to`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadFilter {
+    /// Match the name or address of a message's sender.
+    pub from: Option<String>,
+    /// Match the name or address of a message's recipient.
+    pub to: Option<String>,
+    /// Match the thread title/subject or any participant's name or address.
+    pub query: Option<String>,
+}
+
+impl ThreadFilter {
+    /// Whether no filter is active.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none() && self.query.is_none()
+    }
+
+    /// Case-insensitive substring match.
+    #[must_use]
+    pub fn matches_text(value: &str, needle: &str) -> bool {
+        value.to_lowercase().contains(&needle.to_lowercase())
+    }
+
+    /// Whether a contact's display name, source id or known address metadata
+    /// matches `needle`.
+    #[must_use]
+    pub fn contact_matches(contact: &crate::Contact, needle: &str) -> bool {
+        contact
+            .display_name
+            .as_deref()
+            .is_some_and(|name| Self::matches_text(name, needle))
+            || Self::matches_text(&contact.source_id, needle)
+            || ["email", "address", "phone", "username"].iter().any(|key| {
+                contact
+                    .metadata
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| Self::matches_text(value, needle))
+            })
+    }
+
+    /// Generic fallback for providers that do not expose sender/recipient
+    /// roles. `from` and `query` inspect the thread participants; `to` never
+    /// matches because this fallback has no recipient information.
+    #[must_use]
+    pub fn matches_thread(&self, thread: &crate::Thread) -> bool {
+        if self.to.is_some() {
+            return false;
+        }
+        if let Some(from) = &self.from
+            && !thread
+                .participants
+                .iter()
+                .any(|contact| Self::contact_matches(contact, from))
+        {
+            return false;
+        }
+        if let Some(query) = &self.query {
+            let title_matches = thread
+                .title
+                .as_deref()
+                .is_some_and(|title| Self::matches_text(title, query));
+            let participant_matches = thread
+                .participants
+                .iter()
+                .any(|contact| Self::contact_matches(contact, query));
+            if !title_matches && !participant_matches {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// The core trait every messaging source must implement.
 ///
 /// Providers normalize their source-specific data into Iris's unified model.
@@ -69,8 +149,11 @@ pub trait MessageProvider: Send + Sync {
     /// List threads (conversations) from this provider.
     ///
     /// Returns threads ordered by `last_message_at` descending.
-    /// `limit` caps the result count; providers may return fewer.
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>>;
+    /// `limit` caps the returned thread count; `None` means every thread in
+    /// the provider's read window. Filtering happens before the limit, and a
+    /// provider that can identify message sender and recipient roles requires
+    /// one single message to satisfy both `from` and `to`.
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>>;
 
     /// List messages in a thread, optionally paginated by time cursor.
     ///
@@ -194,7 +277,11 @@ mod tests {
             &METADATA
         }
 
-        async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+        async fn list_threads(
+            &self,
+            _limit: Option<u32>,
+            _filter: &ThreadFilter,
+        ) -> Result<Vec<Thread>> {
             Ok(Vec::new())
         }
 

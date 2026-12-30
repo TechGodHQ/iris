@@ -53,7 +53,14 @@ const PROTOCOL_VERSION: &str = "2026-07-28";
 
 fn expected_inputs(operation: &str) -> BTreeSet<String> {
     let inputs: &[&str] = match operation {
-        "list_threads" => &["limit", "cursor", "provider_instance"],
+        "list_threads" => &[
+            "limit",
+            "cursor",
+            "provider_instance",
+            "from",
+            "to",
+            "query",
+        ],
         "list_contacts" => &["limit", "cursor"],
         "list_messages" => &["thread_id", "limit", "before", "provider_instance"],
         other => panic!("unexpected operation {other}"),
@@ -268,7 +275,7 @@ fn mcp_items(response: &Value) -> Result<Vec<Value>, String> {
 }
 
 #[async_trait]
-trait ListSurface {
+trait ListSurface: Send + Sync {
     fn name(&self) -> &'static str;
 
     async fn threads(
@@ -276,6 +283,19 @@ trait ListSurface {
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        self.threads_filtered(limit, cursor, provider_instance, None, None, None)
+            .await
+    }
+
+    async fn threads_filtered(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<&str>,
+        provider_instance: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
     ) -> Result<Vec<Value>, String>;
 
     async fn contacts(
@@ -303,23 +323,31 @@ impl ListSurface for HttpSurface<'_> {
         "http"
     }
 
-    async fn threads(
+    async fn threads_filtered(
         &self,
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
     ) -> Result<Vec<Value>, String> {
-        let mut query = Vec::new();
+        let mut query_params = Vec::new();
         if let Some(limit) = limit {
-            query.push(("limit".to_owned(), limit.to_string()));
+            query_params.push(("limit".to_owned(), limit.to_string()));
         }
         if let Some(cursor) = cursor {
-            query.push(("cursor".to_owned(), cursor.to_owned()));
+            query_params.push(("cursor".to_owned(), cursor.to_owned()));
         }
         if let Some(provider_instance) = provider_instance {
-            query.push(("provider_instance".to_owned(), provider_instance.to_owned()));
+            query_params.push(("provider_instance".to_owned(), provider_instance.to_owned()));
         }
-        self.fixture.http_items("/threads", &query).await
+        for (name, value) in [("from", from), ("to", to), ("query", query)] {
+            if let Some(value) = value {
+                query_params.push((name.to_owned(), value.to_owned()));
+            }
+        }
+        self.fixture.http_items("/threads", &query_params).await
     }
 
     async fn contacts(
@@ -370,11 +398,14 @@ impl ListSurface for McpHttpSurface<'_> {
         "/mcp"
     }
 
-    async fn threads(
+    async fn threads_filtered(
         &self,
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut arguments = serde_json::Map::new();
         if let Some(limit) = limit {
@@ -385,6 +416,11 @@ impl ListSurface for McpHttpSurface<'_> {
         }
         if let Some(provider_instance) = provider_instance {
             arguments.insert("provider_instance".to_owned(), json!(provider_instance));
+        }
+        for (name, value) in [("from", from), ("to", to), ("query", query)] {
+            if let Some(value) = value {
+                arguments.insert(name.to_owned(), json!(value));
+            }
         }
         self.fixture
             .mcp_http_items("list_threads", Value::Object(arguments))
@@ -442,11 +478,14 @@ impl ListSurface for StdioMcpSurface<'_> {
         "stdio-mcp"
     }
 
-    async fn threads(
+    async fn threads_filtered(
         &self,
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut arguments = serde_json::Map::new();
         if let Some(limit) = limit {
@@ -457,6 +496,11 @@ impl ListSurface for StdioMcpSurface<'_> {
         }
         if let Some(provider_instance) = provider_instance {
             arguments.insert("provider_instance".to_owned(), json!(provider_instance));
+        }
+        for (name, value) in [("from", from), ("to", to), ("query", query)] {
+            if let Some(value) = value {
+                arguments.insert(name.to_owned(), json!(value));
+            }
         }
         self.fixture
             .stdio_items("list_threads", Value::Object(arguments))
@@ -514,11 +558,14 @@ impl ListSurface for CliSurface<'_> {
         "cli"
     }
 
-    async fn threads(
+    async fn threads_filtered(
         &self,
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
     ) -> Result<Vec<Value>, String> {
         let mut args = vec!["list-threads".to_owned()];
         if let Some(limit) = limit {
@@ -532,6 +579,12 @@ impl ListSurface for CliSurface<'_> {
         if let Some(provider_instance) = provider_instance {
             args.push("--provider-instance".to_owned());
             args.push(provider_instance.to_owned());
+        }
+        for (name, value) in [("--from", from), ("--to", to), ("--query", query)] {
+            if let Some(value) = value {
+                args.push(name.to_owned());
+                args.push(value.to_owned());
+            }
         }
         self.fixture.cli_items(&args)
     }
@@ -690,6 +743,45 @@ async fn declared_list_threads_inputs_have_cases_on_every_surface() {
             .collect();
         assert_eq!(scoped, expected, "{name}: provider_instance");
         assert!(scoped.len() < full.len());
+
+        let from_filtered = surface
+            .threads_filtered(None, None, None, Some("Contact 0"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(from_filtered.len(), 9, "{name}: from filter");
+        assert!(
+            from_filtered
+                .iter()
+                .all(|thread| thread["participants"]
+                    .as_array()
+                    .is_some_and(|participants| participants.iter().any(|participant| {
+                        participant["display_name"]
+                            .as_str()
+                            .is_some_and(|name| name.to_lowercase().contains("contact 0"))
+                    }))),
+            "{name}: from filter must only return matching threads"
+        );
+
+        let query_filtered = surface
+            .threads_filtered(None, None, None, None, None, Some("THREAD 0"))
+            .await
+            .unwrap();
+        assert_eq!(query_filtered.len(), 3, "{name}: query filter");
+        assert!(
+            query_filtered.iter().all(|thread| thread["title"]
+                .as_str()
+                .is_some_and(|title| title.to_lowercase().contains("thread 0"))),
+            "{name}: query filter must be case-insensitive over titles"
+        );
+
+        let to_filtered = surface
+            .threads_filtered(None, None, None, None, Some("Contact 0"), None)
+            .await
+            .unwrap();
+        assert!(
+            to_filtered.is_empty(),
+            "{name}: a provider without recipient data must not match to"
+        );
 
         let missing = surface
             .threads(

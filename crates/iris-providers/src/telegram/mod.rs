@@ -19,7 +19,7 @@ use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, MessageStream, OutboundMessage, ProviderCapability,
-    ProviderMetadata, Result, Thread,
+    ProviderMetadata, Result, Thread, ThreadFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -429,30 +429,6 @@ impl TelegramProvider {
         }
         Ok(())
     }
-
-    /// Every thread this instance exposes, without display caps.
-    fn all_threads(&self) -> Result<Vec<Thread>> {
-        let mut by_chat = BTreeMap::<i64, Thread>::new();
-        for thread in self.realtime_hub()?.snapshot_threads(self.clone()) {
-            let chat_id = thread.source_id.parse::<i64>().map_err(|_| {
-                IrisError::Serialization("retained Telegram thread has invalid chat id".into())
-            })?;
-            by_chat
-                .entry(chat_id)
-                .and_modify(|existing| {
-                    if thread.last_message_at > existing.last_message_at {
-                        existing.last_message_at = thread.last_message_at;
-                    }
-                    existing.participants.extend(thread.participants.clone());
-                    dedupe_contacts(&mut existing.participants);
-                })
-                .or_insert(thread);
-        }
-
-        let mut threads: Vec<_> = by_chat.into_values().collect();
-        threads.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
-        Ok(threads)
-    }
 }
 
 #[async_trait]
@@ -465,9 +441,37 @@ impl MessageProvider for TelegramProvider {
         self.existing_realtime_status()
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
-        let mut threads = self.all_threads()?;
-        threads.truncate(limit.unwrap_or(50) as usize);
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
+        let mut by_chat = BTreeMap::<i64, (Thread, Vec<Message>)>::new();
+        for event in self.realtime_hub()?.snapshot_events(self.clone()) {
+            let chat_id = event.thread.source_id.parse::<i64>().map_err(|_| {
+                IrisError::Serialization("retained Telegram thread has invalid chat id".into())
+            })?;
+            match by_chat.entry(chat_id) {
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (existing, messages) = entry.get_mut();
+                    if event.thread.last_message_at > existing.last_message_at {
+                        existing.last_message_at = event.thread.last_message_at;
+                    }
+                    existing.participants.extend(event.thread.participants);
+                    dedupe_contacts(&mut existing.participants);
+                    messages.push(event.message);
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((event.thread, vec![event.message]));
+                }
+            }
+        }
+
+        let mut threads: Vec<_> = by_chat
+            .into_values()
+            .filter(|(thread, messages)| telegram_thread_matches(thread, messages, filter))
+            .map(|(thread, _)| thread)
+            .collect();
+        threads.sort_by_key(|t| std::cmp::Reverse(t.last_message_at));
+        if let Some(limit) = limit {
+            threads.truncate(limit as usize);
+        }
         self.record(
             AuditAction::Normalize,
             None,
@@ -1030,6 +1034,50 @@ fn dedupe_contacts(contacts: &mut Vec<Contact>) {
             std::collections::hash_map::Entry::Occupied(_) => false,
         }
     });
+}
+
+/// The chat itself, used as the recipient facet for `to` filtering.
+fn telegram_chat_contact(thread: &Thread) -> Contact {
+    Contact {
+        id: contact_uuid(format!("chat:{}", thread.source_id).as_bytes()),
+        source: PROVIDER_ID.into(),
+        provider_instance: thread.provider_instance.clone(),
+        source_id: thread.source_id.clone(),
+        display_name: thread.title.clone(),
+        avatar_url: None,
+        metadata: json!({
+            "username": thread.metadata.get("username").and_then(Value::as_str),
+        }),
+    }
+}
+
+fn telegram_thread_matches(thread: &Thread, messages: &[Message], filter: &ThreadFilter) -> bool {
+    let chat = telegram_chat_contact(thread);
+    let sender_and_recipient_match = messages.iter().any(|message| {
+        let from_matches = filter
+            .from
+            .as_deref()
+            .is_none_or(|needle| ThreadFilter::contact_matches(&message.sender, needle));
+        let to_matches = filter
+            .to
+            .as_deref()
+            .is_none_or(|needle| ThreadFilter::contact_matches(&chat, needle));
+        from_matches && to_matches
+    });
+    if !sender_and_recipient_match {
+        return false;
+    }
+    filter.query.as_deref().is_none_or(|query| {
+        thread
+            .title
+            .as_deref()
+            .is_some_and(|title| ThreadFilter::matches_text(title, query))
+            || ThreadFilter::contact_matches(&chat, query)
+            || thread
+                .participants
+                .iter()
+                .any(|contact| ThreadFilter::contact_matches(contact, query))
+    })
 }
 
 fn thread_uuid(chat_id: i64) -> Uuid {
@@ -2228,5 +2276,81 @@ mod tests {
             }
             other => panic!("expected owner_index_incomplete, got: {other}"),
         }
+    }
+    fn filter_contact(source_id: &str, name: &str) -> Contact {
+        Contact {
+            id: contact_uuid(source_id.as_bytes()),
+            source: PROVIDER_ID.into(),
+            provider_instance: None,
+            source_id: source_id.to_owned(),
+            display_name: Some(name.to_owned()),
+            avatar_url: None,
+            metadata: Value::Null,
+        }
+    }
+
+    #[test]
+    fn telegram_filters_use_sender_and_chat_for_to() {
+        let thread = Thread {
+            id: thread_uuid(42),
+            source: PROVIDER_ID.into(),
+            provider_instance: None,
+            source_id: "42".into(),
+            title: Some("Team Chat".into()),
+            participants: vec![filter_contact("alice", "Alice")],
+            last_message_at: Utc.with_ymd_and_hms(2026, 7, 16, 12, 0, 0).unwrap(),
+            unread_count: None,
+            metadata: json!({ "chat_type": "group", "username": "teamchat" }),
+        };
+        let message = Message {
+            id: Uuid::new_v4(),
+            thread_id: thread.id,
+            source: PROVIDER_ID.into(),
+            source_id: "1".into(),
+            sender: filter_contact("alice", "Alice"),
+            kind: MessageKind::Text,
+            body: "hello".into(),
+            attachments: Vec::new(),
+            timestamp: thread.last_message_at,
+            is_outbound: false,
+            metadata: Value::Null,
+        };
+
+        let from_alice = ThreadFilter {
+            from: Some("alice".into()),
+            ..Default::default()
+        };
+        assert!(telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &from_alice
+        ));
+        let to_chat = ThreadFilter {
+            to: Some("team chat".into()),
+            ..Default::default()
+        };
+        assert!(telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &to_chat
+        ));
+        let query = ThreadFilter {
+            query: Some("TEAMCHAT".into()),
+            ..Default::default()
+        };
+        assert!(telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &query
+        ));
+        let from_bob = ThreadFilter {
+            from: Some("bob".into()),
+            ..Default::default()
+        };
+        assert!(!telegram_thread_matches(
+            &thread,
+            std::slice::from_ref(&message),
+            &from_bob
+        ));
     }
 }

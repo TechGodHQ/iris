@@ -83,7 +83,7 @@ pub struct GeneratedInputNames {
 /// Every generated HTTP operation and the inputs it declares.
 pub const GENERATED_INPUT_NAMES: &[GeneratedInputNames] = &[
     GeneratedInputNames { name: "list_messages", path: &["thread_id"], query: &["limit", "before", "provider_instance"], body: &[] },
-    GeneratedInputNames { name: "list_threads", path: &[], query: &["limit", "cursor", "provider_instance"], body: &[] },
+    GeneratedInputNames { name: "list_threads", path: &[], query: &["limit", "cursor", "provider_instance", "from", "to", "query"], body: &[] },
     GeneratedInputNames { name: "list_contacts", path: &[], query: &["limit", "cursor"], body: &[] },
     GeneratedInputNames { name: "list_messages_v2", path: &["thread_id"], query: &["limit", "cursor"], body: &[] },
     GeneratedInputNames { name: "list_threads_v2", path: &[], query: &["limit", "cursor"], body: &[] },

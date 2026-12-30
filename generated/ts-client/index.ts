@@ -66,6 +66,9 @@ export interface ListThreadsParams {
   limit?: number;
   cursor?: string;
   provider_instance?: string;
+  from?: string;
+  to?: string;
+  query?: string;
 }
 
 /** Result type declared as `Vec<Thread>`. */
@@ -202,6 +205,15 @@ export class IrisClient {
     }
     if (params.provider_instance !== undefined) {
       url.searchParams.set("provider_instance", String(params.provider_instance));
+    }
+    if (params.from !== undefined) {
+      url.searchParams.set("from", String(params.from));
+    }
+    if (params.to !== undefined) {
+      url.searchParams.set("to", String(params.to));
+    }
+    if (params.query !== undefined) {
+      url.searchParams.set("query", String(params.query));
     }
     return this.request(url, {
       method: "GET",

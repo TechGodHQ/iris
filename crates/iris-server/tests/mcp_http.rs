@@ -299,7 +299,11 @@ impl MessageProvider for ScopedProvider {
         self.instance_id
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<iris_core::Thread>> {
+    async fn list_threads(
+        &self,
+        limit: Option<u32>,
+        _filter: &iris_core::ThreadFilter,
+    ) -> iris_core::Result<Vec<iris_core::Thread>> {
         let mut threads = self.threads.clone();
         for thread in &mut threads {
             thread.provider_instance = Some(self.instance_id.to_owned());

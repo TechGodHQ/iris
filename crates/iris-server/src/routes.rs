@@ -19,6 +19,7 @@ use axum::{
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
     MessageProvider, OutboundMessage, ProviderCapability, ReaderOperation, RetainedError, Thread,
+    ThreadFilter,
 };
 use iris_providers::{
     ForwardPollError, LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache,
@@ -48,6 +49,9 @@ pub struct ListQuery {
     pub before: Option<chrono::DateTime<chrono::Utc>>,
     pub cursor: Option<String>,
     pub provider_instance: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -708,6 +712,11 @@ async fn list_threads(
             q.limit,
             q.cursor.as_deref(),
             q.provider_instance.as_deref(),
+            &ThreadFilter {
+                from: q.from,
+                to: q.to,
+                query: q.query,
+            },
             Some(state),
         )
         .await
@@ -1237,11 +1246,17 @@ fn parse_list_query(
         .transpose()?;
     let cursor = input.query.get("cursor").cloned();
     let provider_instance = input.query.get("provider_instance").cloned();
+    let from = input.query.get("from").cloned();
+    let to = input.query.get("to").cloned();
+    let query = input.query.get("query").cloned();
     Ok(ListQuery {
         limit,
         before,
         cursor,
         provider_instance,
+        from,
+        to,
+        query,
     })
 }
 
@@ -1541,7 +1556,11 @@ mod tests {
             self.realtime_status.clone()
         }
 
-        async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+        async fn list_threads(
+            &self,
+            limit: Option<u32>,
+            filter: &ThreadFilter,
+        ) -> iris_core::Result<Vec<Thread>> {
             self.list_threads_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.wait_for_peers().await;
@@ -1551,6 +1570,7 @@ mod tests {
             }
             let mut threads = self.threads.clone();
             threads.extend(self.late_threads.lock().expect("late threads lock").clone());
+            threads.retain(|thread| filter.matches_thread(thread));
             for thread in &mut threads {
                 thread.provider_instance = Some(self.instance_id.clone());
                 for participant in &mut thread.participants {
@@ -2383,6 +2403,50 @@ mod tests {
         assert_eq!(
             threads.iter().map(|thread| thread.id).collect::<Vec<_>>(),
             vec![newest, middle]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_threads_applies_from_and_query_filters() {
+        let email = Uuid::new_v4();
+        let sms = Uuid::new_v4();
+        let mut email_thread = thread(email, "email", 16);
+        email_thread.title = Some("Invoice alpha".into());
+        email_thread.participants = vec![contact("email", "alice@example.com", "Alice")];
+        let mut sms_thread = thread(sms, "sms", 15);
+        sms_thread.title = Some("Weekend plans".into());
+        sms_thread.participants = vec![contact("sms", "+15550100", "Bob")];
+        let state = state(vec![
+            FakeProvider::new("email", "Email").with_threads(vec![email_thread]),
+            FakeProvider::new("sms", "SMS").with_threads(vec![sms_thread]),
+        ]);
+
+        let Json(all) = list_threads(&state, input(&[])).await.unwrap();
+        assert_eq!(
+            all.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![email, sms]
+        );
+
+        let Json(queried) = list_threads(&state, input(&[("query", "INVOICE")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            queried.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![email]
+        );
+
+        let Json(from_bob) = list_threads(&state, input(&[("from", "bob")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            from_bob.iter().map(|thread| thread.id).collect::<Vec<_>>(),
+            vec![sms]
+        );
+
+        let Json(to_bob) = list_threads(&state, input(&[("to", "bob")])).await.unwrap();
+        assert!(
+            to_bob.is_empty(),
+            "a provider without recipient data must not match to"
         );
     }
 

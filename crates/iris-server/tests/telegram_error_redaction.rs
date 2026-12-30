@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use iris_core::{
     AttachmentContent, AttachmentRef, AttachmentStore, AuditEntry, AuditFilter, AuditLog, Contact,
     IrisError, Message, MessageProvider, MessageStream, OutboundMessage, ProviderCapability,
-    ProviderMetadata, RecordOutcome, Result, Thread,
+    ProviderMetadata, RecordOutcome, Result, Thread, ThreadFilter,
 };
 use iris_providers::telegram::TelegramProvider;
 use iris_server::create_app;
@@ -122,7 +122,11 @@ impl MessageProvider for FailingRealtimeProvider {
         &self.metadata
     }
 
-    async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(
+        &self,
+        _limit: Option<u32>,
+        _filter: &ThreadFilter,
+    ) -> Result<Vec<Thread>> {
         Ok(Vec::new())
     }
 

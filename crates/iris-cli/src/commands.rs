@@ -5,7 +5,7 @@ use iris_core::{
     AuditAction, AuditFilter, AuditLog, DirectInvocationProof, ForwardCursorCipher, IngestBatch,
     IngestOutcome, IrisError, MessageProvider, OutboundAttachment, OutboundMessage,
     OwnerCoverageCertificate, OwnerInstanceRef, OwnerProvenance, ProviderInstanceId, RetainedError,
-    SystemClock, TrustedOwnerObservation, UnixClock,
+    SystemClock, ThreadFilter, TrustedOwnerObservation, UnixClock,
 };
 use iris_providers::config::{
     IrisConfig, load_default_config, providers_from_config, providers_from_default_config,
@@ -163,11 +163,17 @@ fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfigurati
 
 async fn list_threads(args: generated::ListThreadsArgs) -> anyhow::Result<()> {
     let service = LiveQueryService::new(get_providers(&attachment_store())?);
+    let filter = ThreadFilter {
+        from: args.from,
+        to: args.to,
+        query: args.query,
+    };
     let threads = service
         .list_threads(
             args.limit,
             args.cursor.as_deref(),
             args.provider_instance.as_deref(),
+            &filter,
             None,
         )
         .await?;

@@ -1216,7 +1216,7 @@ mod tests {
         use iris_core::{
             AttachmentStore, AuditEntry, AuditFilter, AuditLog, Contact, IrisError, Message,
             MessageKind, MessageProvider, MessageStream, OutboundMessage, ProviderCapability,
-            ProviderMetadata, RecordOutcome, Result, Thread,
+            ProviderMetadata, RecordOutcome, Result, Thread, ThreadFilter,
         };
 
         struct ScriptedProvider {
@@ -1229,7 +1229,11 @@ mod tests {
             fn metadata(&self) -> &ProviderMetadata {
                 &self.metadata
             }
-            async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+            async fn list_threads(
+                &self,
+                _limit: Option<u32>,
+                _filter: &ThreadFilter,
+            ) -> Result<Vec<Thread>> {
                 Ok(Vec::new())
             }
             async fn list_messages(

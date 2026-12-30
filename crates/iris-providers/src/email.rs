@@ -13,7 +13,7 @@ use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, OutboundMessage, ProviderCapability, ProviderMetadata,
-    Result, Thread,
+    Result, Thread, ThreadFilter,
 };
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment as SmtpAttachment, Body, Mailbox, MultiPart, SinglePart};
@@ -941,30 +941,139 @@ fn select_uids(mut uids: Vec<u32>, options: &FetchOptions, max_messages: u32) ->
 /// rule in one place so a parity fixture can exercise it directly against the
 /// scripted session without a live server.
 fn threads_from_envelopes(messages: Vec<EmailEnvelope>, limit: Option<u32>) -> Vec<Thread> {
-    let mut threads = group_threads(messages);
-    threads.truncate(limit.unwrap_or(50) as usize);
+    let mut threads: Vec<_> = group_envelopes(messages)
+        .into_iter()
+        .map(|group| group.thread)
+        .collect();
+    sort_and_limit_threads(&mut threads, limit);
     threads
 }
 
 /// Group header-only envelopes into threads without any display cap.
 fn group_threads(messages: Vec<EmailEnvelope>) -> Vec<Thread> {
-    let mut by_thread = BTreeMap::<String, Thread>::new();
-    for email in messages {
-        let thread = email.to_thread();
-        by_thread
-            .entry(email.thread_key())
-            .and_modify(|existing| {
-                if thread.last_message_at > existing.last_message_at {
-                    existing.last_message_at = thread.last_message_at;
-                }
-                existing.participants.extend(thread.participants.clone());
-                dedupe_contacts(&mut existing.participants);
-            })
-            .or_insert(thread);
-    }
-    let mut threads: Vec<_> = by_thread.into_values().collect();
+    let mut threads: Vec<_> = group_envelopes(messages)
+        .into_iter()
+        .map(|group| group.thread)
+        .collect();
     threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
     threads
+}
+
+/// Group header-only envelopes into listing threads, retaining every envelope
+/// so sender/recipient filters can require one single message to satisfy both
+/// roles before the thread limit is applied.
+fn threads_from_envelopes_filtered(
+    messages: Vec<EmailEnvelope>,
+    filter: &ThreadFilter,
+    limit: Option<u32>,
+) -> Vec<Thread> {
+    let mut threads: Vec<_> = group_envelopes(messages)
+        .into_iter()
+        .filter(|group| email_thread_matches(group, filter))
+        .map(|group| group.thread)
+        .collect();
+    sort_and_limit_threads(&mut threads, limit);
+    threads
+}
+
+fn sort_and_limit_threads(threads: &mut Vec<Thread>, limit: Option<u32>) {
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
+    if let Some(limit) = limit {
+        threads.truncate(limit as usize);
+    }
+}
+
+struct GroupedEmailThread {
+    thread: Thread,
+    messages: Vec<EmailEnvelope>,
+}
+
+fn group_envelopes(messages: Vec<EmailEnvelope>) -> Vec<GroupedEmailThread> {
+    let mut by_thread = BTreeMap::<String, GroupedEmailThread>::new();
+    for email in messages {
+        let key = email.thread_key();
+        let thread = email.to_thread();
+        match by_thread.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let group = entry.get_mut();
+                if thread.last_message_at > group.thread.last_message_at {
+                    group.thread.last_message_at = thread.last_message_at;
+                }
+                group.thread.participants.extend(thread.participants);
+                dedupe_contacts(&mut group.thread.participants);
+                group.messages.push(email);
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(GroupedEmailThread {
+                    thread,
+                    messages: vec![email],
+                });
+            }
+        }
+    }
+    by_thread.into_values().collect()
+}
+
+fn email_address_matches(address: &EmailAddress, needle: &str) -> bool {
+    ThreadFilter::matches_text(&address.address, needle)
+        || address
+            .name
+            .as_deref()
+            .is_some_and(|name| ThreadFilter::matches_text(name, needle))
+}
+
+fn envelope_sender_matches(email: &EmailEnvelope, needle: &str) -> bool {
+    email
+        .from
+        .iter()
+        .any(|address| email_address_matches(address, needle))
+}
+
+fn envelope_recipient_matches(email: &EmailEnvelope, needle: &str) -> bool {
+    email
+        .to
+        .iter()
+        .chain(email.cc.iter())
+        .chain(email.delivered_to.iter())
+        .any(|address| email_address_matches(address, needle))
+}
+
+fn envelope_participant_matches(email: &EmailEnvelope, needle: &str) -> bool {
+    envelope_sender_matches(email, needle) || envelope_recipient_matches(email, needle)
+}
+
+fn email_thread_matches(group: &GroupedEmailThread, filter: &ThreadFilter) -> bool {
+    let sender_and_recipient_match = match (&filter.from, &filter.to) {
+        (Some(from), Some(to)) => group.messages.iter().any(|email| {
+            envelope_sender_matches(email, from) && envelope_recipient_matches(email, to)
+        }),
+        (Some(from), None) => group
+            .messages
+            .iter()
+            .any(|email| envelope_sender_matches(email, from)),
+        (None, Some(to)) => group
+            .messages
+            .iter()
+            .any(|email| envelope_recipient_matches(email, to)),
+        (None, None) => true,
+    };
+    if !sender_and_recipient_match {
+        return false;
+    }
+    filter.query.as_deref().is_none_or(|query| {
+        group
+            .thread
+            .title
+            .as_deref()
+            .is_some_and(|title| ThreadFilter::matches_text(title, query))
+            || group.messages.iter().any(|email| {
+                email
+                    .subject
+                    .as_deref()
+                    .is_some_and(|subject| ThreadFilter::matches_text(subject, query))
+                    || envelope_participant_matches(email, query)
+            })
+    })
 }
 
 #[async_trait]
@@ -977,15 +1086,22 @@ impl MessageProvider for EmailProvider {
         Some(self)
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
+        // Thread limits count threads, not messages, and filters must see the
+        // whole newest-`max_messages` window: always read the window headers
+        // and group/filter before applying the thread cap.
         let result = self
             .fetch_messages(FetchOptions {
-                limit,
+                limit: None,
                 headers_only: true,
                 ..Default::default()
             })
             .await?;
-        let threads = threads_from_envelopes(result.messages, limit);
+        let threads = if filter.is_empty() {
+            threads_from_envelopes(result.messages, limit)
+        } else {
+            threads_from_envelopes_filtered(result.messages, filter, limit)
+        };
         self.record(
             AuditAction::Normalize,
             None,
@@ -1252,6 +1368,10 @@ struct EmailEnvelope {
     from: Vec<EmailAddress>,
     to: Vec<EmailAddress>,
     cc: Vec<EmailAddress>,
+    /// Delivery-address headers (`Delivered-To`, `X-Original-To`,
+    /// `X-Delivered-To`) used only for recipient filtering; they are never
+    /// merged into the normalized thread participants.
+    delivered_to: Vec<EmailAddress>,
     date: DateTime<Utc>,
     body: String,
     attachments: Vec<Attachment>,
@@ -1410,6 +1530,9 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
     let Some(parsed) = MessageParser::default().parse(raw) else {
         return parse_lossy_email(raw);
     };
+    let header_text = String::from_utf8_lossy(raw);
+    let (header_block, _) = split_headers_body(&header_text);
+    let raw_headers = parse_headers(header_block);
     let source_id = parsed
         .message_id()
         .map_or_else(|| fallback_source_id(raw), ToOwned::to_owned);
@@ -1431,6 +1554,7 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
         from: parsed.from().map_or_else(Default::default, addresses),
         to: parsed.to().map_or_else(Default::default, addresses),
         cc: parsed.cc().map_or_else(Default::default, addresses),
+        delivered_to: delivery_addresses(&raw_headers),
         date: parsed
             .date()
             .and_then(|date| Utc.timestamp_opt(date.to_timestamp(), 0).single())
@@ -1464,6 +1588,7 @@ fn parse_lossy_email(raw: &[u8]) -> EmailEnvelope {
         ),
         to: parse_address_list(first_header(&headers, "to").as_deref().unwrap_or_default()),
         cc: parse_address_list(first_header(&headers, "cc").as_deref().unwrap_or_default()),
+        delivered_to: delivery_addresses(&headers),
         date: first_header(&headers, "date")
             .and_then(|value| DateTime::parse_from_rfc2822(&value).ok())
             .map_or_else(Utc::now, |date| date.with_timezone(&Utc)),
@@ -1747,6 +1872,16 @@ fn parse_address_list(input: &str) -> Vec<EmailAddress> {
                 }
             }
         })
+        .collect()
+}
+
+/// Recipient aliases carried only by delivery headers.
+fn delivery_addresses(headers: &BTreeMap<String, Vec<String>>) -> Vec<EmailAddress> {
+    ["delivered-to", "x-original-to", "x-delivered-to"]
+        .iter()
+        .filter_map(|name| headers.get(*name))
+        .flatten()
+        .flat_map(|value| parse_address_list(value))
         .collect()
 }
 
@@ -3725,5 +3860,180 @@ mod tests {
             listed.iter().all(|thread| thread.id != oldest),
             "the bounded listing cannot see the old thread"
         );
+    }
+    fn listing_header(
+        id: &str,
+        from: &str,
+        to: &str,
+        subject: &str,
+        date: &str,
+        extra: &str,
+    ) -> Vec<u8> {
+        format!(
+            "Message-ID: <{id}>\r\nFrom: {from}\r\nTo: {to}\r\n{extra}Subject: {subject}\r\nDate: {date}\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn thread_filters_keep_sender_and_recipient_roles_separate() {
+        let first = parse_email(&listing_header(
+            "m1@example.com",
+            "Alice <alice@example.com>",
+            "Bob <bob@example.com>",
+            "Invoice alpha",
+            "Tue, 14 Jul 2026 12:00:00 +0000",
+            "Delivered-To: team-alias@example.com\r\n",
+        ));
+        let second = parse_email(&listing_header(
+            "m2@example.com",
+            "Bob <bob@example.com>",
+            "Alice <alice@example.com>",
+            "Re: Invoice alpha",
+            "Tue, 14 Jul 2026 12:01:00 +0000",
+            "",
+        ));
+        let messages = vec![first, second];
+
+        let to_bob = ThreadFilter {
+            to: Some("bob".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages.clone(), &to_bob, None);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "m1@example.com");
+
+        let from_bob = ThreadFilter {
+            from: Some("bob".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages.clone(), &from_bob, None);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "m2@example.com");
+
+        let to_alias = ThreadFilter {
+            to: Some("team-alias".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            threads_from_envelopes_filtered(messages.clone(), &to_alias, None).len(),
+            1,
+            "a delivery-address alias must match to"
+        );
+        let from_alias = ThreadFilter {
+            from: Some("team-alias".into()),
+            ..Default::default()
+        };
+        assert!(
+            threads_from_envelopes_filtered(messages.clone(), &from_alias, None).is_empty(),
+            "a recipient alias must not match from"
+        );
+
+        let same_message = ThreadFilter {
+            from: Some("alice".into()),
+            to: Some("bob".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages.clone(), &same_message, None);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "m1@example.com");
+
+        let no_single_message = ThreadFilter {
+            from: Some("alice".into()),
+            to: Some("alice".into()),
+            ..Default::default()
+        };
+        assert!(
+            threads_from_envelopes_filtered(messages.clone(), &no_single_message, None).is_empty(),
+            "from and to must be satisfied by one single message"
+        );
+
+        let query = ThreadFilter {
+            query: Some("INVOICE".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            threads_from_envelopes_filtered(messages, &query, None).len(),
+            2,
+            "query must be case-insensitive over subjects"
+        );
+    }
+
+    #[test]
+    fn thread_limit_counts_threads_not_messages() {
+        let mut messages = Vec::new();
+        for thread_index in 0..5 {
+            let root = format!("root-{thread_index}@example.com");
+            for message_index in 0..4 {
+                let id = if message_index == 0 {
+                    root.clone()
+                } else {
+                    format!("reply-{thread_index}-{message_index}@example.com")
+                };
+                let references = if message_index == 0 {
+                    String::new()
+                } else {
+                    format!("References: <{root}>\r\n")
+                };
+                messages.push(parse_email(&listing_header(
+                    &id,
+                    "Alice <alice@example.com>",
+                    "Bob <bob@example.com>",
+                    &format!("thread {thread_index}"),
+                    &format!(
+                        "Tue, 14 Jul 2026 12:{:02}:00 +0000",
+                        thread_index * 4 + message_index
+                    ),
+                    &references,
+                )));
+            }
+        }
+        for index in 0..25 {
+            messages.push(parse_email(&listing_header(
+                &format!("older-{index}@example.com"),
+                "Alice <alice@example.com>",
+                "Bob <bob@example.com>",
+                &format!("older {index}"),
+                &format!("Tue, 14 Jul 2026 10:{index:02}:00 +0000"),
+                "",
+            )));
+        }
+
+        assert_eq!(
+            threads_from_envelopes(messages.clone(), Some(20)).len(),
+            20,
+            "limit counts threads even when the newest 20 messages form only 5 threads"
+        );
+        assert_eq!(
+            threads_from_envelopes(messages, None).len(),
+            30,
+            "the window holds all 30 threads"
+        );
+    }
+
+    #[test]
+    fn filter_reaches_a_thread_beyond_the_newest_page() {
+        let mut messages = Vec::new();
+        for index in 0..60 {
+            messages.push(parse_email(&listing_header(
+                &format!("topic-{index}@example.com"),
+                "Alice <alice@example.com>",
+                "Bob <bob@example.com>",
+                &format!("topic {index:02}"),
+                &format!(
+                    "Tue, 14 Jul 2026 12:{:02}:{:02} +0000",
+                    index / 60,
+                    index % 60
+                ),
+                "",
+            )));
+        }
+        let filter = ThreadFilter {
+            query: Some("topic 59".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages, &filter, Some(20));
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title.as_deref(), Some("topic 59"));
     }
 }

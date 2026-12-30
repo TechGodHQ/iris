@@ -286,6 +286,13 @@
           "type": "string"
         },
         {
+          "description": "Case-insensitive substring match on the name or address of a message's sender.",
+          "location": "query",
+          "name": "from",
+          "required": false,
+          "type": "string"
+        },
+        {
           "description": "Maximum number of threads to return.",
           "location": "query",
           "name": "limit",
@@ -296,6 +303,20 @@
           "description": "Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.",
           "location": "query",
           "name": "provider_instance",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Case-insensitive substring match on the thread title/subject or any participant's name or address.",
+          "location": "query",
+          "name": "query",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Case-insensitive substring match on the name or address of a message's recipient; for email this includes To, Cc and delivery-address headers.",
+          "location": "query",
+          "name": "to",
           "required": false,
           "type": "string"
         }

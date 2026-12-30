@@ -329,14 +329,6 @@ impl RealtimeHub {
             .collect()
     }
 
-    /// Atomically ensure hub polling has an owner and read retained threads.
-    pub(crate) fn snapshot_threads(&self, provider: TelegramProvider) -> Vec<Thread> {
-        self.snapshot_events(provider)
-            .into_iter()
-            .map(|event| event.thread)
-            .collect()
-    }
-
     /// Atomically ensure hub polling has an owner and read retained contacts.
     pub(crate) fn snapshot_contacts(&self, provider: TelegramProvider) -> Vec<Contact> {
         self.snapshot_events(provider)
@@ -444,7 +436,7 @@ impl RealtimeHub {
     }
 
     /// Read the event buffer and claim poll ownership under the same mutex.
-    fn snapshot_events(&self, provider: TelegramProvider) -> Vec<RetainedEvent> {
+    pub(crate) fn snapshot_events(&self, provider: TelegramProvider) -> Vec<RetainedEvent> {
         let mut state = self.lock();
         if state.cancel.is_cancelled() {
             state.cancel = CancellationToken::new();

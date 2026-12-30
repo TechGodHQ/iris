@@ -9,7 +9,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, AuditLog, Contact, IngestBatch, IngestOutcome,
     IngestStore, IrisError, Message, MessageProvider, OutboundMessage, PrincipalContext,
-    RetainedError, RetainedPage, SessionAdmission, Thread,
+    RetainedError, RetainedPage, SessionAdmission, Thread, ThreadFilter,
 };
 use iris_providers::forward_poll::ForwardPollService;
 use iris_providers::live::LiveQueryService;
@@ -184,11 +184,17 @@ impl McpServer {
     async fn list_threads(&self, arguments: &Value) -> anyhow::Result<Vec<Thread>> {
         let args: ListThreadsArgs = serde_json::from_value(arguments.clone())?;
         let service = LiveQueryService::new(self.providers.clone());
+        let filter = ThreadFilter {
+            from: args.from,
+            to: args.to,
+            query: args.query,
+        };
         Ok(service
             .list_threads(
                 args.limit,
                 args.cursor.as_deref(),
                 args.provider_instance.as_deref(),
+                &filter,
                 None,
             )
             .await?)
@@ -394,7 +400,9 @@ impl McpServer {
         thread_id: &str,
     ) -> anyhow::Result<Arc<dyn MessageProvider>> {
         for provider in &self.providers {
-            let threads = provider.list_threads(None).await?;
+            let threads = provider
+                .list_threads(None, &ThreadFilter::default())
+                .await?;
             if threads
                 .iter()
                 .any(|thread| thread.id.to_string() == thread_id)
@@ -472,6 +480,9 @@ struct ListThreadsArgs {
     limit: Option<u32>,
     cursor: Option<String>,
     provider_instance: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    query: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -772,7 +783,11 @@ mod tests {
             self.instance_id
         }
 
-        async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+        async fn list_threads(
+            &self,
+            limit: Option<u32>,
+            _filter: &iris_core::ThreadFilter,
+        ) -> iris_core::Result<Vec<Thread>> {
             let mut threads = self.threads.clone();
             for thread in &mut threads {
                 thread.provider_instance = Some(self.instance_id.to_owned());
