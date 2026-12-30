@@ -4,6 +4,7 @@
 //! messaging source. Providers are independent — adding a new source is
 //! just adding a new module here.
 
+pub mod claude_hooks;
 pub mod config;
 pub mod email;
 pub mod forward_poll;
