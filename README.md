@@ -222,8 +222,9 @@ Telegram users as Iris contacts, and outbound text messages through `sendMessage
 Use the Telegram chat id (`thread.source_id`) when sending a message.
 
 The Instagram provider is token-configured and uses the Meta Graph API: one
-long-lived access token, no OAuth flow, and the token is sent as the Graph
-`access_token` query parameter. It lists conversations as Iris threads,
+long-lived access token, no OAuth flow, and the token is sent in the
+`Authorization` request header, never in a URL or query string. It lists
+conversations as Iris threads,
 conversation messages as normalized Iris messages, and conversation participants
 as Iris contacts, and it sends outbound text direct messages. Use the Instagram
 conversation id (`thread.source_id`) when sending a message. When `ig_user_id` is
