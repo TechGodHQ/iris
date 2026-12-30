@@ -10,8 +10,10 @@ use std::future::Future;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use iris_core::{Contact, IrisError, Message, MessageProvider, Thread};
+use iris_core::{Contact, IrisError, Message, MessageProvider, Thread, ThreadFilter};
 use uuid::Uuid;
+
+const DEFAULT_THREAD_PAGE_SIZE: u32 = 50;
 
 /// Best-effort thread-owner cache used by the HTTP surface.
 ///
@@ -126,25 +128,39 @@ impl LiveQueryService {
         limit: Option<u32>,
         cursor: Option<&str>,
         provider_instance: Option<&str>,
+        filter: &ThreadFilter,
         owner_cache: Option<&dyn ThreadOwnerCache>,
     ) -> Result<Vec<Thread>, LiveQueryError> {
-        let fetch_limit = if cursor.is_some() { None } else { limit };
+        // A cursor needs every thread in the provider window so global
+        // sorting and cursor matching can see beyond the first page. Without
+        // a cursor, a caller that omits `limit` keeps the historical default
+        // page size of 50 threads per provider.
+        let fetch_limit = if cursor.is_some() {
+            None
+        } else {
+            Some(limit.unwrap_or(DEFAULT_THREAD_PAGE_SIZE))
+        };
         let mut threads = if let Some(provider_instance) = provider_instance {
             let provider = self.provider_by_instance(provider_instance)?;
-            let threads = provider.list_threads(fetch_limit).await.map_err(|error| {
-                LiveQueryError::Provider {
+            let threads = provider
+                .list_threads(fetch_limit, filter)
+                .await
+                .map_err(|error| LiveQueryError::Provider {
                     provider_id: provider.id().to_owned(),
                     source: error,
-                }
-            })?;
+                })?;
             if let Some(cache) = owner_cache {
                 cache.remember(provider.id(), &threads);
             }
             threads
         } else {
             let mut threads = Vec::new();
+            let filter = filter.clone();
             for (provider, items) in self
-                .read_all(|provider| async move { provider.list_threads(fetch_limit).await })
+                .read_all(move |provider| {
+                    let filter = filter.clone();
+                    async move { provider.list_threads(fetch_limit, &filter).await }
+                })
                 .await?
             {
                 if let Some(cache) = owner_cache {
@@ -232,7 +248,9 @@ impl LiveQueryService {
             .iter()
             .map(|provider| {
                 let provider = Arc::clone(provider);
-                tokio::spawn(async move { provider.list_threads(None).await })
+                tokio::spawn(
+                    async move { provider.list_threads(None, &ThreadFilter::default()).await },
+                )
             })
             .collect();
         for index in 0..probes.len() {
@@ -288,25 +306,25 @@ impl LiveQueryService {
         provider_instance: Option<&str>,
         owner_cache: Option<&dyn ThreadOwnerCache>,
     ) -> Result<Vec<Message>, LiveQueryError> {
-        let provider =
-            if let Some(provider_instance) = provider_instance {
-                let provider = self.provider_by_instance(provider_instance)?;
-                let threads = provider.list_threads(None).await.map_err(|error| {
-                    LiveQueryError::Provider {
-                        provider_id: provider.id().to_owned(),
-                        source: error,
-                    }
+        let provider = if let Some(provider_instance) = provider_instance {
+            let provider = self.provider_by_instance(provider_instance)?;
+            let threads = provider
+                .list_threads(None, &ThreadFilter::default())
+                .await
+                .map_err(|error| LiveQueryError::Provider {
+                    provider_id: provider.id().to_owned(),
+                    source: error,
                 })?;
-                if !threads
-                    .iter()
-                    .any(|thread| thread.id.to_string() == thread_id)
-                {
-                    return Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()));
-                }
-                provider
-            } else {
-                self.resolve_thread_owner(thread_id, owner_cache).await?
-            };
+            if !threads
+                .iter()
+                .any(|thread| thread.id.to_string() == thread_id)
+            {
+                return Err(LiveQueryError::ThreadNotFound(thread_id.to_owned()));
+            }
+            provider
+        } else {
+            self.resolve_thread_owner(thread_id, owner_cache).await?
+        };
         let mut messages = provider
             .list_messages(thread_id, before, limit)
             .await
@@ -462,7 +480,7 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use chrono::TimeZone;
-    use iris_core::{MessageKind, OutboundMessage, ProviderMetadata};
+    use iris_core::{MessageKind, OutboundMessage, ProviderMetadata, ThreadFilter};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -494,14 +512,24 @@ mod tests {
             &self.instance_id
         }
 
-        async fn list_threads(&self, limit: Option<u32>) -> iris_core::Result<Vec<Thread>> {
+        async fn list_threads(
+            &self,
+            limit: Option<u32>,
+            filter: &ThreadFilter,
+        ) -> iris_core::Result<Vec<Thread>> {
             if self.fail == Some("list_threads") {
                 return Err(IrisError::Provider {
                     provider: self.instance_id.clone(),
                     message: "failed".to_owned(),
                 });
             }
-            let mut threads = self.threads.clone();
+            let mut threads: Vec<_> = self
+                .threads
+                .iter()
+                .filter(|thread| filter.matches_thread(thread))
+                .cloned()
+                .collect();
+            threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
             truncate_limit(&mut threads, limit);
             Ok(threads)
         }
@@ -624,7 +652,10 @@ mod tests {
             },
         ]));
 
-        let all = service.list_threads(None, None, None, None).await.unwrap();
+        let all = service
+            .list_threads(None, None, None, &ThreadFilter::default(), None)
+            .await
+            .unwrap();
         assert_eq!(
             all.iter().map(|thread| thread.id).collect::<Vec<_>>(),
             vec![a1, b1, a2]
@@ -632,7 +663,7 @@ mod tests {
 
         let first = format!("2026-07-16T12:00:00Z|email|{a1}");
         let page = service
-            .list_threads(None, Some(&first), None, None)
+            .list_threads(None, Some(&first), None, &ThreadFilter::default(), None)
             .await
             .unwrap();
         assert_eq!(
@@ -641,10 +672,76 @@ mod tests {
         );
 
         let limited = service
-            .list_threads(Some(2), None, None, None)
+            .list_threads(Some(2), None, None, &ThreadFilter::default(), None)
             .await
             .unwrap();
         assert_eq!(limited.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn query_filter_pages_each_match_once() {
+        let mut threads = Vec::new();
+        for index in 0..30_u32 {
+            let mut thread = thread(Uuid::new_v4(), "email", index + 1);
+            thread.title = Some(format!("alpha {index:02}"));
+            threads.push(thread);
+        }
+        for index in 0..30_u32 {
+            let mut thread = thread(Uuid::new_v4(), "email", index + 1);
+            thread.title = Some(format!("beta {index:02}"));
+            threads.push(thread);
+        }
+        let service = LiveQueryService::new(providers(vec![StaticProvider {
+            instance_id: "email".to_owned(),
+            threads,
+            ..StaticProvider::default()
+        }]));
+        let filter = ThreadFilter {
+            query: Some("alpha".into()),
+            ..Default::default()
+        };
+
+        let first = service
+            .list_threads(Some(20), None, None, &filter, None)
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 20);
+        assert!(first.iter().all(|thread| {
+            thread
+                .title
+                .as_deref()
+                .is_some_and(|title| title.starts_with("alpha"))
+        }));
+
+        let last = first.last().expect("first page has a last item");
+        let cursor = format!(
+            "{}|{}|{}",
+            last.last_message_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            last.source,
+            last.id
+        );
+        let second = service
+            .list_threads(Some(20), Some(&cursor), None, &filter, None)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 10);
+        let first_ids: std::collections::BTreeSet<_> =
+            first.iter().map(|thread| thread.id).collect();
+        assert!(
+            second.iter().all(|thread| !first_ids.contains(&thread.id)),
+            "paging must not repeat a match"
+        );
+
+        let unfiltered = service
+            .list_threads(None, None, None, &ThreadFilter::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            unfiltered.len(),
+            50,
+            "omitting limit keeps the 50-thread default"
+        );
     }
 
     #[tokio::test]
@@ -724,7 +821,7 @@ mod tests {
             ..StaticProvider::default()
         }]));
         assert!(matches!(
-            service.list_threads(None, None, Some("missing"), None).await,
+            service.list_threads(None, None, Some("missing"), &ThreadFilter::default(), None).await,
             Err(LiveQueryError::UnknownProviderInstance(instance)) if instance == "missing"
         ));
         assert!(matches!(
@@ -769,7 +866,7 @@ mod tests {
             },
         ]));
         let error = service
-            .list_threads(None, None, None, None)
+            .list_threads(None, None, None, &ThreadFilter::default(), None)
             .await
             .unwrap_err();
         assert!(
