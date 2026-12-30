@@ -809,6 +809,14 @@ impl MessageProvider for InstanceProvider {
         self.inner.send_message(thread_id, message).await
     }
 
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> iris_core::SendMessageOutcome {
+        self.inner.send_message_outcome(thread_id, message).await
+    }
+
     async fn subscribe_realtime(&self) -> IrisResult<MessageStream> {
         self.inner.subscribe_realtime().await
     }

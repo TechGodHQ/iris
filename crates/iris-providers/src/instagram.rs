@@ -32,7 +32,8 @@ use iris_core::model::Attachment;
 use iris_core::outbound::enforce_capability;
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
-    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread, ThreadFilter,
+    OutboundMessage, ProviderCapability, ProviderMetadata, Result, SendMessageOutcome, Thread,
+    ThreadFilter,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -566,14 +567,48 @@ impl MessageProvider for InstagramProvider {
     }
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
-        enforce_capability(message, PROVIDER_ID, false)?;
-        let account = self.resolve_account_id().await?;
-        let (recipient, conversation_id) = self.resolve_recipient(thread_id).await?;
+        self.send_message_outcome(thread_id, message)
+            .await
+            .into_public_message(PROVIDER_ID)
+    }
+
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        if let Err(error) = enforce_capability(message, PROVIDER_ID, false) {
+            return SendMessageOutcome::Rejected(error);
+        }
+        let account = match self.resolve_account_id().await {
+            Ok(account) => account,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
+        let (recipient, conversation_id) = match self.resolve_recipient(thread_id).await {
+            Ok(resolved) => resolved,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
         let body = json!({
             "recipient": { "id": recipient },
             "message": { "text": message.body },
         });
-        let sent: GraphSendResponse = self.post(&format!("{account}/messages"), &body).await?;
+        let sent: GraphSendResponse = match self.post(&format!("{account}/messages"), &body).await {
+            Ok(sent) => sent,
+            Err(error) => {
+                return match &error {
+                    // A dispatched request whose response could not be
+                    // observed leaves the external outcome unresolved.
+                    IrisError::Transport(_) | IrisError::Serialization(_) => {
+                        SendMessageOutcome::Ambiguous {
+                            reason: error.to_string(),
+                            reconciliation_occurrence: None,
+                        }
+                    }
+                    // An explicit Graph error response is a rejection.
+                    _ => SendMessageOutcome::Rejected(error),
+                };
+            }
+        };
         let sent_message = Message {
             id: message_uuid(&sent.message_id),
             thread_id: thread_uuid_for(&conversation_id),
@@ -598,17 +633,23 @@ impl MessageProvider for InstagramProvider {
                 "recipient_id": sent.recipient_id,
             }),
         };
-        self.record(
-            AuditAction::Send,
-            Some(thread_id.to_owned()),
-            json!({
-                "operation": "send_message",
-                "message_id": sent_message.source_id,
-                "attachment_count": 0,
-            }),
-        )
-        .await?;
-        Ok(sent_message)
+        let audit_failure = self
+            .record(
+                AuditAction::Send,
+                Some(thread_id.to_owned()),
+                json!({
+                    "operation": "send_message",
+                    "message_id": sent_message.source_id,
+                    "attachment_count": 0,
+                }),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        SendMessageOutcome::Accepted {
+            messages: vec![sent_message],
+            audit_failure,
+        }
     }
 }
 

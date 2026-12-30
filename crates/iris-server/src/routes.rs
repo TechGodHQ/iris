@@ -870,10 +870,14 @@ async fn send_message(
         Some(provider_id) => provider_by_id(state, provider_id)?,
         None => provider_for_thread(state, &thread_id).await?,
     };
-    let message = provider
-        .send_message(&thread_id, &outbound)
-        .await
-        .map_err(|error| provider_error(provider.id(), &error))?;
+    let message = iris_providers::capture::send_message_and_capture(
+        provider.as_ref(),
+        state.ingest.as_deref(),
+        &thread_id,
+        &outbound,
+    )
+    .await
+    .map_err(|error| send_capture_error(provider.id(), &error))?;
     Ok(Json(message))
 }
 
@@ -1109,6 +1113,26 @@ fn live_query_error(error: LiveQueryError) -> (StatusCode, Json<ErrorResponse>) 
             bad_request(format!("contact cursor not found: {cursor}"))
         }
     }
+}
+
+/// Map a structured send/capture outcome to the HTTP error response.
+///
+/// A pre-acceptance provider rejection keeps its existing status mapping. A
+/// post-acceptance outcome is a gateway failure that names the stable code;
+/// it never claims the provider rejected the accepted result.
+fn send_capture_error(
+    provider_id: &str,
+    error: &iris_providers::capture::SendCaptureError,
+) -> (StatusCode, Json<ErrorResponse>) {
+    if let Some(rejection) = error.rejection() {
+        return provider_error(provider_id, rejection);
+    }
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(ErrorResponse {
+            error: format!("provider '{provider_id}' failed: {error}"),
+        }),
+    )
 }
 
 fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<ErrorResponse>) {
@@ -3296,6 +3320,58 @@ mod tests {
         assert_eq!(
             sends[0].1.html.as_deref(),
             Some("<p>fleet digest failed</p>")
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_route_commits_retained_outbound_record_when_ingest_is_configured() {
+        use iris_core::{IngestScopeRegistration, IngestedInboxReader};
+
+        let temp = tempfile::tempdir().unwrap();
+        let registry = iris_core::IngestScopeRegistry::new(
+            [IngestScopeRegistration {
+                scope: iris_core::IngestScope::new("mock", "mock").unwrap(),
+                registration_id: "reg-mock-outbound".to_owned(),
+            }],
+            [],
+        )
+        .unwrap();
+        let store = Arc::new(iris_storage::LocalFsIngestStore::new(temp.path(), registry));
+        let provider = Arc::new(iris_providers::mock::MockProvider::new());
+        let state = AppState {
+            providers: vec![provider as Arc<dyn MessageProvider>],
+            thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachments: Arc::new(NullStore),
+            audit: Arc::new(iris_audit::LocalFsAuditLog::new(
+                "/tmp/iris-server-test-audit",
+            )),
+            ingest: Some(store.clone() as Arc<dyn IngestStore>),
+            ingest_sources: std::collections::BTreeSet::new(),
+            ingest_secrets: std::collections::BTreeMap::new(),
+            sse: crate::sse::SseSettings::default(),
+            replay_broker: crate::replay_broker::ReplayBroker::new(),
+            api_token: None,
+            forward_poll: None,
+        };
+        let app = router(state);
+        let request = Request::post("/messages/thread-capture")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"provider":"mock","body":"captured outbound"}"#,
+            ))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let snapshot = store.ingested_snapshot().await.unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].body, "captured outbound");
+        assert!(snapshot.messages[0].is_outbound);
+        assert_eq!(snapshot.threads.len(), 1);
+        assert_eq!(
+            snapshot.threads[0].last_message_at,
+            snapshot.messages[0].timestamp
         );
     }
 

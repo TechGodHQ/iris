@@ -9,7 +9,8 @@ use chrono::{TimeZone, Utc};
 use iris_core::outbound::{ResolvedAttachment, enforce_capability, resolve_attachments};
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
-    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread, ThreadFilter,
+    OutboundMessage, ProviderCapability, ProviderMetadata, Result, SendLaterFailure,
+    SendMessageOutcome, Thread, ThreadFilter,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -26,6 +27,24 @@ const METADATA: ProviderMetadata = ProviderMetadata {
     ],
 };
 
+/// Scripted external outcome for the mock provider's send fixture.
+///
+/// The default is a single accepted message. The scripted variants exist only
+/// for deterministic acceptance tests of the source-neutral send outcome and
+/// capture boundary; they never change default mock behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MockSendMode {
+    /// The provider positively accepts the send.
+    #[default]
+    Accepted,
+    /// The provider cannot establish whether the request was accepted.
+    Ambiguous,
+    /// One attachment request is accepted and a later request is rejected.
+    AcceptedPrefixThenRejected,
+    /// One attachment request is accepted and a later request is ambiguous.
+    AcceptedPrefixThenAmbiguous,
+}
+
 /// A simple mock provider that returns static test data.
 #[derive(Debug, Default)]
 pub struct MockProvider {
@@ -34,6 +53,10 @@ pub struct MockProvider {
     store: Option<Arc<dyn iris_core::AttachmentStore>>,
     outbound: std::sync::Mutex<Vec<RecordedSend>>,
     fixture: Option<FixtureData>,
+    send_mode: MockSendMode,
+    occurrence_override: Option<String>,
+    send_timestamp: Option<chrono::DateTime<Utc>>,
+    send_sequence: std::sync::atomic::AtomicU64,
 }
 
 /// Deterministic synthetic data for cross-surface acceptance tests.
@@ -74,6 +97,10 @@ impl MockProvider {
             store: None,
             outbound: std::sync::Mutex::new(Vec::new()),
             fixture: None,
+            send_mode: MockSendMode::Accepted,
+            occurrence_override: None,
+            send_timestamp: None,
+            send_sequence: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -93,7 +120,46 @@ impl MockProvider {
             store: None,
             outbound: std::sync::Mutex::new(Vec::new()),
             fixture: None,
+            send_mode: MockSendMode::Accepted,
+            occurrence_override: None,
+            send_timestamp: None,
+            send_sequence: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Script the mock provider's external send outcome.
+    ///
+    /// Development/test support only; the default accepted behavior is
+    /// unchanged.
+    #[must_use]
+    pub const fn with_send_mode(mut self, mode: MockSendMode) -> Self {
+        self.send_mode = mode;
+        self
+    }
+
+    /// Bind every send to one explicit source occurrence identity.
+    ///
+    /// Used by source-echo fixtures that must re-deliver the same accepted
+    /// occurrence. Development/test support only.
+    #[must_use]
+    pub fn with_occurrence_id(mut self, occurrence_id: impl Into<String>) -> Self {
+        self.occurrence_override = Some(occurrence_id.into());
+        self
+    }
+
+    /// Bind every send to one exact provider timestamp.
+    ///
+    /// Used by idempotent replay fixtures. Development/test support only.
+    #[must_use]
+    pub const fn with_send_timestamp(mut self, timestamp: chrono::DateTime<Utc>) -> Self {
+        self.send_timestamp = Some(timestamp);
+        self
+    }
+
+    fn next_sequence(&self) -> u64 {
+        self.send_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1)
     }
 
     /// Attaches the deterministic synthetic fixture used by cross-surface
@@ -320,13 +386,117 @@ impl MessageProvider for MockProvider {
     }
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
-        enforce_capability(message, METADATA.id, true)?;
-        let resolved = resolve_attachments(message, self.store.as_ref()).await?;
-        let sent = Message {
+        self.send_message_outcome(thread_id, message)
+            .await
+            .into_public_message(METADATA.id)
+    }
+
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        if let Err(error) = enforce_capability(message, METADATA.id, true) {
+            return SendMessageOutcome::Rejected(error);
+        }
+        let resolved = match resolve_attachments(message, self.store.as_ref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
+        if self.send_mode == MockSendMode::Ambiguous {
+            return SendMessageOutcome::Ambiguous {
+                reason: "mock provider could not establish the external outcome".to_owned(),
+                reconciliation_occurrence: self.occurrence_override.clone(),
+            };
+        }
+
+        let occurrence = self
+            .occurrence_override
+            .clone()
+            .unwrap_or_else(|| format!("{thread_id}-sent-{}", self.next_sequence()));
+        let timestamp = self.send_timestamp.unwrap_or_else(Utc::now);
+        let sent = Self::sent_message(message, &resolved, &occurrence, timestamp);
+        let attachment_summaries = iris_core::outbound::audit_summaries(&resolved);
+        let audit_metadata = json!({
+            "operation": "send_message",
+            "message_id": sent.source_id,
+            "attachment_count": message.attachments.len(),
+            "attachments": attachment_summaries,
+        });
+
+        if self.send_mode == MockSendMode::Accepted {
+            let audit_failure = self
+                .record(
+                    AuditAction::Send,
+                    Some(thread_id.to_owned()),
+                    audit_metadata,
+                )
+                .await
+                .err()
+                .map(|error| error.to_string());
+            self.record_outbound(thread_id, message, resolved);
+            return SendMessageOutcome::Accepted {
+                messages: vec![sent],
+                audit_failure,
+            };
+        }
+
+        // Scripted accepted-prefix fixtures: the first attachment request is
+        // accepted, the later request is rejected or ambiguous.
+        if resolved.is_empty() {
+            return SendMessageOutcome::Rejected(IrisError::Provider {
+                provider: METADATA.id.to_owned(),
+                message: "mock accepted-prefix mode requires at least one attachment".to_owned(),
+            });
+        }
+        let prefix_occurrence = format!("{occurrence}-prefix");
+        let prefix = Self::sent_message(message, &resolved[..1], &prefix_occurrence, timestamp);
+        let _ = self
+            .record(
+                AuditAction::Send,
+                Some(thread_id.to_owned()),
+                json!({
+                    "operation": "send_message",
+                    "outcome": "partial_dispatch",
+                    "attachment_count": 1,
+                }),
+            )
+            .await;
+        self.record_outbound(thread_id, message, resolved[..1].to_vec());
+        let later = match self.send_mode {
+            MockSendMode::AcceptedPrefixThenRejected => {
+                SendLaterFailure::Rejected(IrisError::Provider {
+                    provider: METADATA.id.to_owned(),
+                    message: "mock later request was rejected".to_owned(),
+                })
+            }
+            MockSendMode::AcceptedPrefixThenAmbiguous => SendLaterFailure::Ambiguous {
+                reason: "mock later request outcome is unknown".to_owned(),
+                reconciliation_occurrence: Some(format!("{occurrence}-later")),
+            },
+            MockSendMode::Accepted | MockSendMode::Ambiguous => {
+                unreachable!("prefix modes only")
+            }
+        };
+        SendMessageOutcome::Partial {
+            accepted: vec![prefix],
+            later,
+        }
+    }
+}
+
+impl MockProvider {
+    fn sent_message(
+        message: &OutboundMessage,
+        resolved: &[ResolvedAttachment],
+        occurrence: &str,
+        timestamp: chrono::DateTime<Utc>,
+    ) -> Message {
+        Message {
             id: Uuid::new_v4(),
             thread_id: Uuid::new_v4(),
             source: "mock".into(),
-            source_id: format!("{thread_id}-sent"),
+            source_id: occurrence.to_owned(),
             sender: Contact {
                 id: Uuid::new_v4(),
                 source: "mock".into(),
@@ -348,36 +518,27 @@ impl MessageProvider for MockProvider {
                     size: Some(attachment.bytes.len() as u64),
                 })
                 .collect(),
-            timestamp: Utc::now(),
+            timestamp,
             is_outbound: true,
             metadata: serde_json::Value::Null,
-        };
-        let attachment_summaries = iris_core::outbound::audit_summaries(&resolved);
-        self.outbound
-            .lock()
-            .map_err(|_| IrisError::Provider {
-                provider: METADATA.id.to_owned(),
-                message: "outbound record lock poisoned".to_owned(),
-            })?
-            .push(RecordedSend {
+        }
+    }
+
+    fn record_outbound(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+        resolved: Vec<ResolvedAttachment>,
+    ) {
+        if let Ok(mut outbound) = self.outbound.lock() {
+            outbound.push(RecordedSend {
                 thread_id: thread_id.to_owned(),
                 body: message.body.clone(),
                 subject: message.subject.clone(),
                 html: message.html.clone(),
                 attachments: resolved,
             });
-        self.record(
-            AuditAction::Send,
-            Some(thread_id.to_owned()),
-            json!({
-                "operation": "send_message",
-                "message_id": sent.source_id,
-                "attachment_count": message.attachments.len(),
-                "attachments": attachment_summaries,
-            }),
-        )
-        .await?;
-        Ok(sent)
+        }
     }
 }
 

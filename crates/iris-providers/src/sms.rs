@@ -13,7 +13,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use iris_core::outbound::enforce_capability;
 use iris_core::{
     AuditAction, AuditEvent, AuditLog, Contact, IrisError, Message, MessageKind, MessageProvider,
-    OutboundMessage, ProviderCapability, ProviderMetadata, Result, Thread, ThreadFilter,
+    OutboundMessage, ProviderCapability, ProviderMetadata, Result, SendMessageOutcome, Thread,
+    ThreadFilter,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -290,17 +291,52 @@ impl MessageProvider for SmsProvider {
     }
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
-        enforce_capability(message, PROVIDER_ID, false)?;
+        self.send_message_outcome(thread_id, message)
+            .await
+            .into_public_message(PROVIDER_ID)
+    }
+
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        if let Err(error) = enforce_capability(message, PROVIDER_ID, false) {
+            return SendMessageOutcome::Rejected(error);
+        }
         let body = message.body.as_str();
-        let records = self.sms_records().await?;
-        let phone = resolve_phone(
+        let records = match self.sms_records().await {
+            Ok(records) => records,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
+        let phone = match resolve_phone(
             thread_id,
             &records,
             self.self_number.as_deref(),
             &self.phone_mappings,
-        )?;
-        self.run_termux(&["termux-sms-send", "-n", &phone, body])
-            .await?;
+        ) {
+            Ok(phone) => phone,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
+        if let Err(error) = self
+            .run_termux(&["termux-sms-send", "-n", &phone, body])
+            .await
+        {
+            return match &error {
+                // The ssh invocation failed before or during dispatch and the
+                // remote submit outcome cannot be established.
+                // The ssh invocation failed before or during dispatch, or the
+                // remote command ran and reported success but its output could
+                // not be decoded: the submit outcome cannot be established.
+                IrisError::Transport(_) | IrisError::Serialization(_) => {
+                    SendMessageOutcome::Ambiguous {
+                        reason: error.to_string(),
+                        reconciliation_occurrence: None,
+                    }
+                }
+                _ => SendMessageOutcome::Rejected(error),
+            };
+        }
 
         let timestamp = Utc::now();
         let message = Message {
@@ -319,13 +355,19 @@ impl MessageProvider for SmsProvider {
             is_outbound: true,
             metadata: json!({ "address": phone, "delivery": "submitted" }),
         };
-        self.record(
-            AuditAction::Send,
-            Some(thread_id.to_owned()),
-            json!({ "operation": "send_message", "message_id": message.source_id }),
-        )
-        .await?;
-        Ok(message)
+        let audit_failure = self
+            .record(
+                AuditAction::Send,
+                Some(thread_id.to_owned()),
+                json!({ "operation": "send_message", "message_id": message.source_id }),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        SendMessageOutcome::Accepted {
+            messages: vec![message],
+            audit_failure,
+        }
     }
 }
 

@@ -13,7 +13,7 @@ use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, OutboundMessage, ProviderCapability, ProviderMetadata,
-    Result, Thread, ThreadFilter,
+    Result, SendMessageOutcome, Thread, ThreadFilter,
 };
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment as SmtpAttachment, Body, Mailbox, MultiPart, SinglePart};
@@ -752,14 +752,17 @@ impl EmailProvider {
         in_reply_to: Option<&str>,
         references: &[String],
         attachments: &[iris_core::outbound::ResolvedAttachment],
-    ) -> Result<Message> {
-        let from: Mailbox = self
-            .from
-            .parse()
-            .map_err(|error| IrisError::Config(format!("invalid email from address: {error}")))?;
-        let to: Mailbox = recipient
-            .parse()
-            .map_err(|error| IrisError::Config(format!("invalid email recipient: {error}")))?;
+    ) -> std::result::Result<Message, EmailSendFailure> {
+        let from: Mailbox = self.from.parse().map_err(|error| {
+            EmailSendFailure::Rejected(IrisError::Config(format!(
+                "invalid email from address: {error}"
+            )))
+        })?;
+        let to: Mailbox = recipient.parse().map_err(|error| {
+            EmailSendFailure::Rejected(IrisError::Config(format!(
+                "invalid email recipient: {error}"
+            )))
+        })?;
         let email = build_email_message(
             from,
             to,
@@ -769,17 +772,19 @@ impl EmailProvider {
             in_reply_to,
             references,
             attachments,
-        )?;
+        )
+        .map_err(EmailSendFailure::Rejected)?;
         let credentials = Credentials::new(self.username.clone(), self.password.clone());
         let mailer = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.smtp_host)
-            .map_err(|error| IrisError::Transport(error.to_string()))?
+            .map_err(|error| EmailSendFailure::Rejected(IrisError::Transport(error.to_string())))?
             .port(self.smtp_port)
             .credentials(credentials)
             .build();
-        mailer
-            .send(email)
-            .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        mailer.send(email).await.map_err(|error| {
+            EmailSendFailure::Ambiguous(format!(
+                "SMTP delivery outcome is unknown after dispatch: {error}"
+            ))
+        })?;
         Ok(outbound_message(
             &self.from, recipient, subject, body, thread_id,
         ))
@@ -1176,17 +1181,36 @@ impl MessageProvider for EmailProvider {
     }
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
-        enforce_capability(message, PROVIDER_ID, true)?;
+        self.send_message_outcome(thread_id, message)
+            .await
+            .into_public_message(PROVIDER_ID)
+    }
+
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        if let Err(error) = enforce_capability(message, PROVIDER_ID, true) {
+            return SendMessageOutcome::Rejected(error);
+        }
         // Resolve every attachment to concrete bytes before the first
         // external request so a missing/unreadable stored reference fails
         // the send without dispatching anything.
-        let resolved =
-            iris_core::outbound::resolve_attachments(message, Some(&self.attachments)).await?;
+        let resolved = match iris_core::outbound::resolve_attachments(
+            message,
+            Some(&self.attachments),
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
         let attachment_summaries = iris_core::outbound::audit_summaries(&resolved);
 
         let (sent, subject) = if let Ok(parsed) = thread_id.parse::<Mailbox>() {
             let subject = new_email_subject(message).to_owned();
-            let sent = self
+            match self
                 .send_email(
                     parsed.email.as_ref(),
                     &subject,
@@ -1197,11 +1221,31 @@ impl MessageProvider for EmailProvider {
                     &[],
                     &resolved,
                 )
-                .await?;
-            (sent, subject)
-        } else if let Some(reply_context) = self.reply_context(thread_id).await? {
+                .await
+            {
+                Ok(sent) => (sent, subject),
+                Err(EmailSendFailure::Rejected(error)) => {
+                    return SendMessageOutcome::Rejected(error);
+                }
+                Err(EmailSendFailure::Ambiguous(reason)) => {
+                    return SendMessageOutcome::Ambiguous {
+                        reason,
+                        reconciliation_occurrence: None,
+                    };
+                }
+            }
+        } else {
+            let reply_context = match self.reply_context(thread_id).await {
+                Ok(Some(reply_context)) => reply_context,
+                Ok(None) => {
+                    return SendMessageOutcome::Rejected(IrisError::NotFound(format!(
+                        "email thread not found and value is not an email recipient: {thread_id}"
+                    )));
+                }
+                Err(error) => return SendMessageOutcome::Rejected(error),
+            };
             let subject = reply_context.reply_subject();
-            let sent = self
+            match self
                 .send_email(
                     &reply_context.recipient,
                     &subject,
@@ -1212,26 +1256,51 @@ impl MessageProvider for EmailProvider {
                     &reply_context.references,
                     &resolved,
                 )
-                .await?;
-            (sent, subject)
-        } else {
-            return Err(IrisError::NotFound(format!(
-                "email thread not found and value is not an email recipient: {thread_id}"
-            )));
+                .await
+            {
+                Ok(sent) => (sent, subject),
+                Err(EmailSendFailure::Rejected(error)) => {
+                    return SendMessageOutcome::Rejected(error);
+                }
+                Err(EmailSendFailure::Ambiguous(reason)) => {
+                    return SendMessageOutcome::Ambiguous {
+                        reason,
+                        reconciliation_occurrence: None,
+                    };
+                }
+            }
         };
-        self.record(
-            AuditAction::Send,
-            Some(thread_id.to_owned()),
-            send_audit_metadata(
-                &sent.source_id,
-                &subject,
-                resolved.len(),
-                &attachment_summaries,
-            ),
-        )
-        .await?;
-        Ok(sent)
+        let audit_failure = self
+            .record(
+                AuditAction::Send,
+                Some(thread_id.to_owned()),
+                send_audit_metadata(
+                    &sent.source_id,
+                    &subject,
+                    resolved.len(),
+                    &attachment_summaries,
+                ),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        SendMessageOutcome::Accepted {
+            messages: vec![sent],
+            audit_failure,
+        }
     }
+}
+
+/// Classification of one SMTP send attempt.
+///
+/// Configuration, recipient and message-build failures happen before any SMTP
+/// exchange and are rejections. An SMTP transport failure after the message
+/// was handed to the mailer cannot prove the server did not accept it, so it
+/// is reported as ambiguous rather than fabricated as a rejection.
+#[derive(Debug)]
+enum EmailSendFailure {
+    Rejected(IrisError),
+    Ambiguous(String),
 }
 
 impl EmailProvider {
@@ -2843,8 +2912,17 @@ mod tests {
         };
         let result = provider.send_message("dest@example.com", &message).await;
         match result {
+            // The send is classified as an ambiguous post-dispatch outcome
+            // rather than a fabricated rejection; either way the failure must
+            // not be a config/serialization error, which proves resolution and
+            // MIME assembly succeeded.
             Err(error) => assert!(
-                matches!(error, IrisError::Transport(_) | IrisError::Serialization(_)),
+                matches!(error, IrisError::Transport(_) | IrisError::Serialization(_))
+                    || matches!(
+                        &error,
+                        IrisError::Provider { message, .. }
+                            if message.contains("outbound_ambiguous")
+                    ),
                 "expected transport-level failure, got: {error:?}"
             ),
             Ok(sent) => {
