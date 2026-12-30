@@ -1,17 +1,19 @@
 //! Email provider backed by IMAP for reads and SMTP for sends.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
+use imap_proto::types::{BodyContentCommon, BodyStructure, ContentEncoding, SectionPath};
 use iris_core::model::Attachment;
 use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, OutboundMessage, ProviderCapability, ProviderMetadata,
-    Result, Thread,
+    Result, Thread, ThreadFilter,
 };
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment as SmtpAttachment, Body, Mailbox, MultiPart, SinglePart};
@@ -19,6 +21,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message as SmtpMessage, Tokio1Executor};
 use mail_parser::{Address as ParsedAddress, HeaderValue, MessageParser, MimeHeaders, PartType};
 use native_tls::TlsConnector;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -32,6 +35,7 @@ const METADATA: ProviderMetadata = ProviderMetadata {
         ProviderCapability::SendAttachments,
         ProviderCapability::ListThreads,
         ProviderCapability::ListContacts,
+        ProviderCapability::ForwardPolling,
     ],
 };
 const UUID_NAMESPACE: Uuid = Uuid::from_u128(0x6e6c_4e12_1a7d_4a3c_8b53_8914_42f3_0002);
@@ -158,6 +162,317 @@ impl EmailProvider {
         Ok(messages)
     }
 
+    /// One email forward-poll position: UIDVALIDITY epoch plus UID.
+    fn forward_position(uidvalidity: Option<u32>, uid: u32) -> String {
+        serde_json::to_string(&EmailForwardPosition {
+            version: EMAIL_FORWARD_POSITION_VERSION,
+            uidvalidity: uidvalidity.unwrap_or(0),
+            uid,
+        })
+        .expect("email forward position serializes")
+    }
+
+    /// Parse and validate one email forward-poll position.
+    fn parse_forward_position(position: &str) -> Result<EmailForwardPosition> {
+        let parsed: EmailForwardPosition =
+            serde_json::from_str(position).map_err(|_| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: "email forward position is malformed".to_owned(),
+            })?;
+        if parsed.version != EMAIL_FORWARD_POSITION_VERSION {
+            return Err(IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: "email forward position has an unsupported version".to_owned(),
+            });
+        }
+        Ok(parsed)
+    }
+
+    /// Read the current UIDVALIDITY of the configured mailbox.
+    fn poll_messages_blocking(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, String)> {
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let client = imap::connect(
+            (self.imap_host.as_str(), self.imap_port),
+            self.imap_host.as_str(),
+            &tls,
+        )
+        .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let mut session = client
+            .login(&self.username, &self.password)
+            .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result = self.poll_messages_from_session(&mut session, thread_id, since, limit);
+        let _ = session.logout();
+        result
+    }
+
+    /// Continued forward poll for one exact thread (`poll_messages`).
+    ///
+    /// Design ruling, recorded against the frozen `add-forward-poll-cursors`
+    /// contract (design.md §Bootstrap, progression, and ordering): a
+    /// "candidate change" is a change visible to this operation's change
+    /// stream, i.e. a normalized message that matches the requested exact
+    /// thread. Non-matching source messages are not candidates for this
+    /// operation and are not counted against the `limit + 1` acquisition
+    /// bound. Bounding the scan by source messages instead would strand a
+    /// quiet thread behind unrelated mailbox traffic while the contract
+    /// forbids advancing a checkpoint to a scanned-but-unemitted position, so
+    /// a poll can only make progress by scanning until it finds its own next
+    /// candidates. The scan therefore stops after `limit + 1` thread-matching
+    /// candidates, and a zero-match poll returns the exact supplied cursor.
+    fn poll_messages_from_session<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<T>,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Message>, String)> {
+        let mailbox = session
+            .examine(&self.mailbox)
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let uidvalidity = mailbox.uid_validity;
+        let saved = since.map(Self::parse_forward_position).transpose()?;
+        if let Some(saved) = &saved
+            && saved.uidvalidity != uidvalidity.unwrap_or(0)
+        {
+            return Err(IrisError::ForwardCursorEpochChanged);
+        }
+        let uids = session
+            .uid_search("ALL")
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let mut uids: Vec<u32> = uids.into_iter().collect();
+        uids.sort_unstable();
+        uids.dedup();
+        let Some(saved) = saved else {
+            let checkpoint = uids.last().copied().unwrap_or(0);
+            return Ok((Vec::new(), Self::forward_position(uidvalidity, checkpoint)));
+        };
+        let wanted: Vec<u32> = uids.into_iter().filter(|uid| *uid > saved.uid).collect();
+        // The provider obtains at most `limit + 1` candidate changes per
+        // poll: scan headers incrementally and stop as soon as one more than
+        // the page limit matches, instead of fetching every UID's headers
+        // before applying the limit.
+        let max_candidates = (limit as usize).saturating_add(1);
+        let chunk_size = (self.page_size.max(1) as usize).min(max_candidates);
+        let mut matched: Vec<(u32, EmailEnvelope)> = Vec::new();
+        for chunk in wanted.chunks(chunk_size) {
+            for (uid, envelope) in Self::fetch_headers_for_uids(session, chunk, self.page_size)? {
+                if envelope.matches_thread(thread_id) {
+                    matched.push((uid, envelope));
+                    if matched.len() >= max_candidates {
+                        break;
+                    }
+                }
+            }
+            if matched.len() >= max_candidates {
+                break;
+            }
+        }
+        if matched.is_empty() {
+            return Ok((
+                Vec::new(),
+                since.expect("continued poll has cursor").to_owned(),
+            ));
+        }
+        let matched: Vec<(u32, EmailEnvelope)> = matched.into_iter().take(limit as usize).collect();
+        let next_uid = matched.last().map_or(saved.uid, |(uid, _)| *uid);
+        let message_uids: Vec<u32> = matched.iter().map(|(uid, _)| *uid).collect();
+        // Reader acquisition: only the selected text leaf is fetched, never
+        // the whole RFC822 message, so attachment content is never acquired.
+        let bodies = Self::fetch_text_bodies_for_uids(session, &message_uids, self.page_size)?;
+        let bodies_by_uid: BTreeMap<u32, String> = bodies.into_iter().collect();
+        let from = self.configured_from_address();
+        let messages = matched
+            .into_iter()
+            .map(|(uid, mut envelope)| {
+                if let Some(body) = bodies_by_uid.get(&uid) {
+                    envelope.body.clone_from(body);
+                }
+                envelope.to_message_from(&from)
+            })
+            .collect();
+        Ok((messages, Self::forward_position(uidvalidity, next_uid)))
+    }
+
+    fn poll_threads_blocking(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Thread>, String)> {
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let client = imap::connect(
+            (self.imap_host.as_str(), self.imap_port),
+            self.imap_host.as_str(),
+            &tls,
+        )
+        .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let mut session = client
+            .login(&self.username, &self.password)
+            .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result = self.poll_threads_from_session(&mut session, since, limit);
+        let _ = session.logout();
+        result
+    }
+
+    fn poll_threads_from_session<T: Read + Write>(
+        &self,
+        session: &mut imap::Session<T>,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Thread>, String)> {
+        let mailbox = session
+            .examine(&self.mailbox)
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let uidvalidity = mailbox.uid_validity;
+        let saved = since.map(Self::parse_forward_position).transpose()?;
+        if let Some(saved) = &saved
+            && saved.uidvalidity != uidvalidity.unwrap_or(0)
+        {
+            return Err(IrisError::ForwardCursorEpochChanged);
+        }
+        let uids = session
+            .uid_search("ALL")
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let mut uids: Vec<u32> = uids.into_iter().collect();
+        uids.sort_unstable();
+        uids.dedup();
+        let Some(saved) = saved else {
+            let checkpoint = uids.last().copied().unwrap_or(0);
+            return Ok((Vec::new(), Self::forward_position(uidvalidity, checkpoint)));
+        };
+        let wanted: Vec<u32> = uids
+            .into_iter()
+            .filter(|uid| *uid > saved.uid)
+            .take((limit as usize).saturating_add(1))
+            .collect();
+        let mut headers = Self::fetch_headers_for_uids(session, &wanted, self.page_size)?;
+        headers.truncate(limit as usize);
+        if headers.is_empty() {
+            return Ok((
+                Vec::new(),
+                since.expect("continued poll has cursor").to_owned(),
+            ));
+        }
+        let next_uid = headers.last().map_or(saved.uid, |(uid, _)| *uid);
+        let threads = headers
+            .into_iter()
+            .map(|(_, envelope)| envelope.to_thread())
+            .collect();
+        Ok((threads, Self::forward_position(uidvalidity, next_uid)))
+    }
+
+    fn fetch_headers_for_uids<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        uids: &[u32],
+        page_size: u32,
+    ) -> Result<Vec<(u32, EmailEnvelope)>> {
+        let mut headers = Vec::new();
+        for chunk in uids.chunks(page_size.max(1) as usize) {
+            let sequence = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let fetches = session
+                .uid_fetch(sequence, "BODY.PEEK[HEADER]")
+                .map_err(|error| IrisError::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: error.to_string(),
+                })?;
+            for fetch in &fetches {
+                if let Some(raw) = fetch.header() {
+                    let mut email = parse_email(raw);
+                    email.attachments.clear();
+                    email.raw_attachments.clear();
+                    headers.push((fetch.uid.unwrap_or_default(), email));
+                }
+            }
+        }
+        headers.sort_by_key(|(uid, _)| *uid);
+        Ok(headers)
+    }
+
+    /// Fetch only the selected text leaf for each UID.
+    ///
+    /// `BODYSTRUCTURE` identifies the first non-attachment text part and only
+    /// that MIME section is requested with `BODY.PEEK`; attachment parts are
+    /// never transferred. Messages with no text leaf report an empty body
+    /// instead of falling back to a whole-message fetch.
+    fn fetch_text_bodies_for_uids<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        uids: &[u32],
+        page_size: u32,
+    ) -> Result<Vec<(u32, String)>> {
+        let mut bodies = Vec::new();
+        for chunk in uids.chunks(page_size.max(1) as usize) {
+            let sequence = chunk
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let structures = session
+                .uid_fetch(sequence, "BODYSTRUCTURE")
+                .map_err(|error| IrisError::Provider {
+                    provider: PROVIDER_ID.into(),
+                    message: error.to_string(),
+                })?;
+            let mut selected = Vec::new();
+            for fetch in &structures {
+                let Some(uid) = fetch.uid else { continue };
+                let Some(structure) = fetch.bodystructure() else {
+                    bodies.push((uid, String::new()));
+                    continue;
+                };
+                let section = first_text_section(structure).map(|mut section| {
+                    // A non-multipart message is addressed as part 1.
+                    if section.path.is_empty() {
+                        section.path = vec![1];
+                    }
+                    section
+                });
+                match section {
+                    Some(section) => selected.push((uid, section)),
+                    None => bodies.push((uid, String::new())),
+                }
+            }
+            for (uid, section) in selected {
+                let fetches = session
+                    .uid_fetch(uid.to_string(), section.fetch_spec())
+                    .map_err(|error| IrisError::Provider {
+                        provider: PROVIDER_ID.into(),
+                        message: error.to_string(),
+                    })?;
+                for fetch in &fetches {
+                    if let Some(data) = fetch.section(&section.section_path()) {
+                        bodies.push((uid, section.decode(data)));
+                    }
+                }
+            }
+        }
+        bodies.sort_by_key(|(uid, _)| *uid);
+        Ok(bodies)
+    }
+
     /// The blocking IMAP session has closed; persist attachment bytes via
     /// the async store and rewrite pseudo-URLs to stable Iris URLs.
     async fn store_fetched_attachments(&self, messages: &mut [EmailEnvelope]) -> Result<()> {
@@ -253,6 +568,57 @@ impl EmailProvider {
             }
         }
         Ok(messages)
+    }
+
+    /// Walk every UID in the mailbox and group every observed thread.
+    ///
+    /// This is the trusted server acquisition, not a display listing: unlike
+    /// `list_threads` it applies neither the `max_messages` window nor the
+    /// 50-thread display cap, so a completed acquisition can honestly certify
+    /// closed-world coverage.
+    fn acquisition_threads_blocking(&self) -> Result<Vec<EmailEnvelope>> {
+        let tls = TlsConnector::builder()
+            .build()
+            .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let client = imap::connect(
+            (self.imap_host.as_str(), self.imap_port),
+            self.imap_host.as_str(),
+            &tls,
+        )
+        .map_err(|error| IrisError::Transport(error.to_string()))?;
+        let mut session = client
+            .login(&self.username, &self.password)
+            .map_err(|(error, _)| IrisError::Transport(error.to_string()))?;
+        let result =
+            Self::acquisition_threads_from_session(&mut session, &self.mailbox, self.page_size);
+        let _ = session.logout();
+        result
+    }
+
+    fn acquisition_threads_from_session<T: Read + Write>(
+        session: &mut imap::Session<T>,
+        mailbox: &str,
+        page_size: u32,
+    ) -> Result<Vec<EmailEnvelope>> {
+        session
+            .examine(mailbox)
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let uids = session
+            .uid_search("ALL")
+            .map_err(|error| IrisError::Provider {
+                provider: PROVIDER_ID.into(),
+                message: error.to_string(),
+            })?;
+        let mut uids: Vec<u32> = uids.into_iter().collect();
+        uids.sort_unstable();
+        uids.dedup();
+        Ok(Self::fetch_headers_for_uids(session, &uids, page_size)?
+            .into_iter()
+            .map(|(_, email)| email)
+            .collect())
     }
 
     fn fetch_messages_blocking(&self, options: &FetchOptions) -> Result<FetchResult> {
@@ -499,6 +865,17 @@ impl EmailProviderConfig {
     }
 }
 
+/// Version tag of the opaque email forward-poll position.
+const EMAIL_FORWARD_POSITION_VERSION: u8 = 1;
+
+/// Opaque email forward-poll position: UIDVALIDITY epoch plus UID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct EmailForwardPosition {
+    version: u8,
+    uidvalidity: u32,
+    uid: u32,
+}
+
 /// Controls which UIDs [`EmailProvider::fetch_messages`] selects.
 ///
 /// At most one of `since_uid` or `limit` should be `Some`. If both are `None`,
@@ -564,24 +941,139 @@ fn select_uids(mut uids: Vec<u32>, options: &FetchOptions, max_messages: u32) ->
 /// rule in one place so a parity fixture can exercise it directly against the
 /// scripted session without a live server.
 fn threads_from_envelopes(messages: Vec<EmailEnvelope>, limit: Option<u32>) -> Vec<Thread> {
-    let mut by_thread = BTreeMap::<String, Thread>::new();
-    for email in messages {
-        let thread = email.to_thread();
-        by_thread
-            .entry(email.thread_key())
-            .and_modify(|existing| {
-                if thread.last_message_at > existing.last_message_at {
-                    existing.last_message_at = thread.last_message_at;
-                }
-                existing.participants.extend(thread.participants.clone());
-                dedupe_contacts(&mut existing.participants);
-            })
-            .or_insert(thread);
-    }
-    let mut threads: Vec<_> = by_thread.into_values().collect();
-    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
-    threads.truncate(limit.unwrap_or(50) as usize);
+    let mut threads: Vec<_> = group_envelopes(messages)
+        .into_iter()
+        .map(|group| group.thread)
+        .collect();
+    sort_and_limit_threads(&mut threads, limit);
     threads
+}
+
+/// Group header-only envelopes into threads without any display cap.
+fn group_threads(messages: Vec<EmailEnvelope>) -> Vec<Thread> {
+    let mut threads: Vec<_> = group_envelopes(messages)
+        .into_iter()
+        .map(|group| group.thread)
+        .collect();
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
+    threads
+}
+
+/// Group header-only envelopes into listing threads, retaining every envelope
+/// so sender/recipient filters can require one single message to satisfy both
+/// roles before the thread limit is applied.
+fn threads_from_envelopes_filtered(
+    messages: Vec<EmailEnvelope>,
+    filter: &ThreadFilter,
+    limit: Option<u32>,
+) -> Vec<Thread> {
+    let mut threads: Vec<_> = group_envelopes(messages)
+        .into_iter()
+        .filter(|group| email_thread_matches(group, filter))
+        .map(|group| group.thread)
+        .collect();
+    sort_and_limit_threads(&mut threads, limit);
+    threads
+}
+
+fn sort_and_limit_threads(threads: &mut Vec<Thread>, limit: Option<u32>) {
+    threads.sort_by_key(|thread| std::cmp::Reverse(thread.last_message_at));
+    if let Some(limit) = limit {
+        threads.truncate(limit as usize);
+    }
+}
+
+struct GroupedEmailThread {
+    thread: Thread,
+    messages: Vec<EmailEnvelope>,
+}
+
+fn group_envelopes(messages: Vec<EmailEnvelope>) -> Vec<GroupedEmailThread> {
+    let mut by_thread = BTreeMap::<String, GroupedEmailThread>::new();
+    for email in messages {
+        let key = email.thread_key();
+        let thread = email.to_thread();
+        match by_thread.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let group = entry.get_mut();
+                if thread.last_message_at > group.thread.last_message_at {
+                    group.thread.last_message_at = thread.last_message_at;
+                }
+                group.thread.participants.extend(thread.participants);
+                dedupe_contacts(&mut group.thread.participants);
+                group.messages.push(email);
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(GroupedEmailThread {
+                    thread,
+                    messages: vec![email],
+                });
+            }
+        }
+    }
+    by_thread.into_values().collect()
+}
+
+fn email_address_matches(address: &EmailAddress, needle: &str) -> bool {
+    ThreadFilter::matches_text(&address.address, needle)
+        || address
+            .name
+            .as_deref()
+            .is_some_and(|name| ThreadFilter::matches_text(name, needle))
+}
+
+fn envelope_sender_matches(email: &EmailEnvelope, needle: &str) -> bool {
+    email
+        .from
+        .iter()
+        .any(|address| email_address_matches(address, needle))
+}
+
+fn envelope_recipient_matches(email: &EmailEnvelope, needle: &str) -> bool {
+    email
+        .to
+        .iter()
+        .chain(email.cc.iter())
+        .chain(email.delivered_to.iter())
+        .any(|address| email_address_matches(address, needle))
+}
+
+fn envelope_participant_matches(email: &EmailEnvelope, needle: &str) -> bool {
+    envelope_sender_matches(email, needle) || envelope_recipient_matches(email, needle)
+}
+
+fn email_thread_matches(group: &GroupedEmailThread, filter: &ThreadFilter) -> bool {
+    let sender_and_recipient_match = match (&filter.from, &filter.to) {
+        (Some(from), Some(to)) => group.messages.iter().any(|email| {
+            envelope_sender_matches(email, from) && envelope_recipient_matches(email, to)
+        }),
+        (Some(from), None) => group
+            .messages
+            .iter()
+            .any(|email| envelope_sender_matches(email, from)),
+        (None, Some(to)) => group
+            .messages
+            .iter()
+            .any(|email| envelope_recipient_matches(email, to)),
+        (None, None) => true,
+    };
+    if !sender_and_recipient_match {
+        return false;
+    }
+    filter.query.as_deref().is_none_or(|query| {
+        group
+            .thread
+            .title
+            .as_deref()
+            .is_some_and(|title| ThreadFilter::matches_text(title, query))
+            || group.messages.iter().any(|email| {
+                email
+                    .subject
+                    .as_deref()
+                    .is_some_and(|subject| ThreadFilter::matches_text(subject, query))
+                    || envelope_participant_matches(email, query)
+            })
+    })
 }
 
 #[async_trait]
@@ -590,19 +1082,45 @@ impl MessageProvider for EmailProvider {
         &METADATA
     }
 
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>> {
+    fn forward_polling(&self) -> Option<&dyn iris_core::ForwardPolling> {
+        Some(self)
+    }
+
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>> {
+        // Thread limits count threads, not messages, and filters must see the
+        // whole newest-`max_messages` window: always read the window headers
+        // and group/filter before applying the thread cap.
         let result = self
             .fetch_messages(FetchOptions {
-                limit,
+                limit: None,
                 headers_only: true,
                 ..Default::default()
             })
             .await?;
-        let threads = threads_from_envelopes(result.messages, limit);
+        let threads = if filter.is_empty() {
+            threads_from_envelopes(result.messages, limit)
+        } else {
+            threads_from_envelopes_filtered(result.messages, filter, limit)
+        };
         self.record(
             AuditAction::Normalize,
             None,
             json!({ "operation": "list_threads", "count": threads.len() }),
+        )
+        .await?;
+        Ok(threads)
+    }
+
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        let config = self.clone();
+        let messages = tokio::task::spawn_blocking(move || config.acquisition_threads_blocking())
+            .await
+            .map_err(|error| IrisError::Transport(error.to_string()))??;
+        let threads = group_threads(messages);
+        self.record(
+            AuditAction::Normalize,
+            None,
+            json!({ "operation": "owner_acquisition", "count": threads.len() }),
         )
         .await?;
         Ok(threads)
@@ -790,6 +1308,59 @@ impl EmailReplyContext {
     }
 }
 
+#[async_trait]
+impl iris_core::ForwardPolling for EmailProvider {
+    async fn poll_messages(
+        &self,
+        thread_id: &str,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<iris_core::ForwardPollPage<Message>> {
+        let config = self.clone();
+        let thread = thread_id.to_owned();
+        let since = since.map(str::to_owned);
+        let (messages, next_since) = tokio::task::spawn_blocking(move || {
+            config.poll_messages_blocking(&thread, since.as_deref(), limit)
+        })
+        .await
+        .map_err(|error| IrisError::Transport(error.to_string()))??;
+        self.record(
+            AuditAction::Normalize,
+            Some(thread_id.to_owned()),
+            json!({ "operation": "poll_messages", "count": messages.len() }),
+        )
+        .await?;
+        Ok(iris_core::ForwardPollPage {
+            items: messages,
+            next_since,
+        })
+    }
+
+    async fn poll_threads(
+        &self,
+        since: Option<&str>,
+        limit: u32,
+    ) -> Result<iris_core::ForwardPollPage<Thread>> {
+        let config = self.clone();
+        let since = since.map(str::to_owned);
+        let (threads, next_since) = tokio::task::spawn_blocking(move || {
+            config.poll_threads_blocking(since.as_deref(), limit)
+        })
+        .await
+        .map_err(|error| IrisError::Transport(error.to_string()))??;
+        self.record(
+            AuditAction::Normalize,
+            None,
+            json!({ "operation": "poll_threads", "count": threads.len() }),
+        )
+        .await?;
+        Ok(iris_core::ForwardPollPage {
+            items: threads,
+            next_since,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EmailEnvelope {
     source_id: String,
@@ -797,6 +1368,10 @@ struct EmailEnvelope {
     from: Vec<EmailAddress>,
     to: Vec<EmailAddress>,
     cc: Vec<EmailAddress>,
+    /// Delivery-address headers (`Delivered-To`, `X-Original-To`,
+    /// `X-Delivered-To`) used only for recipient filtering; they are never
+    /// merged into the normalized thread participants.
+    delivered_to: Vec<EmailAddress>,
     date: DateTime<Utc>,
     body: String,
     attachments: Vec<Attachment>,
@@ -955,6 +1530,9 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
     let Some(parsed) = MessageParser::default().parse(raw) else {
         return parse_lossy_email(raw);
     };
+    let header_text = String::from_utf8_lossy(raw);
+    let (header_block, _) = split_headers_body(&header_text);
+    let raw_headers = parse_headers(header_block);
     let source_id = parsed
         .message_id()
         .map_or_else(|| fallback_source_id(raw), ToOwned::to_owned);
@@ -976,6 +1554,7 @@ fn parse_email(raw: &[u8]) -> EmailEnvelope {
         from: parsed.from().map_or_else(Default::default, addresses),
         to: parsed.to().map_or_else(Default::default, addresses),
         cc: parsed.cc().map_or_else(Default::default, addresses),
+        delivered_to: delivery_addresses(&raw_headers),
         date: parsed
             .date()
             .and_then(|date| Utc.timestamp_opt(date.to_timestamp(), 0).single())
@@ -1009,6 +1588,7 @@ fn parse_lossy_email(raw: &[u8]) -> EmailEnvelope {
         ),
         to: parse_address_list(first_header(&headers, "to").as_deref().unwrap_or_default()),
         cc: parse_address_list(first_header(&headers, "cc").as_deref().unwrap_or_default()),
+        delivered_to: delivery_addresses(&headers),
         date: first_header(&headers, "date")
             .and_then(|value| DateTime::parse_from_rfc2822(&value).ok())
             .map_or_else(Utc::now, |date| date.with_timezone(&Utc)),
@@ -1127,6 +1707,116 @@ fn parse_attachment_part(
     }
 }
 
+/// One text leaf selected from a message's `BODYSTRUCTURE`.
+struct TextBodySection {
+    /// Numeric IMAP section path to the leaf text part.
+    path: Vec<u32>,
+    /// `type/subtype` of the leaf.
+    content_type: String,
+    /// Optional charset parameter.
+    charset: Option<String>,
+    /// Content-Transfer-Encoding name.
+    encoding: String,
+}
+
+impl TextBodySection {
+    fn section_path(&self) -> SectionPath {
+        SectionPath::Part(self.path.clone(), None)
+    }
+
+    fn fetch_spec(&self) -> String {
+        let path = self
+            .path
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(".");
+        format!("BODY.PEEK[{path}]")
+    }
+
+    /// Decode the encoded section bytes through a synthetic one-part MIME
+    /// message so charset and transfer encoding are handled exactly like the
+    /// normal parser path without ever seeing an attachment part.
+    fn decode(&self, data: &[u8]) -> String {
+        let mut synthetic = format!("Content-Type: {}", self.content_type);
+        if let Some(charset) = &self.charset {
+            let _ = write!(synthetic, "; charset=\"{charset}\"");
+        }
+        let _ = write!(
+            synthetic,
+            "\r\nContent-Transfer-Encoding: {}\r\n\r\n",
+            self.encoding
+        );
+        let mut raw = synthetic.into_bytes();
+        raw.extend_from_slice(data);
+        let Some(parsed) = MessageParser::default().parse(&raw) else {
+            return String::from_utf8_lossy(data).into_owned();
+        };
+        parsed
+            .body_text(0)
+            .or_else(|| parsed.body_html(0))
+            .map_or_else(
+                || String::from_utf8_lossy(data).into_owned(),
+                std::borrow::Cow::into_owned,
+            )
+    }
+}
+
+/// Select the first non-attachment text leaf in a `BODYSTRUCTURE` tree.
+fn first_text_section(structure: &BodyStructure<'_>) -> Option<TextBodySection> {
+    match structure {
+        BodyStructure::Text { common, other, .. } => {
+            if common
+                .disposition
+                .as_ref()
+                .is_some_and(|disposition| disposition.ty.eq_ignore_ascii_case("attachment"))
+            {
+                return None;
+            }
+            Some(TextBodySection {
+                path: Vec::new(),
+                content_type: format!(
+                    "{}/{}",
+                    common.ty.ty.to_ascii_lowercase(),
+                    common.ty.subtype.to_ascii_lowercase()
+                ),
+                charset: content_type_param(common, "charset"),
+                encoding: transfer_encoding_name(&other.transfer_encoding).to_owned(),
+            })
+        }
+        BodyStructure::Multipart { bodies, .. } => {
+            for (index, part) in bodies.iter().enumerate() {
+                if let Some(mut section) = first_text_section(part) {
+                    section.path.insert(0, u32::try_from(index + 1).ok()?);
+                    return Some(section);
+                }
+            }
+            None
+        }
+        BodyStructure::Basic { .. } | BodyStructure::Message { .. } => None,
+    }
+}
+
+fn content_type_param(common: &BodyContentCommon<'_>, name: &str) -> Option<String> {
+    common.ty.params.as_ref().and_then(|params| {
+        params
+            .iter()
+            .find(|(param, _)| param.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim_matches('"').to_owned())
+    })
+}
+
+const fn transfer_encoding_name<'a>(encoding: &'a ContentEncoding<'_>) -> &'a str {
+    match encoding {
+        ContentEncoding::SevenBit => "7bit",
+        ContentEncoding::EightBit => "8bit",
+        ContentEncoding::Binary => "binary",
+        ContentEncoding::Base64 => "base64",
+        ContentEncoding::QuotedPrintable => "quoted-printable",
+        ContentEncoding::Other(value) => value,
+    }
+}
+
 fn split_headers_body(input: &str) -> (&str, &str) {
     input
         .split_once("\r\n\r\n")
@@ -1182,6 +1872,16 @@ fn parse_address_list(input: &str) -> Vec<EmailAddress> {
                 }
             }
         })
+        .collect()
+}
+
+/// Recipient aliases carried only by delivery headers.
+fn delivery_addresses(headers: &BTreeMap<String, Vec<String>>) -> Vec<EmailAddress> {
+    ["delivered-to", "x-original-to", "x-delivered-to"]
+        .iter()
+        .filter_map(|name| headers.get(*name))
+        .flatten()
+        .flat_map(|value| parse_address_list(value))
         .collect()
 }
 
@@ -2231,6 +2931,12 @@ mod tests {
         script.extend_from_slice(b")\r\n");
     }
 
+    fn fetch_bodystructure(script: &mut Vec<u8>, seq: u32, uid: u32, structure: &str) {
+        script.extend_from_slice(
+            format!("* {seq} FETCH (UID {uid} BODYSTRUCTURE {structure})\r\n").as_bytes(),
+        );
+    }
+
     #[test]
     fn header_only_read_fetches_body_peek_header_and_parses_threads() {
         let header = b"Message-ID: <head@example.com>\r\nSubject: header only\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
@@ -2719,5 +3425,615 @@ mod tests {
                 .is_none(),
             "a thread outside the oldest edge must not gain a reply context"
         );
+    }
+
+    #[test]
+    fn forward_poll_bootstrap_checkpoints_at_the_snapshot_final_position() {
+        let mut script = mailbox_prelude(b"* SEARCH 7 12\r\n");
+        script.extend_from_slice(b"a4 OK done\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, "thread", None, 50)
+            .expect("bootstrap succeeds");
+        assert_eq!(messages.len(), 0);
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.version, 1);
+        assert_eq!(checkpoint.uidvalidity, 42);
+        assert_eq!(checkpoint.uid, 12);
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            !commands.contains("UID FETCH"),
+            "bootstrap performs no page read: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_poll_hydrates_only_the_exact_thread_after_the_saved_uid() {
+        let header = b"Message-ID: <poll-1@example.com>\r\nSubject: poll subject\r\nFrom: Alice <alice@example.com>\r\nTo: Bob <bob@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let thread_id = parse_email(header).to_thread().id.to_string();
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let mut script = mailbox_prelude(b"* SEARCH 12 13\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_bodystructure(
+            &mut script,
+            1,
+            13,
+            r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 27 1 NIL NIL NIL NIL)"#,
+        );
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[1]", b"hello after the checkpoint");
+        script.extend_from_slice(b"a6 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &thread_id, Some(&position), 50)
+            .expect("continued poll succeeds");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].thread_id, Uuid::parse_str(&thread_id).unwrap());
+        assert_eq!(messages[0].body, "hello after the checkpoint");
+        assert_eq!(messages[0].attachments, Vec::new());
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 13);
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 13 BODY.PEEK[HEADER]"),
+            "{commands}"
+        );
+        assert!(
+            commands.contains("UID FETCH 13 BODYSTRUCTURE"),
+            "the text leaf is selected from BODYSTRUCTURE: {commands}"
+        );
+        assert!(
+            commands.contains("UID FETCH 13 BODY.PEEK[1]"),
+            "only the text leaf section is fetched: {commands}"
+        );
+        assert!(
+            !commands.contains("BODY.PEEK[]"),
+            "whole-message fetch must never acquire attachment content: {commands}"
+        );
+        assert!(
+            !commands.contains("STORE"),
+            "reader poll never mutates: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_poll_never_acquires_attachment_content() {
+        let header = b"Message-ID: <poll-attach@example.com>\r\nSubject: with attachment\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"zzz\"\r\n\r\n";
+        let thread_id = parse_email(header).to_thread().id.to_string();
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let store = Arc::new(InMemoryStore::default());
+        let provider = EmailProvider::new(
+            EmailProviderConfig {
+                imap_host: "imap.example.com".into(),
+                smtp_host: "smtp.example.com".into(),
+                username: "user".into(),
+                password: "pass".into(),
+                from: "sender@example.com".into(),
+                ..EmailProviderConfig::default()
+            },
+            store.clone(),
+        )
+        .expect("provider builds");
+        let mut script = mailbox_prelude(b"* SEARCH 12 13\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_bodystructure(
+            &mut script,
+            1,
+            13,
+            r#"(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 24 1 NIL NIL NIL NIL)("APPLICATION" "OCTET-STREAM" ("NAME" "secret.bin") NIL NIL "BASE64" 16 NIL ("ATTACHMENT" ("FILENAME" "secret.bin")) NIL NIL) "MIXED" ("BOUNDARY" "zzz") NIL NIL NIL)"#,
+        );
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[1]", b"the allowed text body");
+        script.extend_from_slice(b"a6 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let (messages, _next) = provider
+            .poll_messages_from_session(&mut session, &thread_id, Some(&position), 50)
+            .expect("continued poll succeeds");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].body, "the allowed text body");
+        assert_eq!(messages[0].attachments, Vec::new());
+        assert!(
+            store.entries.lock().unwrap().is_empty(),
+            "reader poll must never persist attachment bytes"
+        );
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 13 BODY.PEEK[1]"),
+            "the text leaf section is fetched: {commands}"
+        );
+        assert!(
+            !commands.contains("BODY.PEEK[2]") && !commands.contains("BODY.PEEK[]"),
+            "the attachment part must never be fetched: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_thread_poll_fetches_at_most_limit_plus_one_candidates() {
+        let header = |id: &str| -> Vec<u8> {
+            format!(
+                "Message-ID: <{id}@example.com>\r\nSubject: {id}\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14 15 16 17 18\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", &header("c13"));
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", &header("c14"));
+        fetch_literal(&mut script, 3, 15, "BODY[HEADER]", &header("c15"));
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let (threads, next) = provider
+            .poll_threads_from_session(&mut session, Some(&position), 2)
+            .expect("thread poll succeeds");
+        assert_eq!(threads.len(), 2, "only the page limit is emitted");
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 14, "checkpoint is the final emitted item");
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 13,14,15 BODY.PEEK[HEADER]"),
+            "a limited poll fetches at most limit + 1 candidates: {commands}"
+        );
+        assert!(
+            !commands.contains(" 16") && !commands.contains(" 17") && !commands.contains(" 18"),
+            "no fetch beyond the limit + 1 bound: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_message_poll_stops_after_limit_plus_one_thread_matches() {
+        let matching = |subject: &str, date: &str| -> Vec<u8> {
+            format!(
+                "Message-ID: <poll-bound@example.com>\r\nReferences: <poll-bound@example.com>\r\nSubject: {subject}\r\nFrom: Alice <alice@example.com>\r\nDate: {date}\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let unrelated = b"Message-ID: <other-thread@example.com>\r\nSubject: other\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 11:00:00 +0000\r\n\r\n";
+        let first = matching("first", "Tue, 14 Jul 2026 12:00:00 +0000");
+        let second = matching("second", "Tue, 14 Jul 2026 13:00:00 +0000");
+        let thread_id = parse_email(unrelated).to_thread().id.to_string();
+        let bound_thread_id = parse_email(&first).to_thread().id.to_string();
+        assert_ne!(thread_id, bound_thread_id);
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let provider = EmailProvider::new(
+            EmailProviderConfig {
+                imap_host: "imap.example.com".into(),
+                smtp_host: "smtp.example.com".into(),
+                username: "user".into(),
+                password: "pass".into(),
+                from: "sender@example.com".into(),
+                page_size: 1,
+                ..EmailProviderConfig::default()
+            },
+            test_store(),
+        )
+        .expect("provider builds");
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14 15 16 17\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", unrelated);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 14, "BODY[HEADER]", &first);
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 15, "BODY[HEADER]", &second);
+        script.extend_from_slice(b"a6 OK FETCH completed\r\n");
+        fetch_bodystructure(
+            &mut script,
+            1,
+            14,
+            r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 24 1 NIL NIL NIL NIL)"#,
+        );
+        script.extend_from_slice(b"a7 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 14, "BODY[1]", b"only the first match");
+        script.extend_from_slice(b"a8 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &bound_thread_id, Some(&position), 1)
+            .expect("continued poll succeeds");
+        assert_eq!(messages.len(), 1, "only the page limit is emitted");
+        assert_eq!(messages[0].body, "only the first match");
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 14, "checkpoint is the final emitted item");
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        for uid in [13, 14, 15] {
+            assert!(
+                commands.contains(&format!("UID FETCH {uid} BODY.PEEK[HEADER]")),
+                "candidate {uid} is scanned: {commands}"
+            );
+        }
+        assert!(
+            !commands.contains("UID FETCH 16") && !commands.contains("UID FETCH 17"),
+            "the scan stops after limit + 1 matching candidates: {commands}"
+        );
+        assert!(
+            !commands.contains("BODY.PEEK[]"),
+            "reader poll never acquires a whole message: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_message_poll_zero_match_retains_the_exact_cursor() {
+        // Design ruling (see `poll_messages_from_session`): candidate changes
+        // are the messages visible to this operation's stream, i.e. thread
+        // matches. A quiet thread behind unrelated traffic performs the header
+        // scan and emits nothing, retaining the exact supplied cursor; the
+        // same cursor later picks up the next matching message (no skip).
+        let noise = |id: &str| -> Vec<u8> {
+            format!(
+                "Message-ID: <{id}@example.com>\r\nSubject: unrelated\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 13:00:00 +0000\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let quiet = b"Message-ID: <quiet-thread@example.com>\r\nSubject: quiet\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 14:00:00 +0000\r\n\r\n";
+        let quiet_thread_id = parse_email(quiet).to_thread().id.to_string();
+        assert_ne!(
+            quiet_thread_id,
+            parse_email(&noise("n13")).to_thread().id.to_string(),
+            "fixture must use a distinct thread"
+        );
+        let position = EmailProvider::forward_position(Some(42), 12);
+        let provider = EmailProvider::new(
+            EmailProviderConfig {
+                imap_host: "imap.example.com".into(),
+                smtp_host: "smtp.example.com".into(),
+                username: "user".into(),
+                password: "pass".into(),
+                from: "sender@example.com".into(),
+                page_size: 2,
+                ..EmailProviderConfig::default()
+            },
+            test_store(),
+        )
+        .expect("provider builds");
+
+        // First poll: four unrelated messages after the cursor, no match.
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14 15 16\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", &noise("n13"));
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", &noise("n14"));
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 15, "BODY[HEADER]", &noise("n15"));
+        fetch_literal(&mut script, 2, 16, "BODY[HEADER]", &noise("n16"));
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        let (mut session, written) = scripted_session(script);
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &quiet_thread_id, Some(&position), 2)
+            .expect("zero-match poll succeeds");
+        assert!(messages.is_empty(), "no thread match is emitted");
+        assert_eq!(
+            next, position,
+            "a zero-match poll returns the exact supplied cursor"
+        );
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 13,14 BODY.PEEK[HEADER]")
+                && commands.contains("UID FETCH 15,16 BODY.PEEK[HEADER]"),
+            "the quiet thread scans the unmatched headers: {commands}"
+        );
+        assert!(
+            !commands.contains("BODYSTRUCTURE")
+                && !commands.contains("BODY.PEEK[1]")
+                && !commands.contains("BODY.PEEK[]"),
+            "a zero-match poll acquires no body content: {commands}"
+        );
+
+        // Second poll with the same cursor: the thread's next message appears
+        // after the same unrelated traffic and is emitted with a new position.
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14 15 16 17\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", &noise("n13"));
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", &noise("n14"));
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 15, "BODY[HEADER]", &noise("n15"));
+        fetch_literal(&mut script, 2, 16, "BODY[HEADER]", &noise("n16"));
+        script.extend_from_slice(b"a5 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 17, "BODY[HEADER]", quiet);
+        script.extend_from_slice(b"a6 OK FETCH completed\r\n");
+        fetch_bodystructure(
+            &mut script,
+            1,
+            17,
+            r#"("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 24 1 NIL NIL NIL NIL)"#,
+        );
+        script.extend_from_slice(b"a7 OK FETCH completed\r\n");
+        fetch_literal(&mut script, 1, 17, "BODY[1]", b"quiet thread body");
+        script.extend_from_slice(b"a8 OK FETCH completed\r\n");
+        let (mut session, _written) = scripted_session(script);
+        let (messages, next) = provider
+            .poll_messages_from_session(&mut session, &quiet_thread_id, Some(&position), 2)
+            .expect("later matching poll succeeds");
+        assert_eq!(messages.len(), 1, "the next matching message is emitted");
+        assert_eq!(messages[0].body, "quiet thread body");
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 17, "the checkpoint advances to the match");
+    }
+
+    #[test]
+    fn forward_poll_uidvalidity_change_is_rejected_before_listing() {
+        let script = mailbox_prelude(b"* SEARCH 13\r\n");
+        let (mut session, written) = scripted_session(script);
+        let provider = test_provider();
+        let stale = EmailProvider::forward_position(Some(41), 12);
+        let error = provider
+            .poll_messages_from_session(&mut session, "thread", Some(&stale), 50)
+            .expect_err("epoch change is rejected");
+        assert!(matches!(error, IrisError::ForwardCursorEpochChanged));
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            !commands.contains("UID FETCH"),
+            "no listing after epoch mismatch: {commands}"
+        );
+    }
+
+    #[test]
+    fn forward_thread_poll_emits_ordered_duplicate_snapshots() {
+        let first_header = b"Message-ID: <thread-a@example.com>\r\nSubject: same thread\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n";
+        let second_header = b"Message-ID: <thread-a@example.com>\r\nSubject: same thread\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 13:00:00 +0000\r\n\r\n";
+        let position = { EmailProvider::forward_position(Some(42), 12) };
+        let mut script = mailbox_prelude(b"* SEARCH 12 13 14\r\n");
+        fetch_literal(&mut script, 1, 13, "BODY[HEADER]", first_header);
+        fetch_literal(&mut script, 2, 14, "BODY[HEADER]", second_header);
+        script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        let (mut session, _written) = scripted_session(script);
+        let provider = test_provider();
+        let (threads, next) = provider
+            .poll_threads_from_session(&mut session, Some(&position), 50)
+            .expect("thread poll succeeds");
+        assert_eq!(threads.len(), 2, "one snapshot per source position");
+        assert_eq!(
+            threads[0].id, threads[1].id,
+            "duplicate thread observations are honest"
+        );
+        assert!(threads[0].last_message_at < threads[1].last_message_at);
+        let checkpoint = EmailProvider::parse_forward_position(&next).expect("checkpoint");
+        assert_eq!(checkpoint.uid, 14);
+    }
+
+    #[test]
+    fn owner_acquisition_walks_all_uids_and_keeps_threads_outside_the_display_window() {
+        let header = |uid: u32| -> Vec<u8> {
+            format!(
+                "Message-ID: <acq-{uid}@example.com>\r\nSubject: acq {uid}\r\nFrom: Alice <alice@example.com>\r\nDate: Tue, 14 Jul 2026 12:00:00 +0000\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        let mut search = String::from("* SEARCH");
+        for uid in 1..=60 {
+            let _ = write!(search, " {uid}");
+        }
+        search.push_str("\r\n");
+
+        let mut script = mailbox_prelude(search.as_bytes());
+        let mut seq = 1;
+        for chunk in 0..6 {
+            for uid in (chunk * 10 + 1)..=(chunk * 10 + 10) {
+                fetch_literal(&mut script, seq, uid, "BODY[HEADER]", &header(uid));
+                seq += 1;
+            }
+            script.extend_from_slice(format!("a{} OK FETCH completed\r\n", 4 + chunk).as_bytes());
+        }
+        let (mut session, written) = scripted_session(script);
+        // `max_messages` is the configurable form of the default 500-message
+        // window; a 10-message window makes the old thread unambiguously
+        // outside it while >50 threads exercises the display cap too.
+        let messages = EmailProvider::acquisition_threads_from_session(&mut session, "INBOX", 10)
+            .expect("exhaustive acquisition succeeds");
+        let threads = group_threads(messages);
+        assert_eq!(threads.len(), 60, "every observed thread is acquired");
+        let oldest = parse_email(&header(1)).to_thread().id;
+        assert!(
+            threads.iter().any(|thread| thread.id == oldest),
+            "a thread outside the display window is still acquired"
+        );
+        let commands = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        assert!(
+            commands.contains("UID FETCH 1,2,3,4,5,6,7,8,9,10 BODY.PEEK[HEADER]"),
+            "every UID is walked, not the newest window: {commands}"
+        );
+        assert!(
+            !commands.contains("BODY.PEEK[]") && !commands.contains("BODY.PEEK[TEXT]"),
+            "acquisition reads headers only: {commands}"
+        );
+
+        // The bounded display listing drops the old thread; a certificate
+        // must never be published from that listing.
+        let mut listing_script = mailbox_prelude(search.as_bytes());
+        for (seq, uid) in (1_u32..).zip(51..=60) {
+            fetch_literal(&mut listing_script, seq, uid, "BODY[HEADER]", &header(uid));
+        }
+        listing_script.extend_from_slice(b"a4 OK FETCH completed\r\n");
+        let (mut listing_session, _written) = scripted_session(listing_script);
+        let window = EmailProvider::fetch_messages_from_session(
+            &mut listing_session,
+            "INBOX",
+            &FetchOptions {
+                limit: None,
+                headers_only: true,
+                ..Default::default()
+            },
+            10,
+            10,
+        )
+        .expect("listing window fetch succeeds");
+        let listed = threads_from_envelopes(window.messages, None);
+        assert!(
+            listed.iter().all(|thread| thread.id != oldest),
+            "the bounded listing cannot see the old thread"
+        );
+    }
+    fn listing_header(
+        id: &str,
+        from: &str,
+        to: &str,
+        subject: &str,
+        date: &str,
+        extra: &str,
+    ) -> Vec<u8> {
+        format!(
+            "Message-ID: <{id}>\r\nFrom: {from}\r\nTo: {to}\r\n{extra}Subject: {subject}\r\nDate: {date}\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn thread_filters_keep_sender_and_recipient_roles_separate() {
+        let first = parse_email(&listing_header(
+            "m1@example.com",
+            "Alice <alice@example.com>",
+            "Bob <bob@example.com>",
+            "Invoice alpha",
+            "Tue, 14 Jul 2026 12:00:00 +0000",
+            "Delivered-To: team-alias@example.com\r\n",
+        ));
+        let second = parse_email(&listing_header(
+            "m2@example.com",
+            "Bob <bob@example.com>",
+            "Alice <alice@example.com>",
+            "Re: Invoice alpha",
+            "Tue, 14 Jul 2026 12:01:00 +0000",
+            "",
+        ));
+        let messages = vec![first, second];
+
+        let to_bob = ThreadFilter {
+            to: Some("bob".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages.clone(), &to_bob, None);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "m1@example.com");
+
+        let from_bob = ThreadFilter {
+            from: Some("bob".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages.clone(), &from_bob, None);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "m2@example.com");
+
+        let to_alias = ThreadFilter {
+            to: Some("team-alias".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            threads_from_envelopes_filtered(messages.clone(), &to_alias, None).len(),
+            1,
+            "a delivery-address alias must match to"
+        );
+        let from_alias = ThreadFilter {
+            from: Some("team-alias".into()),
+            ..Default::default()
+        };
+        assert!(
+            threads_from_envelopes_filtered(messages.clone(), &from_alias, None).is_empty(),
+            "a recipient alias must not match from"
+        );
+
+        let same_message = ThreadFilter {
+            from: Some("alice".into()),
+            to: Some("bob".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages.clone(), &same_message, None);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].source_id, "m1@example.com");
+
+        let no_single_message = ThreadFilter {
+            from: Some("alice".into()),
+            to: Some("alice".into()),
+            ..Default::default()
+        };
+        assert!(
+            threads_from_envelopes_filtered(messages.clone(), &no_single_message, None).is_empty(),
+            "from and to must be satisfied by one single message"
+        );
+
+        let query = ThreadFilter {
+            query: Some("INVOICE".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            threads_from_envelopes_filtered(messages, &query, None).len(),
+            2,
+            "query must be case-insensitive over subjects"
+        );
+    }
+
+    #[test]
+    fn thread_limit_counts_threads_not_messages() {
+        let mut messages = Vec::new();
+        for thread_index in 0..5 {
+            let root = format!("root-{thread_index}@example.com");
+            for message_index in 0..4 {
+                let id = if message_index == 0 {
+                    root.clone()
+                } else {
+                    format!("reply-{thread_index}-{message_index}@example.com")
+                };
+                let references = if message_index == 0 {
+                    String::new()
+                } else {
+                    format!("References: <{root}>\r\n")
+                };
+                messages.push(parse_email(&listing_header(
+                    &id,
+                    "Alice <alice@example.com>",
+                    "Bob <bob@example.com>",
+                    &format!("thread {thread_index}"),
+                    &format!(
+                        "Tue, 14 Jul 2026 12:{:02}:00 +0000",
+                        thread_index * 4 + message_index
+                    ),
+                    &references,
+                )));
+            }
+        }
+        for index in 0..25 {
+            messages.push(parse_email(&listing_header(
+                &format!("older-{index}@example.com"),
+                "Alice <alice@example.com>",
+                "Bob <bob@example.com>",
+                &format!("older {index}"),
+                &format!("Tue, 14 Jul 2026 10:{index:02}:00 +0000"),
+                "",
+            )));
+        }
+
+        assert_eq!(
+            threads_from_envelopes(messages.clone(), Some(20)).len(),
+            20,
+            "limit counts threads even when the newest 20 messages form only 5 threads"
+        );
+        assert_eq!(
+            threads_from_envelopes(messages, None).len(),
+            30,
+            "the window holds all 30 threads"
+        );
+    }
+
+    #[test]
+    fn filter_reaches_a_thread_beyond_the_newest_page() {
+        let mut messages = Vec::new();
+        for index in 0..60 {
+            messages.push(parse_email(&listing_header(
+                &format!("topic-{index}@example.com"),
+                "Alice <alice@example.com>",
+                "Bob <bob@example.com>",
+                &format!("topic {index:02}"),
+                &format!(
+                    "Tue, 14 Jul 2026 12:{:02}:{:02} +0000",
+                    index / 60,
+                    index % 60
+                ),
+                "",
+            )));
+        }
+        let filter = ThreadFilter {
+            query: Some("topic 59".into()),
+            ..Default::default()
+        };
+        let threads = threads_from_envelopes_filtered(messages, &filter, Some(20));
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].title.as_deref(), Some("topic 59"));
     }
 }

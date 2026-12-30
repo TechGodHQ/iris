@@ -1,21 +1,27 @@
 # Iris
 
-> LLM-first, source-agnostic messaging system. Normalize messages from Telegram, SMS, WhatsApp, Email, and more into a unified API. Self-hostable. MIT.
+> One API for your Telegram, SMS and email. Read and send from a CLI, an HTTP API or MCP. Self-hosted. MIT.
 
 ## Why
 
-Managing messages across Telegram, SMS, Email, WhatsApp, Instagram, and a dozen other platforms is painful. Each has its own API, its own data model, its own auth flow. Iris fixes this by normalizing everything into a single, queryable interface — designed for agents and humans alike.
+Every messaging service has its own API, its own data model and its own login. Iris puts them behind one interface, so you or your agents can read and send messages without learning each one.
 
-Point Iris at your messaging sources. Query all of them through one API — via CLI, HTTP, or MCP. Build providers for new sources without touching core logic.
+## Sources
+
+- **Telegram:** through a bot, so Iris sees the chats your bot is in.
+- **Email:** over IMAP and SMTP, with as many mailboxes as you want.
+- **SMS:** through Termux:API on an Android phone over SSH, reading and sending.
+
+To add another source, you implement one Rust trait.
 
 ## Features
 
-- **Unified model**: Every message from every source becomes the same shape — `Message`, `Thread`, `Contact`.
-- **Source-agnostic queries**: Ask for "all unread threads" without caring whether they came from Telegram or SMS.
-- **LLM-first**: Designed for agent consumption. MCP surface, structured JSON, capability advertisement.
-- **Code generation**: CLI, HTTP, and MCP surfaces are generated from a single API definition. No drift.
-- **Self-hostable**: MIT licensed, no cloud dependencies, runs anywhere Rust runs.
-- **Extensible**: Adding a provider = implementing one trait.
+- **One shape:** every message comes back as the same `Message`, `Thread` and `Contact`, whatever the source.
+- **One query:** list threads from every source at once, or filter them by sender, recipient or subject.
+- **Built for agents:** MCP tools, structured JSON, and each source reports what it can do.
+- **One definition:** the CLI, HTTP API, MCP tools and TypeScript client are generated from the same file.
+- **Audit log:** sends are recorded in a hash-chained log, so you can tell if an entry was changed.
+- **Self-hosted:** run it from the Docker image or build it with Cargo.
 
 Herdr workstation events can be bridged to Iris's existing authenticated
 `POST /ingest` contract by the separate `iris-herdr-bridge` daemon. See
@@ -431,10 +437,10 @@ rejected without being exposed or rewritten.
          └────┬────┘─────────┘
               ▼
         iris-core (MessageProvider trait + models)
-              │
-    ┌─────────┼──────────┐
-    ▼         ▼          ▼
- Telegram    SMS      Email    ...more providers
+               │
+        ┌──────┴──────┐
+        ▼             ▼
+    Telegram        Email    ...more providers
 ```
 
 ### Workspace Crates
@@ -444,7 +450,7 @@ rejected without being exposed or rewritten.
 | `iris-core` | Domain model + `MessageProvider` trait (zero I/O deps) |
 | `iris-audit` | Local filesystem hash-chained audit log |
 | `iris-storage` | Local filesystem attachment and ingest storage |
-| `iris-providers` | Provider implementations (Telegram, SMS, Email, ...) |
+| `iris-providers` | Provider implementations (Telegram, Email, ...) |
 | `iris-server` | Axum HTTP server (REST API) |
 | `iris-cli` | Command-line interface (clap) |
 | `iris-mcp` | MCP server surface |

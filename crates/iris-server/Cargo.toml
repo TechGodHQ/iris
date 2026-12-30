@@ -28,7 +28,7 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 uuid = { workspace = true }
 getrandom = "0.3"
-hydra-mcp-http = { git = "https://github.com/TechGodHQ/hydra.git", tag = "v0.4.2" }
+hydra-mcp-http = { git = "https://github.com/TechGodHQ/hydra.git", rev = "4a5b3a0a49bf86a47f0a8eb706b9102e9d603b0f" }
 
 [dev-dependencies]
 async-trait = { workspace = true }

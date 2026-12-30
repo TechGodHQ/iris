@@ -12,12 +12,18 @@ pub enum GeneratedCommand {
     ListThreads(ListThreadsArgs),
     /// List contacts across configured provider instances. Each result includes `provider_instance`, the exact configured instance that owns it.
     ListContacts(ListContactsArgs),
+    /// List every configured provider instance so clients can offer a complete mailbox and source picker. Each result carries the configured instance id, its static provider type, its display name and its capabilities; no credentials, usernames, addresses or hosts are returned.
+    Providers(ProvidersArgs),
     /// List retained messages in one exact thread from Iris-managed durable storage. Returns one immutable snapshot page and never calls a messaging provider.
     ListMessagesV2(ListMessagesV2Args),
     /// List retained threads from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
     ListThreadsV2(ListThreadsV2Args),
     /// List retained contacts from Iris-managed durable storage. Returns one immutable snapshot page with honest coverage and never calls a messaging provider.
     ListContactsV2(ListContactsV2Args),
+    /// Forward-poll normalized messages in one exact thread using opaque `since` continuations. Hydrate with `list_messages` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, and cursors are opaque, deployment-bound and not portable. Pages return at most `limit` items plus the next checkpoint.
+    PollMessages(PollMessagesArgs),
+    /// Forward-poll ordered thread-change observations for one exact configured provider instance. Hydrate with `list_threads` first if current history is needed, then call without `since` to bootstrap: the response always has `items: []` and a non-null `next_since` checkpoint at the snapshot's final position. Persist `next_since` and replay it unchanged; a poll returns only changes strictly after the saved position, an empty page returns the same checkpoint, the same thread may appear more than once in provider order, and cursors are opaque, deployment-bound and not portable. There is no aggregate multi-provider checkpoint.
+    PollThreads(PollThreadsArgs),
     /// Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.
     SendMessage(SendMessageArgs),
     /// Query tamper-evident provider audit events.
@@ -36,9 +42,12 @@ impl GeneratedCommand {
             Self::ListMessages(_) => "list_messages",
             Self::ListThreads(_) => "list_threads",
             Self::ListContacts(_) => "list_contacts",
+            Self::Providers(_) => "list_providers",
             Self::ListMessagesV2(_) => "list_messages_v2",
             Self::ListThreadsV2(_) => "list_threads_v2",
             Self::ListContactsV2(_) => "list_contacts_v2",
+            Self::PollMessages(_) => "poll_messages",
+            Self::PollThreads(_) => "poll_threads",
             Self::SendMessage(_) => "send_message",
             Self::AuditQuery(_) => "audit_query",
             Self::IngestBatch(_) => "ingest_batch",
@@ -50,11 +59,14 @@ impl GeneratedCommand {
     pub fn parameters_json(&self) -> serde_json::Value {
         match self {
             Self::ListMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "before": args.before.clone(), "provider_instance": args.provider_instance.clone()}),
-            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone()}),
+            Self::ListThreads(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone(), "provider_instance": args.provider_instance.clone(), "from": args.from.clone(), "to": args.to.clone(), "query": args.query.clone()}),
             Self::ListContacts(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::Providers(_args) => serde_json::json!({}),
             Self::ListMessagesV2(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListThreadsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
             Self::ListContactsV2(args) => serde_json::json!({"limit": args.limit.clone(), "cursor": args.cursor.clone()}),
+            Self::PollMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "since": args.since.clone(), "limit": args.limit.clone()}),
+            Self::PollThreads(args) => serde_json::json!({"provider_instance": args.provider_instance.clone(), "since": args.since.clone(), "limit": args.limit.clone()}),
             Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "subject": args.subject.clone(), "html": args.html.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
             Self::AuditQuery(args) => serde_json::json!({"provider": args.provider.clone(), "action": args.action.clone(), "since": args.since.clone(), "until": args.until.clone(), "source_id": args.source_id.clone(), "limit": args.limit.clone()}),
             Self::IngestBatch(args) => serde_json::json!({"batch": args.batch.clone()}),
@@ -90,6 +102,15 @@ pub struct ListThreadsArgs {
     /// Exact configured provider instance id from `GET /providers`; when set, returns only that instance's threads.
     #[arg(long)]
     pub provider_instance: Option<String>,
+    /// Case-insensitive substring match on the name or address of a message's sender.
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Case-insensitive substring match on the name or address of a message's recipient; for email this includes To, Cc and delivery-address headers.
+    #[arg(long)]
+    pub to: Option<String>,
+    /// Case-insensitive substring match on the thread title/subject or any participant's name or address.
+    #[arg(long)]
+    pub query: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -100,6 +121,10 @@ pub struct ListContactsArgs {
     /// Contact ID cursor; returns contacts after this ID in deterministic sort order.
     #[arg(long)]
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct ProvidersArgs {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]
@@ -132,6 +157,31 @@ pub struct ListContactsV2Args {
     /// Opaque durable cursor returned by the previous page; omit to open a new snapshot.
     #[arg(long)]
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct PollMessagesArgs {
+    /// Exact Iris thread ID to poll. Ownership resolves only from the authoritative owner index.
+    pub thread_id: String,
+    /// Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Maximum number of changes to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Args)]
+pub struct PollThreadsArgs {
+    /// Exact configured provider instance id from `GET /providers`; thread polling permits no aggregate checkpoint.
+    #[arg(long)]
+    pub provider_instance: String,
+    /// Opaque continuation returned as `next_since` by the previous poll; omit to bootstrap.
+    #[arg(long)]
+    pub since: Option<String>,
+    /// Maximum number of changes to return (1-200; default 50).
+    #[arg(long)]
+    pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Args)]

@@ -8,10 +8,13 @@ pub mod audit;
 pub mod credential_policy;
 pub mod error;
 pub mod forward_cursor;
+pub mod forward_cursor_cipher;
+pub mod forward_poll;
 pub mod ingest;
 pub mod launcher;
 pub mod model;
 pub mod outbound;
+pub mod outbound_capture;
 pub mod owner_index;
 pub mod provider;
 pub mod realtime;
@@ -26,6 +29,15 @@ pub use error::{IrisError, Result};
 pub use forward_cursor::{
     BindingField, FORWARD_CURSOR_BINDING_VERSION, ForwardCursorBinding, ForwardCursorError,
     ForwardPollOperation, MAX_BINDING_FIELD_BYTES,
+};
+pub use forward_cursor_cipher::{
+    CURSOR_PLAINTEXT_VERSION, CURSOR_TOKEN_VERSION, CursorKey, CursorKeyError, ForwardCursorCipher,
+    ForwardCursorCryptoError, ForwardCursorKeys, MAX_CURSOR_PLAINTEXT_BYTES,
+    MAX_CURSOR_TOKEN_BYTES, MAX_KEY_ID_BYTES,
+};
+pub use forward_poll::{
+    DEFAULT_FORWARD_POLL_LIMIT, ForwardPollPage, ForwardPolling, MAX_FORWARD_POLL_LIMIT,
+    TrustedOwnerIndex,
 };
 pub use ingest::{
     INGEST_SCOPE_SCHEMA_VERSION, INGESTED_INBOX_V1_NAMESPACE, IngestBatch, IngestCursor,
@@ -44,12 +56,19 @@ pub use launcher::{
 };
 pub use model::{Attachment, Contact, Message, MessageKind, Thread};
 pub use outbound::{OutboundAttachment, OutboundMessage, ResolvedAttachment};
+pub use outbound_capture::{
+    AcceptedOutboundIdentity, AcceptedOutboundResult, OUTBOUND_CAPTURE_SCHEMA_VERSION,
+    OutboundCapture, OutboundCaptureConflict, OutboundCaptureFailure, OutboundCaptureIdentity,
+    OutboundCaptureOutcome, OutboundCaptureWriter, ReconciliationKey,
+};
 pub use owner_index::{
     OWNER_INDEX_SCHEMA_VERSION, OwnerBinding, OwnerCandidate, OwnerCoverageCertificate, OwnerIndex,
     OwnerIndexError, OwnerInstanceRef, OwnerProvenance, OwnerRecord, OwnerRecordState,
     OwnerResolution, TrustedOwnerObservation,
 };
-pub use provider::{MessageProvider, ProviderCapability, ProviderMetadata};
+pub use provider::{
+    MessageProvider, ProviderCapability, ProviderDescriptor, ProviderMetadata, ThreadFilter,
+};
 pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
     RealtimeEventKind, RealtimeState, RealtimeStatus,

@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
 use crate::outbound::OutboundMessage;
 use crate::{Contact, Message, MessageStream, RealtimeStatus, Result, Thread};
@@ -21,10 +22,31 @@ pub enum ProviderCapability {
     ListContacts,
     /// Supports real-time message reception (webhooks, polling, streaming).
     ReceiveRealtime,
+    /// Supports ordered forward polling with an opaque continuation.
+    ForwardPolling,
     /// Supports marking messages as read.
     MarkRead,
     /// Supports deletion of messages.
     DeleteMessages,
+}
+
+impl ProviderCapability {
+    /// The stable lowercase token exposed by the generated `list_providers`
+    /// operation and its CLI, HTTP, MCP and TypeScript projections.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ListMessages => "list_messages",
+            Self::SendMessages => "send_messages",
+            Self::SendAttachments => "send_attachments",
+            Self::ListThreads => "list_threads",
+            Self::ListContacts => "list_contacts",
+            Self::ReceiveRealtime => "receive_realtime",
+            Self::ForwardPolling => "forward_polling",
+            Self::MarkRead => "mark_read",
+            Self::DeleteMessages => "delete_messages",
+        }
+    }
 }
 
 /// Static metadata about a provider.
@@ -43,6 +65,122 @@ impl ProviderMetadata {
     pub fn has_realtime(&self) -> bool {
         self.capabilities
             .contains(&ProviderCapability::ReceiveRealtime)
+    }
+}
+
+/// One configured provider instance as reported by the generated
+/// `list_providers` operation.
+///
+/// The shape carries only discovery data: the configured instance id, its
+/// static provider type, its display name and its capability tokens. It never
+/// carries credentials, usernames, addresses or hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderDescriptor {
+    /// Configured provider instance id (for example `email.ops-codefold`).
+    pub id: String,
+    /// Static provider type (for example `email`).
+    pub provider_type: String,
+    /// Human-readable provider name.
+    pub name: String,
+    /// Capability tokens supported by this instance, in declaration order.
+    pub capabilities: Vec<String>,
+}
+
+impl ProviderDescriptor {
+    /// Describe one configured provider instance from its live metadata.
+    #[must_use]
+    pub fn from_provider(provider: &dyn MessageProvider) -> Self {
+        let metadata = provider.metadata();
+        Self {
+            id: provider.id().to_owned(),
+            provider_type: metadata.id.to_owned(),
+            name: metadata.name.to_owned(),
+            capabilities: metadata
+                .capabilities
+                .iter()
+                .map(|capability| capability.as_str().to_owned())
+                .collect(),
+        }
+    }
+}
+
+/// Optional case-insensitive substring filters for thread listings.
+///
+/// All three fields are combined with AND. A provider that knows which message
+/// a thread's sender and recipient belong to must require a single message to
+/// satisfy both `from` and `to`; `query` matches the thread title/subject or
+/// any participant. A source with no recipient data never matches `to`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadFilter {
+    /// Match the name or address of a message's sender.
+    pub from: Option<String>,
+    /// Match the name or address of a message's recipient.
+    pub to: Option<String>,
+    /// Match the thread title/subject or any participant's name or address.
+    pub query: Option<String>,
+}
+
+impl ThreadFilter {
+    /// Whether no filter is active.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none() && self.query.is_none()
+    }
+
+    /// Case-insensitive substring match.
+    #[must_use]
+    pub fn matches_text(value: &str, needle: &str) -> bool {
+        value.to_lowercase().contains(&needle.to_lowercase())
+    }
+
+    /// Whether a contact's display name, source id or known address metadata
+    /// matches `needle`.
+    #[must_use]
+    pub fn contact_matches(contact: &crate::Contact, needle: &str) -> bool {
+        contact
+            .display_name
+            .as_deref()
+            .is_some_and(|name| Self::matches_text(name, needle))
+            || Self::matches_text(&contact.source_id, needle)
+            || ["email", "address", "phone", "username"].iter().any(|key| {
+                contact
+                    .metadata
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| Self::matches_text(value, needle))
+            })
+    }
+
+    /// Generic fallback for providers that do not expose sender/recipient
+    /// roles. `from` and `query` inspect the thread participants; `to` never
+    /// matches because this fallback has no recipient information.
+    #[must_use]
+    pub fn matches_thread(&self, thread: &crate::Thread) -> bool {
+        if self.to.is_some() {
+            return false;
+        }
+        if let Some(from) = &self.from
+            && !thread
+                .participants
+                .iter()
+                .any(|contact| Self::contact_matches(contact, from))
+        {
+            return false;
+        }
+        if let Some(query) = &self.query {
+            let title_matches = thread
+                .title
+                .as_deref()
+                .is_some_and(|title| Self::matches_text(title, query));
+            let participant_matches = thread
+                .participants
+                .iter()
+                .any(|contact| Self::contact_matches(contact, query));
+            if !title_matches && !participant_matches {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -67,8 +205,11 @@ pub trait MessageProvider: Send + Sync {
     /// List threads (conversations) from this provider.
     ///
     /// Returns threads ordered by `last_message_at` descending.
-    /// `limit` caps the result count; providers may return fewer.
-    async fn list_threads(&self, limit: Option<u32>) -> Result<Vec<Thread>>;
+    /// `limit` caps the returned thread count; `None` means every thread in
+    /// the provider's read window. Filtering happens before the limit, and a
+    /// provider that can identify message sender and recipient roles requires
+    /// one single message to satisfy both `from` and `to`.
+    async fn list_threads(&self, limit: Option<u32>, filter: &ThreadFilter) -> Result<Vec<Thread>>;
 
     /// List messages in a thread, optionally paginated by time cursor.
     ///
@@ -126,6 +267,33 @@ pub trait MessageProvider: Send + Sync {
         RealtimeStatus::inactive()
     }
 
+    /// The optional ordered forward-poll capability.
+    ///
+    /// Providers that cannot guarantee an immutable, totally ordered source
+    /// position keep the default `None` and reject polling with
+    /// `forward_poll_unsupported` before any page read.
+    fn forward_polling(&self) -> Option<&dyn crate::forward_poll::ForwardPolling> {
+        None
+    }
+
+    /// Exhaustive thread snapshot for trusted owner-index acquisition.
+    ///
+    /// This is a server acquisition, not a display listing: it must observe
+    /// every thread on the configured instance and must not apply the
+    /// `list_threads` display or message-window caps. A bounded listing is
+    /// never a coverage certificate, so providers that cannot attest
+    /// completeness keep the default error and owner acquisition fails
+    /// closed with `owner_index_incomplete` instead of publishing a false
+    /// certificate.
+    async fn acquisition_threads(&self) -> Result<Vec<Thread>> {
+        Err(crate::IrisError::OwnerIndex(
+            crate::OwnerIndexError::Incomplete(format!(
+                "provider '{}' cannot attest exhaustive owner acquisition",
+                self.id()
+            )),
+        ))
+    }
+
     /// Shut down realtime infrastructure owned by this provider.
     ///
     /// Cancels any in-flight long poll, joins the poller task, and releases
@@ -165,7 +333,11 @@ mod tests {
             &METADATA
         }
 
-        async fn list_threads(&self, _limit: Option<u32>) -> Result<Vec<Thread>> {
+        async fn list_threads(
+            &self,
+            _limit: Option<u32>,
+            _filter: &ThreadFilter,
+        ) -> Result<Vec<Thread>> {
             Ok(Vec::new())
         }
 

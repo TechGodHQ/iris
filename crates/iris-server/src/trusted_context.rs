@@ -28,7 +28,6 @@ use iris_core::{
     PrincipalResolution, ReaderOperation, SystemClock, UnixClock,
 };
 use serde_json::json;
-
 /// The exact single `Authorization: Bearer <credential>` value, if present.
 ///
 /// A duplicated `Authorization` header, a non-unicode value, a different scheme
@@ -172,6 +171,60 @@ pub async fn require_reader_principal(
     }
     request.extensions_mut().insert(ResolvedPrincipal(context));
     next.run(request).await
+}
+
+/// Typed rejection carried to a generated request-context extractor.
+///
+/// The authentication middleware resolves the credential from request parts
+/// before any body-consuming extractor. A rejection is stored as a typed value
+/// in request extensions so the generated extractor can map it without any
+/// handler body, dispatch or provider work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardPollContextRejection {
+    /// Trusted context (policy or owner index) is not configured.
+    Unavailable,
+    /// The credential did not resolve.
+    Credential(CredentialRejection),
+    /// The resolved principal lacks the invoked reader grant.
+    Authorization,
+}
+
+/// Generated request-context extractor for the two poll operations.
+///
+/// Reads only typed values the authentication middleware placed in request
+/// parts; it never reads shared state, a body, a tool manifest or a request
+/// parameter.
+pub fn extract_forward_poll_context(
+    parts: &axum::http::request::Parts,
+) -> Result<ResolvedPrincipal, ForwardPollContextRejection> {
+    if let Some(resolved) = parts.extensions.get::<ResolvedPrincipal>() {
+        return Ok(resolved.clone());
+    }
+    if let Some(rejection) = parts.extensions.get::<ForwardPollContextRejection>() {
+        return Err(*rejection);
+    }
+    Err(ForwardPollContextRejection::Unavailable)
+}
+
+/// Map a typed forward-poll context rejection to its stable response.
+///
+/// Missing context for a protected poll operation is the unavailable path
+/// (503, `forward_cursor_auth_unavailable`) and never dispatches.
+#[must_use]
+pub fn map_forward_poll_context_rejection(rejection: ForwardPollContextRejection) -> Response {
+    let (status, code) = match rejection {
+        ForwardPollContextRejection::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "forward_cursor_auth_unavailable",
+        ),
+        ForwardPollContextRejection::Credential(rejection) => {
+            (StatusCode::UNAUTHORIZED, rejection.code())
+        }
+        ForwardPollContextRejection::Authorization => {
+            (StatusCode::FORBIDDEN, AuthorizationError::CODE)
+        }
+    };
+    (status, Json(json!({ "error": code }))).into_response()
 }
 
 #[cfg(test)]
