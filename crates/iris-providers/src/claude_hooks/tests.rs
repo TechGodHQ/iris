@@ -494,6 +494,36 @@ fn missing_or_blank_eligible_text_is_not_a_rejection() {
 }
 
 #[test]
+fn whitespace_only_eligible_text_normalizes_to_an_empty_body() {
+    let stop = envelope(json!({
+        "session_id": "fixture-session-1",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "   "
+    }));
+    let (_, _, message) = normalized(map_receipt(&stop));
+    assert_eq!(message.body, "");
+
+    let notification = envelope(json!({
+        "session_id": "fixture-session-1",
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "message": " \n\t "
+    }));
+    let (_, _, message) = normalized(map_receipt(&notification));
+    assert_eq!(message.body, "");
+
+    let padded = envelope(json!({
+        "session_id": "fixture-session-1",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "last_assistant_message": "  Synthetic padded text.  "
+    }));
+    let (_, _, message) = normalized(map_receipt(&padded));
+    assert_eq!(message.body, "  Synthetic padded text.  ");
+}
+
+#[test]
 fn unicode_quoted_multiline_text_is_preserved_exactly() {
     let text = "Synthetic line one: \"quoted\" and 'single'.\nLine two: héllo, 世界, 🚀.\nLine three: exact spacing — kept.";
     let envelope = envelope(json!({

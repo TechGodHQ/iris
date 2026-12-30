@@ -211,7 +211,9 @@ fn map_stop(envelope: &HookReceiptEnvelope, payload: &Map<String, Value>) -> Hoo
         Err(result) => return result,
     }
     let body = match optional_text(payload, "last_assistant_message") {
-        Ok(text) if envelope.config.content_opt_in => text.unwrap_or_default().to_owned(),
+        Ok(text) if envelope.config.content_opt_in => text
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(String::new, str::to_owned),
         Ok(_) => String::new(),
         Err(result) => return result,
     };
@@ -253,7 +255,9 @@ fn map_notification(
         Err(result) => return result,
     };
     let body = match optional_text(payload, "message") {
-        Ok(text) if envelope.config.content_opt_in => text.unwrap_or_default().to_owned(),
+        Ok(text) if envelope.config.content_opt_in => text
+            .filter(|value| !value.trim().is_empty())
+            .map_or_else(String::new, str::to_owned),
         Ok(_) => String::new(),
         Err(result) => return result,
     };
