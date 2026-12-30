@@ -17,6 +17,7 @@
 use std::path::PathBuf;
 
 mod ingest;
+mod outbound_capture;
 mod owner_index;
 mod retained;
 
