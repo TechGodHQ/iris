@@ -19,7 +19,7 @@ use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, MessageStream, OutboundMessage, ProviderCapability,
-    ProviderMetadata, Result, Thread, ThreadFilter,
+    ProviderMetadata, Result, SendLaterFailure, SendMessageOutcome, Thread, ThreadFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -527,7 +527,20 @@ impl MessageProvider for TelegramProvider {
     }
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
-        enforce_capability(message, PROVIDER_ID, true)?;
+        self.send_message_outcome(thread_id, message)
+            .await
+            .into_public_message(PROVIDER_ID)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        if let Err(error) = enforce_capability(message, PROVIDER_ID, true) {
+            return SendMessageOutcome::Rejected(error);
+        }
 
         // Resolve attachments (if any) BEFORE resolving the chat id:
         // resolve_chat_id may issue an external getUpdates request for UUID
@@ -537,10 +550,16 @@ impl MessageProvider for TelegramProvider {
         let resolved = if message.is_text_only() {
             Vec::new()
         } else {
-            iris_core::outbound::resolve_attachments(message, Some(&self.attachments)).await?
+            match iris_core::outbound::resolve_attachments(message, Some(&self.attachments)).await {
+                Ok(resolved) => resolved,
+                Err(error) => return SendMessageOutcome::Rejected(error),
+            }
         };
 
-        let chat_id = self.resolve_chat_id(thread_id)?;
+        let chat_id = match self.resolve_chat_id(thread_id) {
+            Ok(chat_id) => chat_id,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
 
         if message.is_text_only() {
             let response = self
@@ -548,33 +567,59 @@ impl MessageProvider for TelegramProvider {
                 .post(self.method_url("sendMessage"))
                 .json(&json!({ "chat_id": chat_id, "text": message.body }))
                 .send()
+                .await;
+            let sent = match response {
+                Ok(response) => {
+                    let envelope: std::result::Result<
+                        TelegramResponse<TelegramMessage>,
+                        reqwest::Error,
+                    > = response.json().await;
+                    match envelope {
+                        Ok(envelope) => match envelope.into_result() {
+                            Ok(sent) => sent.to_message(),
+                            Err(error) => return SendMessageOutcome::Rejected(error),
+                        },
+                        Err(error) => {
+                            // The request was dispatched but no authoritative
+                            // envelope was observed: the outcome is ambiguous.
+                            return SendMessageOutcome::Ambiguous {
+                                reason: Self::reqwest_error_text("sendMessage", error),
+                                reconciliation_occurrence: None,
+                            };
+                        }
+                    }
+                }
+                Err(error) => {
+                    return SendMessageOutcome::Ambiguous {
+                        reason: Self::reqwest_error_text("sendMessage", error),
+                        reconciliation_occurrence: None,
+                    };
+                }
+            };
+            let audit_failure = self
+                .record(
+                    AuditAction::Send,
+                    Some(thread_id.to_owned()),
+                    json!({
+                        "operation": "send_message",
+                        "message_id": sent.source_id,
+                        "attachment_count": 0,
+                    }),
+                )
                 .await
-                .map_err(|error| {
-                    IrisError::Transport(Self::reqwest_error_text("sendMessage", error))
-                })?;
-            let envelope: TelegramResponse<TelegramMessage> =
-                response.json().await.map_err(|error| {
-                    IrisError::Serialization(Self::reqwest_error_text("sendMessage", error))
-                })?;
-            let sent = envelope.into_result()?.to_message();
-            self.record(
-                AuditAction::Send,
-                Some(thread_id.to_owned()),
-                json!({
-                    "operation": "send_message",
-                    "message_id": sent.source_id,
-                    "attachment_count": 0,
-                }),
-            )
-            .await?;
-            return Ok(sent);
+                .err()
+                .map(|error| error.to_string());
+            return SendMessageOutcome::Accepted {
+                messages: vec![sent],
+                audit_failure,
+            };
         }
 
         // Attachment path: attachments were resolved above, before the chat
         // id lookup. First attachment carries the message body as its
         // caption; each additional attachment is a follow-up request with an
         // empty caption. No Telegram albums in this change.
-        let mut sent_first: Option<Message> = None;
+        let mut accepted: Vec<Message> = Vec::new();
         let mut dispatched: Vec<iris_core::outbound::ResolvedAttachment> = Vec::new();
         for (index, attachment) in resolved.iter().enumerate() {
             let caption = if index == 0 {
@@ -584,19 +629,17 @@ impl MessageProvider for TelegramProvider {
             };
             match self.send_media_request(chat_id, attachment, &caption).await {
                 Ok(sent) => {
-                    if index == 0 {
-                        sent_first = Some(sent);
-                    }
+                    accepted.push(sent);
                     dispatched.push(attachment.clone());
                 }
                 Err(error) => {
                     // A multi-request send that fails after earlier requests
                     // were accepted records a content-free partial-dispatch
                     // audit event with an explicit non-success outcome; the
-                    // overall operation still returns the error. A failure
-                    // of the very first request dispatched nothing, so no
-                    // partial-dispatch event applies. An audit-write failure
-                    // here must not mask the original send error.
+                    // overall operation still reports the later failure. A
+                    // failure of the very first request dispatched nothing,
+                    // so no partial-dispatch event applies. An audit-write
+                    // failure here must not mask the original send error.
                     if !dispatched.is_empty() {
                         let audit_outcome = self
                             .record(
@@ -617,24 +660,48 @@ impl MessageProvider for TelegramProvider {
                             );
                         }
                     }
-                    return Err(error);
+                    let later = classify_send_later_failure(error);
+                    if accepted.is_empty() {
+                        return match later {
+                            SendLaterFailure::Rejected(error) => {
+                                SendMessageOutcome::Rejected(error)
+                            }
+                            SendLaterFailure::Ambiguous {
+                                reason,
+                                reconciliation_occurrence,
+                            } => SendMessageOutcome::Ambiguous {
+                                reason,
+                                reconciliation_occurrence,
+                            },
+                        };
+                    }
+                    return SendMessageOutcome::Partial { accepted, later };
                 }
             }
         }
 
-        let sent = sent_first.expect("attachment loop ran at least once");
-        self.record(
-            AuditAction::Send,
-            Some(thread_id.to_owned()),
-            json!({
-                "operation": "send_message",
-                "message_id": sent.source_id,
-                "attachment_count": resolved.len(),
-                "attachments": iris_core::outbound::audit_summaries(&resolved),
-            }),
-        )
-        .await?;
-        Ok(sent)
+        let sent = accepted
+            .first()
+            .cloned()
+            .expect("attachment loop ran at least once");
+        let audit_failure = self
+            .record(
+                AuditAction::Send,
+                Some(thread_id.to_owned()),
+                json!({
+                    "operation": "send_message",
+                    "message_id": sent.source_id,
+                    "attachment_count": resolved.len(),
+                    "attachments": iris_core::outbound::audit_summaries(&resolved),
+                }),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        SendMessageOutcome::Accepted {
+            messages: accepted,
+            audit_failure,
+        }
     }
 
     /// Subscribe to a fallible realtime stream of normalized messages.
@@ -663,6 +730,20 @@ impl MessageProvider for TelegramProvider {
             hub.shutdown().await;
         }
         Ok(())
+    }
+}
+
+/// Classify a failed later request in a multi-request send.
+///
+/// A transport or decode failure after dispatch leaves the external outcome
+/// unknown; an explicit Bot API rejection is a rejection.
+fn classify_send_later_failure(error: IrisError) -> SendLaterFailure {
+    match &error {
+        IrisError::Transport(_) | IrisError::Serialization(_) => SendLaterFailure::Ambiguous {
+            reason: error.to_string(),
+            reconciliation_occurrence: None,
+        },
+        _ => SendLaterFailure::Rejected(error),
     }
 }
 
@@ -2230,10 +2311,15 @@ mod tests {
             .send_message("42", &message)
             .await
             .expect_err("an undecodable response must fail the send");
-        let IrisError::Serialization(text) = &error else {
-            panic!("expected a serialization error, got: {error}");
-        };
-
+        // A dispatched request with an unreadable response is now classified
+        // as an ambiguous external outcome (never a fabricated rejection); the
+        // security property under test is that the sanitized text names the
+        // operation without leaking the token or URL.
+        let text = error.to_string();
+        assert!(
+            text.contains("outbound_ambiguous"),
+            "expected an ambiguous send outcome, got: {text}"
+        );
         assert!(
             !text.contains(TEST_BOT_TOKEN),
             "the bot token must not appear in the error text: {text}"

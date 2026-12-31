@@ -13,7 +13,7 @@ use iris_core::outbound::enforce_capability;
 use iris_core::{
     AttachmentContent, AttachmentStore, AuditAction, AuditEvent, AuditLog, Contact, IrisError,
     Message, MessageKind, MessageProvider, OutboundMessage, ProviderCapability, ProviderMetadata,
-    Result, Thread, ThreadFilter,
+    Result, SendMessageOutcome, Thread, ThreadFilter,
 };
 use lettre::message::header::ContentType;
 use lettre::message::{Attachment as SmtpAttachment, Body, Mailbox, MultiPart, SinglePart};
@@ -752,14 +752,57 @@ impl EmailProvider {
         in_reply_to: Option<&str>,
         references: &[String],
         attachments: &[iris_core::outbound::ResolvedAttachment],
-    ) -> Result<Message> {
-        let from: Mailbox = self
-            .from
-            .parse()
-            .map_err(|error| IrisError::Config(format!("invalid email from address: {error}")))?;
-        let to: Mailbox = recipient
-            .parse()
-            .map_err(|error| IrisError::Config(format!("invalid email recipient: {error}")))?;
+    ) -> std::result::Result<Message, EmailSendFailure> {
+        let mailer = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.smtp_host)
+            .map_err(|error| EmailSendFailure::Rejected(IrisError::Transport(error.to_string())))?
+            .port(self.smtp_port)
+            .credentials(Credentials::new(
+                self.username.clone(),
+                self.password.clone(),
+            ))
+            .build();
+        self.send_email_with(
+            &mailer,
+            recipient,
+            subject,
+            body,
+            html,
+            thread_id,
+            in_reply_to,
+            references,
+            attachments,
+        )
+        .await
+    }
+
+    /// Build and dispatch one message through the supplied SMTP transport.
+    ///
+    /// Split from [`Self::send_email`] so the classifier can be exercised with
+    /// a scripted local SMTP session; production always supplies the STARTTLS
+    /// relay built above.
+    #[allow(clippy::too_many_arguments)] // private SMTP plumbing helper
+    async fn send_email_with(
+        &self,
+        mailer: &AsyncSmtpTransport<Tokio1Executor>,
+        recipient: &str,
+        subject: &str,
+        body: &str,
+        html: Option<&str>,
+        thread_id: Uuid,
+        in_reply_to: Option<&str>,
+        references: &[String],
+        attachments: &[iris_core::outbound::ResolvedAttachment],
+    ) -> std::result::Result<Message, EmailSendFailure> {
+        let from: Mailbox = self.from.parse().map_err(|error| {
+            EmailSendFailure::Rejected(IrisError::Config(format!(
+                "invalid email from address: {error}"
+            )))
+        })?;
+        let to: Mailbox = recipient.parse().map_err(|error| {
+            EmailSendFailure::Rejected(IrisError::Config(format!(
+                "invalid email recipient: {error}"
+            )))
+        })?;
         let email = build_email_message(
             from,
             to,
@@ -769,17 +812,12 @@ impl EmailProvider {
             in_reply_to,
             references,
             attachments,
-        )?;
-        let credentials = Credentials::new(self.username.clone(), self.password.clone());
-        let mailer = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.smtp_host)
-            .map_err(|error| IrisError::Transport(error.to_string()))?
-            .port(self.smtp_port)
-            .credentials(credentials)
-            .build();
+        )
+        .map_err(EmailSendFailure::Rejected)?;
         mailer
             .send(email)
             .await
-            .map_err(|error| IrisError::Transport(error.to_string()))?;
+            .map_err(|error| classify_smtp_failure(&error))?;
         Ok(outbound_message(
             &self.from, recipient, subject, body, thread_id,
         ))
@@ -1176,17 +1214,36 @@ impl MessageProvider for EmailProvider {
     }
 
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message> {
-        enforce_capability(message, PROVIDER_ID, true)?;
+        self.send_message_outcome(thread_id, message)
+            .await
+            .into_public_message(PROVIDER_ID)
+    }
+
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        if let Err(error) = enforce_capability(message, PROVIDER_ID, true) {
+            return SendMessageOutcome::Rejected(error);
+        }
         // Resolve every attachment to concrete bytes before the first
         // external request so a missing/unreadable stored reference fails
         // the send without dispatching anything.
-        let resolved =
-            iris_core::outbound::resolve_attachments(message, Some(&self.attachments)).await?;
+        let resolved = match iris_core::outbound::resolve_attachments(
+            message,
+            Some(&self.attachments),
+        )
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return SendMessageOutcome::Rejected(error),
+        };
         let attachment_summaries = iris_core::outbound::audit_summaries(&resolved);
 
         let (sent, subject) = if let Ok(parsed) = thread_id.parse::<Mailbox>() {
             let subject = new_email_subject(message).to_owned();
-            let sent = self
+            match self
                 .send_email(
                     parsed.email.as_ref(),
                     &subject,
@@ -1197,11 +1254,31 @@ impl MessageProvider for EmailProvider {
                     &[],
                     &resolved,
                 )
-                .await?;
-            (sent, subject)
-        } else if let Some(reply_context) = self.reply_context(thread_id).await? {
+                .await
+            {
+                Ok(sent) => (sent, subject),
+                Err(EmailSendFailure::Rejected(error)) => {
+                    return SendMessageOutcome::Rejected(error);
+                }
+                Err(EmailSendFailure::Ambiguous(reason)) => {
+                    return SendMessageOutcome::Ambiguous {
+                        reason,
+                        reconciliation_occurrence: None,
+                    };
+                }
+            }
+        } else {
+            let reply_context = match self.reply_context(thread_id).await {
+                Ok(Some(reply_context)) => reply_context,
+                Ok(None) => {
+                    return SendMessageOutcome::Rejected(IrisError::NotFound(format!(
+                        "email thread not found and value is not an email recipient: {thread_id}"
+                    )));
+                }
+                Err(error) => return SendMessageOutcome::Rejected(error),
+            };
             let subject = reply_context.reply_subject();
-            let sent = self
+            match self
                 .send_email(
                     &reply_context.recipient,
                     &subject,
@@ -1212,26 +1289,84 @@ impl MessageProvider for EmailProvider {
                     &reply_context.references,
                     &resolved,
                 )
-                .await?;
-            (sent, subject)
-        } else {
-            return Err(IrisError::NotFound(format!(
-                "email thread not found and value is not an email recipient: {thread_id}"
-            )));
+                .await
+            {
+                Ok(sent) => (sent, subject),
+                Err(EmailSendFailure::Rejected(error)) => {
+                    return SendMessageOutcome::Rejected(error);
+                }
+                Err(EmailSendFailure::Ambiguous(reason)) => {
+                    return SendMessageOutcome::Ambiguous {
+                        reason,
+                        reconciliation_occurrence: None,
+                    };
+                }
+            }
         };
-        self.record(
-            AuditAction::Send,
-            Some(thread_id.to_owned()),
-            send_audit_metadata(
-                &sent.source_id,
-                &subject,
-                resolved.len(),
-                &attachment_summaries,
-            ),
-        )
-        .await?;
-        Ok(sent)
+        let audit_failure = self
+            .record(
+                AuditAction::Send,
+                Some(thread_id.to_owned()),
+                send_audit_metadata(
+                    &sent.source_id,
+                    &subject,
+                    resolved.len(),
+                    &attachment_summaries,
+                ),
+            )
+            .await
+            .err()
+            .map(|error| error.to_string());
+        SendMessageOutcome::Accepted {
+            messages: vec![sent],
+            audit_failure,
+        }
     }
+}
+
+/// Classification of one SMTP send attempt.
+///
+/// Configuration, recipient and message-build failures happen before any SMTP
+/// exchange and are rejections. An SMTP transport failure after the message
+/// was handed to the mailer cannot prove the server did not accept it, so it
+/// is reported as ambiguous rather than fabricated as a rejection.
+#[derive(Debug)]
+enum EmailSendFailure {
+    Rejected(IrisError),
+    Ambiguous(String),
+}
+
+/// Classify one SMTP transport failure at the provider boundary.
+///
+/// An explicit SMTP reply (4xx/5xx) is the server's decision on the
+/// transaction it received: this attempt accepted nothing. Failures that
+/// necessarily precede message dispatch (TLS setup, client/auth
+/// preconditions, a shut-down transport pool, or a DNS/TCP connect failure)
+/// are likewise rejections. Network, timeout and response-read failures can
+/// occur after the final message content was transmitted, so their outcome
+/// stays ambiguous and is never reported as a rejection.
+fn classify_smtp_failure(error: &lettre::transport::smtp::Error) -> EmailSendFailure {
+    if error.is_permanent() || error.is_transient() {
+        return EmailSendFailure::Rejected(IrisError::Provider {
+            provider: PROVIDER_ID.into(),
+            message: format!("SMTP rejected the message: {error}"),
+        });
+    }
+    // lettre 0.11 exposes no `is_connection()` predicate; `Kind::Connection`
+    // (DNS/TCP connect, which necessarily precedes every SMTP command) is
+    // observable only through its stable Display prefix.
+    if error.is_client()
+        || error.is_tls()
+        || error.is_transport_shutdown()
+        || error.to_string().starts_with("Connection error")
+    {
+        return EmailSendFailure::Rejected(IrisError::Transport(format!(
+            "SMTP send failed before dispatch: {error}"
+        )));
+    }
+    EmailSendFailure::Ambiguous(format!(
+        "SMTP delivery outcome is unknown after dispatch: {error}"
+    ))
 }
 
 impl EmailProvider {
@@ -2843,8 +2978,17 @@ mod tests {
         };
         let result = provider.send_message("dest@example.com", &message).await;
         match result {
+            // The send is classified as an ambiguous post-dispatch outcome
+            // rather than a fabricated rejection; either way the failure must
+            // not be a config/serialization error, which proves resolution and
+            // MIME assembly succeeded.
             Err(error) => assert!(
-                matches!(error, IrisError::Transport(_) | IrisError::Serialization(_)),
+                matches!(error, IrisError::Transport(_) | IrisError::Serialization(_))
+                    || matches!(
+                        &error,
+                        IrisError::Provider { message, .. }
+                            if message.contains("outbound_ambiguous")
+                    ),
                 "expected transport-level failure, got: {error:?}"
             ),
             Ok(sent) => {
@@ -4035,5 +4179,156 @@ mod tests {
         let threads = threads_from_envelopes_filtered(messages, &filter, Some(20));
         assert_eq!(threads.len(), 1);
         assert_eq!(threads[0].title.as_deref(), Some("topic 59"));
+    }
+
+    /// Minimal scripted plaintext SMTP session producing real `lettre`
+    /// failures for the send classifier. Production sends still require
+    /// STARTTLS; these fixtures exercise the same error values.
+    async fn run_scripted_smtp(
+        listener: tokio::net::TcpListener,
+        reject_recipient: bool,
+        drop_after_data: bool,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (socket, _) = listener.accept().await.expect("SMTP test client connects");
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write
+            .write_all(b"220 test ESMTP\r\n")
+            .await
+            .expect("greeting");
+        while let Some(line) = lines.next_line().await.expect("read command") {
+            let upper = line.to_ascii_uppercase();
+            if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                write
+                    .write_all(b"250-test\r\n250 OK\r\n")
+                    .await
+                    .expect("ehlo");
+            } else if upper.starts_with("MAIL FROM") {
+                write.write_all(b"250 OK\r\n").await.expect("mail from");
+            } else if upper.starts_with("RCPT TO") {
+                if reject_recipient {
+                    write
+                        .write_all(b"554 5.7.1 recipient rejected\r\n")
+                        .await
+                        .expect("rcpt rejection");
+                } else {
+                    write.write_all(b"250 OK\r\n").await.expect("rcpt");
+                }
+            } else if upper == "DATA" {
+                write
+                    .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                    .await
+                    .expect("data");
+                while let Some(body_line) = lines.next_line().await.expect("read body") {
+                    if body_line == "." {
+                        break;
+                    }
+                }
+                if drop_after_data {
+                    // The content reached the socket but no final reply was
+                    // observed; acceptance cannot be established.
+                    return;
+                }
+                write
+                    .write_all(b"250 2.0.0 queued\r\n")
+                    .await
+                    .expect("queued");
+            } else if upper.starts_with("QUIT") {
+                write.write_all(b"221 Bye\r\n").await.expect("bye");
+                return;
+            } else {
+                write.write_all(b"250 OK\r\n").await.expect("ok");
+            }
+            if write.flush().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn scripted_mailer(
+        reject_recipient: bool,
+        drop_after_data: bool,
+    ) -> AsyncSmtpTransport<Tokio1Executor> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted SMTP");
+        let port = listener.local_addr().expect("scripted SMTP address").port();
+        tokio::spawn(run_scripted_smtp(
+            listener,
+            reject_recipient,
+            drop_after_data,
+        ));
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(port)
+            .build()
+    }
+
+    async fn send_with_scripted_mailer(
+        mailer: &AsyncSmtpTransport<Tokio1Executor>,
+    ) -> std::result::Result<Message, EmailSendFailure> {
+        test_provider()
+            .send_email_with(
+                mailer,
+                "recipient@example.com",
+                "Outbound classification",
+                "body",
+                None,
+                Uuid::new_v4(),
+                None,
+                &[],
+                &[],
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn smtp_permanent_rejection_is_a_rejected_send() {
+        let mailer = scripted_mailer(true, false).await;
+        let failure = send_with_scripted_mailer(&mailer)
+            .await
+            .expect_err("an explicit 5xx recipient rejection must fail the send");
+        match failure {
+            EmailSendFailure::Rejected(_) => {}
+            EmailSendFailure::Ambiguous(reason) => {
+                panic!("an explicit SMTP 5xx rejection must not be ambiguous: {reason}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn smtp_failure_after_data_is_ambiguous() {
+        let mailer = scripted_mailer(false, true).await;
+        let failure = send_with_scripted_mailer(&mailer)
+            .await
+            .expect_err("a dropped connection after DATA cannot establish acceptance");
+        match failure {
+            EmailSendFailure::Ambiguous(_) => {}
+            EmailSendFailure::Rejected(error) => {
+                panic!("a post-DATA network failure must not be reported as a rejection: {error}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn smtp_connection_failure_is_rejected_before_dispatch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind closed port");
+        let port = listener.local_addr().expect("address").port();
+        drop(listener);
+        let mailer = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1")
+            .port(port)
+            .build();
+        let failure = send_with_scripted_mailer(&mailer)
+            .await
+            .expect_err("a refused connection must fail the send");
+        match failure {
+            EmailSendFailure::Rejected(_) => {}
+            EmailSendFailure::Ambiguous(reason) => {
+                panic!("a pre-dispatch connect failure must not be ambiguous: {reason}")
+            }
+        }
     }
 }

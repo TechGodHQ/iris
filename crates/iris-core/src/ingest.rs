@@ -22,8 +22,8 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    Attachment, AuditEvent, Contact, IngestedInboxReader, IrisError, Message, MessageKind, Result,
-    Thread,
+    Attachment, AuditEvent, Contact, IngestedInboxReader, IrisError, Message, MessageKind,
+    OutboundCaptureWriter, Result, Thread,
 };
 
 /// Wire schema version for installation-scoped v1 ingest payloads.
@@ -985,7 +985,7 @@ fn require_nonblank(field: &str, value: &str) -> Result<()> {
 // redundant-attribute lint that rust 1.99's clippy raises on async traits.
 #[allow(clippy::double_must_use)]
 #[async_trait]
-pub trait IngestStore: IngestedInboxReader {
+pub trait IngestStore: IngestedInboxReader + OutboundCaptureWriter {
     /// Apply the batch, replay record, cursor, and audit event atomically.
     ///
     /// An error guarantees that none of the batch's mutations, cursor, replay

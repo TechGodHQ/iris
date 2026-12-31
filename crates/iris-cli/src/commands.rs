@@ -425,6 +425,8 @@ fn retained_cli_error(error: &IrisError) -> anyhow::Error {
 
 async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     let providers = get_providers(&attachment_store())?;
+    let config = load_default_config()?;
+    let (ingest, _, _) = ingest_configuration(&config)?;
     let attachments = cli_attachments(args.attachments.as_deref(), args.attach_mime.as_deref())?;
     let outbound = OutboundMessage {
         body: args.body.clone(),
@@ -450,8 +452,25 @@ async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     }
 
     for provider in matching_providers {
-        if let Ok(message) = provider.send_message(&args.thread_id, &outbound).await {
-            return print_json(&message);
+        match iris_providers::capture::send_message_and_capture(
+            provider.as_ref(),
+            ingest.as_deref(),
+            &args.thread_id,
+            &outbound,
+        )
+        .await
+        {
+            Ok(message) => return print_json(&message),
+            Err(error) => {
+                // A pre-acceptance provider rejection keeps the historical
+                // try-each-provider behavior. A post-acceptance outcome stops
+                // here: retrying another provider could resend an accepted
+                // message.
+                if error.rejection().is_some() {
+                    continue;
+                }
+                return Err(anyhow::anyhow!(error.to_string()));
+            }
         }
     }
     anyhow::bail!("no provider accepted send_message")
