@@ -312,3 +312,112 @@ async fn source_echo_is_idempotent_and_configured_instances_stay_isolated() {
     assert_eq!(instances.len(), 2);
     assert_ne!(instances[0], instances[1]);
 }
+
+#[tokio::test]
+async fn colliding_occurrence_ids_in_distinct_threads_are_both_retained() {
+    use chrono::TimeZone;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(&temp, &[("mock", "mock.collide")]);
+    let timestamp = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 31, 12, 0, 0)
+        .unwrap();
+    let provider = MockProvider::new()
+        .with_instance_id("mock.collide")
+        .with_occurrence_id("m-1")
+        .with_send_timestamp(timestamp);
+
+    send_message_and_capture(
+        &provider,
+        Some(&store),
+        "chat-a",
+        &outbound("first", vec![]),
+    )
+    .await
+    .expect("first thread capture");
+    send_message_and_capture(
+        &provider,
+        Some(&store),
+        "chat-b",
+        &outbound("second", vec![]),
+    )
+    .await
+    .expect("a colliding occurrence id in a distinct thread must not replay-conflict");
+
+    let committed = snapshot(&store).await;
+    assert_eq!(
+        committed.messages.len(),
+        2,
+        "both accepted occurrences stay retained"
+    );
+    let mut bodies = committed
+        .messages
+        .iter()
+        .map(|message| message.body.as_str())
+        .collect::<Vec<_>>();
+    bodies.sort_unstable();
+    assert_eq!(bodies, ["first", "second"]);
+    let mut thread_ids = committed
+        .messages
+        .iter()
+        .map(|message| message.thread_id)
+        .collect::<Vec<_>>();
+    thread_ids.sort_unstable();
+    thread_ids.dedup();
+    assert_eq!(
+        thread_ids.len(),
+        2,
+        "threads keep distinct canonical records"
+    );
+    assert_eq!(committed.threads.len(), 2);
+    for thread in &committed.threads {
+        assert_eq!(thread.last_message_at, timestamp);
+    }
+}
+
+#[tokio::test]
+async fn out_of_order_capture_does_not_regress_the_thread_timestamp() {
+    use chrono::TimeZone;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(&temp, &[("mock", "mock.order")]);
+    let newer = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 31, 12, 0, 0)
+        .unwrap();
+    let older = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 31, 11, 0, 0)
+        .unwrap();
+    let newer_provider = MockProvider::new()
+        .with_instance_id("mock.order")
+        .with_occurrence_id("m-newer")
+        .with_send_timestamp(newer);
+    let older_provider = MockProvider::new()
+        .with_instance_id("mock.order")
+        .with_occurrence_id("m-older")
+        .with_send_timestamp(older);
+
+    send_message_and_capture(
+        &newer_provider,
+        Some(&store),
+        "chat-7",
+        &outbound("newer", vec![]),
+    )
+    .await
+    .expect("newer capture");
+    send_message_and_capture(
+        &older_provider,
+        Some(&store),
+        "chat-7",
+        &outbound("older", vec![]),
+    )
+    .await
+    .expect("out-of-order capture");
+
+    let committed = snapshot(&store).await;
+    assert_eq!(committed.messages.len(), 2);
+    assert_eq!(committed.threads.len(), 1);
+    assert_eq!(
+        committed.threads[0].last_message_at, newer,
+        "a later capture with an older accepted timestamp must not move the thread backwards"
+    );
+}

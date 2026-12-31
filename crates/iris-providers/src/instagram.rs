@@ -87,6 +87,18 @@ impl std::fmt::Debug for InstagramProvider {
     }
 }
 
+/// One failed Graph send request, classified at the dispatch boundary.
+///
+/// A 4xx Graph response is an authoritative refusal; a 5xx response or an
+/// unobserved transport/decode failure cannot establish non-acceptance.
+#[derive(Debug)]
+enum GraphSendError {
+    /// The server explicitly refused the request; nothing was accepted.
+    Rejected(IrisError),
+    /// The request may have been dispatched but its outcome is unknown.
+    Ambiguous(IrisError),
+}
+
 impl InstagramProvider {
     /// Create an Instagram provider for the authenticated account.
     ///
@@ -240,11 +252,17 @@ impl InstagramProvider {
         self.decode(response, &operation).await
     }
 
-    /// Issue one authenticated Graph `POST` request and decode its body.
+    /// Issue one authenticated Graph `POST` request for the send path.
     ///
-    /// The access token travels in the `Authorization: Bearer` header, so no
-    /// URL or query string built by this provider carries it.
-    async fn post<T: DeserializeOwned>(&self, path: &str, body: &Value) -> Result<T> {
+    /// A Graph 4xx response is an explicit refusal: the server received and
+    /// refused the request, so no message was accepted. A 5xx response, a
+    /// response-body read failure or an undecodable success body cannot
+    /// establish non-acceptance and stays ambiguous.
+    async fn post_send<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> std::result::Result<T, GraphSendError> {
         let operation = format!("POST {path}");
         let response = self
             .client
@@ -253,8 +271,27 @@ impl InstagramProvider {
             .json(body)
             .send()
             .await
-            .map_err(|error| IrisError::Transport(Self::reqwest_error_text(&operation, error)))?;
-        self.decode(response, &operation).await
+            .map_err(|error| {
+                GraphSendError::Ambiguous(IrisError::Transport(Self::reqwest_error_text(
+                    &operation, error,
+                )))
+            })?;
+        let status = response.status();
+        let bytes = response.bytes().await.map_err(|error| {
+            GraphSendError::Ambiguous(IrisError::Transport(Self::reqwest_error_text(
+                &operation, error,
+            )))
+        })?;
+        if !status.is_success() {
+            let error = graph_error(status, &bytes);
+            return Err(if status.is_client_error() {
+                GraphSendError::Rejected(error)
+            } else {
+                GraphSendError::Ambiguous(error)
+            });
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| GraphSendError::Ambiguous(IrisError::Serialization(error.to_string())))
     }
 
     /// Decode a Graph response, mapping error payloads to provider failures.
@@ -592,23 +629,21 @@ impl MessageProvider for InstagramProvider {
             "recipient": { "id": recipient },
             "message": { "text": message.body },
         });
-        let sent: GraphSendResponse = match self.post(&format!("{account}/messages"), &body).await {
-            Ok(sent) => sent,
-            Err(error) => {
-                return match &error {
-                    // A dispatched request whose response could not be
-                    // observed leaves the external outcome unresolved.
-                    IrisError::Transport(_) | IrisError::Serialization(_) => {
-                        SendMessageOutcome::Ambiguous {
-                            reason: error.to_string(),
-                            reconciliation_occurrence: None,
-                        }
-                    }
-                    // An explicit Graph error response is a rejection.
-                    _ => SendMessageOutcome::Rejected(error),
-                };
-            }
-        };
+        let sent: GraphSendResponse =
+            match self.post_send(&format!("{account}/messages"), &body).await {
+                Ok(sent) => sent,
+                Err(GraphSendError::Rejected(error)) => {
+                    return SendMessageOutcome::Rejected(error);
+                }
+                Err(GraphSendError::Ambiguous(error)) => {
+                    // A dispatched request whose response could not establish
+                    // non-acceptance leaves the external outcome unresolved.
+                    return SendMessageOutcome::Ambiguous {
+                        reason: error.to_string(),
+                        reconciliation_occurrence: None,
+                    };
+                }
+            };
         let sent_message = Message {
             id: message_uuid(&sent.message_id),
             thread_id: thread_uuid_for(&conversation_id),
@@ -1592,6 +1627,82 @@ mod tests {
         assert!(sent.is_outbound);
         assert_eq!(sent.body, "hi alice");
         assert_eq!(sent.metadata["recipient_id"], "igsid-alice");
+    }
+
+    /// Mount the conversation lookup the send path performs before dispatch.
+    async fn mount_conversation(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/v23.0/t_1001"))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
+            .and(query_param("fields", "id,participants"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "t_1001",
+                "participants": {"data": [
+                    {"id": "igsid-alice", "username": "alice"},
+                    {"id": ACCOUNT, "username": "mybrand"}
+                ]}
+            })))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn classifies_graph_client_errors_as_rejected_sends() {
+        let server = MockServer::start().await;
+        mount_conversation(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v23.0/{ACCOUNT}/messages")))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {"message": "Invalid parameter", "code": 100}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = provider(&server)
+            .send_message_outcome("t_1001", &OutboundMessage::text("hi alice"))
+            .await;
+
+        match outcome {
+            SendMessageOutcome::Rejected(IrisError::Provider { message, .. }) => {
+                assert!(message.contains("Invalid parameter"), "{message}");
+            }
+            other => panic!("expected an explicit rejection, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn classifies_graph_server_errors_as_ambiguous_sends() {
+        let server = MockServer::start().await;
+        mount_conversation(&server).await;
+        Mock::given(method("POST"))
+            .and(path(format!("/v23.0/{ACCOUNT}/messages")))
+            .and(header("Authorization", format!("Bearer {TOKEN}")))
+            .and(url_without_access_token)
+            .respond_with(ResponseTemplate::new(503).set_body_json(json!({
+                "error": {"message": "Service temporarily unavailable", "code": 2}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = provider(&server)
+            .send_message_outcome("t_1001", &OutboundMessage::text("hi alice"))
+            .await;
+
+        match outcome {
+            SendMessageOutcome::Ambiguous { reason, .. } => {
+                assert!(
+                    reason.contains("Service temporarily unavailable"),
+                    "{reason}"
+                );
+            }
+            other => panic!("a Graph 5xx after dispatch must be ambiguous, got {other:?}"),
+        }
     }
 
     #[tokio::test]

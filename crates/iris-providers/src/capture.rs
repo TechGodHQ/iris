@@ -284,7 +284,7 @@ async fn capture_all(
             scope.clone(),
             thread_id,
             occurrence_id,
-            replay_key(occurrence_id),
+            replay_key(thread_id, occurrence_id),
         );
         let identity_build = identity_build.map_err(|error| {
             SendCaptureError::PostAcceptance(OutboundCaptureFailure::CaptureFailed {
@@ -368,12 +368,13 @@ async fn capture_thread(
         .threads
         .into_iter()
         .find(|thread| thread.id == canonical_id);
-    let (title, participants, metadata) =
-        existing.map_or((None, Vec::new(), Value::Null), |thread| {
+    let (title, participants, metadata, previous_last_message_at) =
+        existing.map_or((None, Vec::new(), Value::Null, None), |thread| {
             (
                 thread.title,
                 thread.participants.iter().map(restore_actor).collect(),
                 thread.metadata,
+                Some(thread.last_message_at),
             )
         });
     // The accepted thread is the source-normalized value, not the canonical
@@ -386,7 +387,12 @@ async fn capture_thread(
         source_id: thread_id.to_owned(),
         title,
         participants,
-        last_message_at: message.timestamp,
+        // An out-of-order capture must not move the retained thread backwards;
+        // the exact-timestamp tie is resolved by the writer's stable message
+        // identity ordering.
+        last_message_at: previous_last_message_at.map_or(message.timestamp, |previous| {
+            previous.max(message.timestamp)
+        }),
         unread_count: None,
         metadata,
     })
@@ -452,6 +458,6 @@ fn reconciliation_key(
     })
 }
 
-fn replay_key(occurrence_id: &str) -> String {
-    format!("outbound-send:{occurrence_id}")
+fn replay_key(thread_id: &str, occurrence_id: &str) -> String {
+    format!("outbound-send:{thread_id}:{occurrence_id}")
 }
