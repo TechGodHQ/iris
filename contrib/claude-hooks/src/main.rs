@@ -64,6 +64,11 @@ struct EnqueueArgs {
     /// mode in a Claude Code hook entry: the adapter must not block the turn.
     #[arg(long)]
     strict: bool,
+    /// Hidden ownership marker written by `install` as the final token of the
+    /// managed hook command. Accepted here so the exact installed command
+    /// parses; the only recognized value is the bridge's own marker.
+    #[arg(long = "managed-by", value_name = "MARKER", hide = true)]
+    managed_by: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -182,6 +187,15 @@ fn run_enqueue(args: &EnqueueArgs) -> i32 {
 }
 
 fn enqueue(args: &EnqueueArgs) -> anyhow::Result<()> {
+    if let Some(marker) = args.managed_by.as_deref() {
+        let expected = install::MANAGED_FLAG
+            .split_once('=')
+            .map_or(install::MANAGED_FLAG, |(_, value)| value);
+        anyhow::ensure!(
+            marker == expected,
+            "unrecognized --managed-by marker; expected the bridge ownership marker"
+        );
+    }
     let raw = read_stdin_bounded()?;
     let hook_config = config::load_hook_config().context("load bridge identity")?;
     let spool = Spool::open(

@@ -52,6 +52,12 @@ impl Bridge {
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_iris-claude-hooks"));
+        self.apply_env(&mut command);
+        command
+    }
+
+    /// The fixture environment every bridge invocation shares.
+    fn apply_env(&self, command: &mut Command) {
         command
             .env_clear()
             .env("HOME", self.dir.path())
@@ -61,7 +67,6 @@ impl Bridge {
             .env("IRIS_HOOK_INSTALLATION_ID", "fixture-installation-cli")
             .env("IRIS_HOOK_CONTENT_OPT_IN", "true")
             .env("IRIS_HOOK_PROJECT_LABEL", "fixture-project");
-        command
     }
 
     fn run(&self, args: &[&str], stdin: Option<&str>) -> Output {
@@ -455,4 +460,41 @@ async fn auth_failure_is_terminal_and_requeueable_after_a_token_fix() {
     let report: Value = serde_json::from_slice(&output.stdout).expect("report");
     assert_eq!(report["acknowledged"], 1);
     assert_eq!(bridge.status()["queue"]["acknowledged"], 1);
+}
+
+#[test]
+fn installed_managed_command_is_accepted_by_the_enqueue_grammar() {
+    let bridge = Bridge::new();
+    let command = iris_claude_hooks::install::managed_command(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_iris-claude-hooks"
+    )));
+
+    // Run the exact string `install` writes, through a shell, as Claude Code
+    // does. The managed marker must parse and the payload must be queued.
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(&command);
+    bridge.apply_env(&mut shell);
+    let mut child = shell
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn managed command");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(STOP_PAYLOAD.as_bytes())
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait for managed command");
+    assert!(
+        output.status.success(),
+        "managed command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "hook path must not write stdout");
+
+    let status = bridge.status();
+    assert_eq!(status["queue"]["pending"], 1);
+    assert_eq!(status["queue"]["entries"], 1);
 }
