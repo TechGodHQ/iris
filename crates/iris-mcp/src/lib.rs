@@ -341,7 +341,14 @@ impl McpServer {
             Some(provider_id) => self.provider_by_id(provider_id)?,
             None => self.provider_for_thread(&args.thread_id).await?,
         };
-        Ok(provider.send_message(&args.thread_id, &outbound).await?)
+        iris_providers::capture::send_message_and_capture(
+            provider.as_ref(),
+            self.ingest.as_deref(),
+            &args.thread_id,
+            &outbound,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
 
     async fn ingest_batch(&self, arguments: &Value) -> anyhow::Result<Value> {
@@ -1031,6 +1038,85 @@ mod tests {
             sends[0].attachments[1].filename.as_deref(),
             Some("stored.txt")
         );
+    }
+
+    #[tokio::test]
+    async fn send_message_tool_commits_retained_record_when_ingest_configured() {
+        use iris_core::{
+            IngestScope, IngestScopeRegistration, IngestScopeRegistry, IngestStore,
+            IngestedInboxReader,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let scope = IngestScope::new("mock", "mock").unwrap();
+        let registry = IngestScopeRegistry::new(
+            [IngestScopeRegistration {
+                scope: scope.clone(),
+                registration_id: "reg-mcp-outbound".to_owned(),
+            }],
+            [],
+        )
+        .unwrap();
+        let ingest = Arc::new(iris_storage::LocalFsIngestStore::new(
+            tmp.path().join("ingest"),
+            registry,
+        ));
+        let mock = std::sync::Arc::new(MockProvider::new());
+        let server = McpServer::new(
+            vec![mock as Arc<dyn MessageProvider>],
+            Arc::new(iris_audit::LocalFsAuditLog::new(tmp.path().join("audit"))),
+        )
+        .with_ingest(
+            ingest.clone() as Arc<dyn IngestStore>,
+            std::iter::empty::<String>(),
+            std::iter::empty::<String>(),
+        );
+
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": {
+                        "thread_id": "chat-1",
+                        "body": "captured by mcp",
+                        "provider": "mock",
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(response["error"], Value::Null, "{response}");
+        assert_eq!(response["result"]["isError"], false);
+
+        let snapshot = ingest.ingested_snapshot().await.unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].body, "captured by mcp");
+
+        let thread_id = iris_core::ingested_thread_id(&scope, "chat-1");
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_messages_v2",
+                    "arguments": {
+                        "thread_id": thread_id.to_string(),
+                        "limit": 10,
+                    }
+                }
+            }))
+            .await;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let page: Value = serde_json::from_str(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool text"),
+        )
+        .expect("page JSON");
+        assert_eq!(page["items"][0]["body"], "captured by mcp");
     }
 
     #[tokio::test]

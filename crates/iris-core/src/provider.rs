@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::outbound::OutboundMessage;
-use crate::{Contact, Message, MessageStream, RealtimeStatus, Result, Thread};
+use crate::{Contact, IrisError, Message, MessageStream, RealtimeStatus, Result, Thread};
 
 /// Capabilities a provider may support. Not all providers support all operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -184,6 +184,119 @@ impl ThreadFilter {
     }
 }
 
+/// Source-neutral classification of one external send attempt.
+///
+/// Providers report only what they can establish about the external request.
+/// A transport failure after dispatch is [`Self::Ambiguous`], never a
+/// rejection; an explicit source rejection is [`Self::Rejected`]; and a
+/// multi-request send that failed after an accepted request keeps the accepted
+/// prefix in [`Self::Partial`].
+#[derive(Debug)]
+pub enum SendMessageOutcome {
+    /// The provider positively accepted at least one external request.
+    Accepted {
+        /// Accepted normalized messages in dispatch order. The first entry is
+        /// the existing public send value.
+        messages: Vec<Message>,
+        /// Sanitized provider-audit failure recorded after acceptance, when
+        /// the provider could not append its own audit event.
+        audit_failure: Option<String>,
+    },
+    /// Every external request was rejected before acceptance.
+    Rejected(IrisError),
+    /// The provider could not establish whether the request was accepted.
+    Ambiguous {
+        /// Sanitized reason without credentials or raw configuration.
+        reason: String,
+        /// Source-supported occurrence identity, when the source supplied one.
+        reconciliation_occurrence: Option<String>,
+    },
+    /// One or more earlier requests were accepted and a later request failed.
+    Partial {
+        /// Accepted normalized messages in dispatch order.
+        accepted: Vec<Message>,
+        /// Classification of the later request failure.
+        later: SendLaterFailure,
+    },
+}
+
+/// Classification of the request failure that ended a multi-request send.
+#[derive(Debug)]
+pub enum SendLaterFailure {
+    /// The later request was rejected before acceptance.
+    Rejected(IrisError),
+    /// The later request's external outcome is unknown.
+    Ambiguous {
+        /// Sanitized reason without credentials or raw configuration.
+        reason: String,
+        /// Source-supported occurrence identity, when the source supplied one.
+        reconciliation_occurrence: Option<String>,
+    },
+}
+
+impl SendMessageOutcome {
+    /// The first accepted normalized message, when any request was accepted.
+    #[must_use]
+    pub fn first_accepted(&self) -> Option<&Message> {
+        match self {
+            Self::Accepted { messages, .. }
+            | Self::Partial {
+                accepted: messages, ..
+            } => messages.first(),
+            Self::Rejected(_) | Self::Ambiguous { .. } => None,
+        }
+    }
+
+    /// Collapse the structured outcome into the legacy `send_message` result.
+    ///
+    /// This preserves the pre-capture public behavior for callers that still
+    /// use the typed message result: accepted requests return the first
+    /// message, a later failure returns its original rejection, and an
+    /// unestablished outcome surfaces as a provider error naming the stable
+    /// outcome code. The capture helper consumes the structured outcome
+    /// instead of this projection.
+    ///
+    /// # Errors
+    /// Returns the original rejection, or a provider error carrying
+    /// `outbound_audit_failed`, `outbound_ambiguous` or
+    /// `outbound_partial_failure` when the send was accepted with a
+    /// post-acceptance failure.
+    pub fn into_public_message(self, provider: &str) -> Result<Message> {
+        match self {
+            Self::Accepted {
+                messages,
+                audit_failure,
+            } => {
+                if let Some(reason) = audit_failure {
+                    return Err(IrisError::Provider {
+                        provider: provider.to_owned(),
+                        message: format!("outbound_audit_failed: {reason}"),
+                    });
+                }
+                messages
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| IrisError::Provider {
+                        provider: provider.to_owned(),
+                        message: "provider reported an accepted send without a message".to_owned(),
+                    })
+            }
+            Self::Rejected(error) => Err(error),
+            Self::Ambiguous { reason, .. } => Err(IrisError::Provider {
+                provider: provider.to_owned(),
+                message: format!("outbound_ambiguous: {reason}"),
+            }),
+            Self::Partial { later, .. } => match later {
+                SendLaterFailure::Rejected(error) => Err(error),
+                SendLaterFailure::Ambiguous { reason, .. } => Err(IrisError::Provider {
+                    provider: provider.to_owned(),
+                    message: format!("outbound_partial_failure: outbound_ambiguous: {reason}"),
+                }),
+            },
+        }
+    }
+}
+
 /// The core trait every messaging source must implement.
 ///
 /// Providers normalize their source-specific data into Iris's unified model.
@@ -240,6 +353,28 @@ pub trait MessageProvider: Send + Sync {
     /// produced by the provider's first external request (for multi-request
     /// sends, later media are not synthesized into it).
     async fn send_message(&self, thread_id: &str, message: &OutboundMessage) -> Result<Message>;
+
+    /// Classify one external send attempt without discarding post-acceptance
+    /// facts.
+    ///
+    /// The default is the conservative legacy mapping: `Ok` is one accepted
+    /// message and `Err` is a rejection. Send-capable providers override this
+    /// to distinguish a transport failure after dispatch (ambiguous), an
+    /// explicit source rejection, and a multi-request send that failed after
+    /// an accepted request.
+    async fn send_message_outcome(
+        &self,
+        thread_id: &str,
+        message: &OutboundMessage,
+    ) -> SendMessageOutcome {
+        match self.send_message(thread_id, message).await {
+            Ok(message) => SendMessageOutcome::Accepted {
+                messages: vec![message],
+                audit_failure: None,
+            },
+            Err(error) => SendMessageOutcome::Rejected(error),
+        }
+    }
 
     /// Subscribe to a fallible realtime stream of normalized messages.
     ///

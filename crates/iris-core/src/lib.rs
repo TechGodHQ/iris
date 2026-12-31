@@ -67,7 +67,8 @@ pub use owner_index::{
     OwnerResolution, TrustedOwnerObservation,
 };
 pub use provider::{
-    MessageProvider, ProviderCapability, ProviderDescriptor, ProviderMetadata, ThreadFilter,
+    MessageProvider, ProviderCapability, ProviderDescriptor, ProviderMetadata, SendLaterFailure,
+    SendMessageOutcome, ThreadFilter,
 };
 pub use realtime::{
     MessageStream, REALTIME_AUDIT_SCHEMA_VERSION, RealtimeAttachmentSummary, RealtimeAuditMetadata,
