@@ -15,7 +15,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use iris_claude_hooks::{
     AckKind, AttemptFailure, DeliveryReport, EntryState, IngestSubmitter, ReceiptError,
     ReceiptRecord, ReceiptStore, RetryPolicy, Spool, SpoolEntry, SpoolError, SpoolLimits,
-    SpoolOutcome, TerminalCause, derive_receipt_key,
+    SpoolOutcome, TerminalCause, batch_envelope, derive_receipt_key,
 };
 use iris_providers::claude_hooks::HookSourceConfig;
 use pretty_assertions::assert_eq;
@@ -457,7 +457,10 @@ async fn deliver_due_acknowledges_applied_batch_by_exact_bytes() {
     );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body, record.batch_json.as_bytes());
+    assert_eq!(
+        requests[0].body,
+        batch_envelope(&record.batch_json).as_bytes()
+    );
 }
 
 #[tokio::test]
@@ -494,7 +497,10 @@ async fn offline_then_reconnect_retries_identical_batch() {
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body, record.batch_json.as_bytes());
+    assert_eq!(
+        requests[0].body,
+        batch_envelope(&record.batch_json).as_bytes()
+    );
     assert_eq!(load_record(dir.path(), &entry.receipt_key), record);
 }
 
@@ -526,7 +532,10 @@ async fn response_lost_after_commit_retries_with_identical_bytes() {
     assert_eq!(report.acknowledged, 1);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body, record.batch_json.as_bytes());
+    assert_eq!(
+        requests[0].body,
+        batch_envelope(&record.batch_json).as_bytes()
+    );
     let entry = spool.entry(&entry.receipt_key).unwrap().unwrap();
     assert_eq!(
         entry.state,
@@ -628,7 +637,10 @@ async fn auth_failure_is_terminal_and_requeue_preserves_identity() {
     assert_eq!(load_record(dir.path(), &entry.receipt_key), record);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].body, record.batch_json.as_bytes());
+    assert_eq!(
+        requests[1].body,
+        batch_envelope(&record.batch_json).as_bytes()
+    );
 }
 
 #[tokio::test]

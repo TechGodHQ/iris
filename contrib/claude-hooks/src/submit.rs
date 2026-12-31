@@ -11,6 +11,17 @@ use serde::Deserialize;
 
 use crate::{error::ReceiptError, record::ReceiptRecord};
 
+/// Wrap the exact persisted batch bytes in the declared `ingest_batch`
+/// parameter envelope (`{"batch": <IngestBatch>}`).
+///
+/// The batch bytes themselves are embedded unchanged; the server unwraps the
+/// body's `batch` member before deserializing `IngestBatch`
+/// (`crates/iris-server/src/routes.rs`, generic ingest handler).
+#[must_use]
+pub fn batch_envelope(batch_json: &str) -> String {
+    format!("{{\"batch\":{batch_json}}}")
+}
+
 /// A valid Iris acknowledgement of a submitted batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestAck {
@@ -88,7 +99,7 @@ impl IngestSubmitter {
             .client
             .post(self.endpoint.clone())
             .header(CONTENT_TYPE, "application/json")
-            .body(record.batch_json.clone());
+            .body(batch_envelope(&record.batch_json));
         if let Some(token) = &self.bearer_token {
             request = request.bearer_auth(token);
         }

@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/user/.local/bin/iris-claude-hooks enqueue --managed-by=iris-claude-hooks",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/user/.local/bin/iris-claude-hooks enqueue --managed-by=iris-claude-hooks",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1081,7 +1081,9 @@ dependencies = [
 name = "iris-claude-hooks"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
+ "clap",
  "fs2",
  "iris-core",
  "iris-providers",

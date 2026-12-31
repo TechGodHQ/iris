@@ -10,16 +10,23 @@ publish = false
 [lints]
 workspace = true
 
+[[bin]]
+name = "iris-claude-hooks"
+path = "src/main.rs"
+
 [dependencies]
 iris-core = { path = "../../crates/iris-core" }
 iris-providers = { path = "../../crates/iris-providers" }
+anyhow = { workspace = true }
 chrono = { workspace = true }
+clap = { workspace = true }
 fs2 = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
