@@ -114,6 +114,54 @@ impl ReceiptStore {
         )
     }
 
+    /// Load the durable record for a receipt key, if one exists.
+    ///
+    /// A malformed or truncated record is quarantined with a content-free
+    /// diagnostic and reported as [`ReceiptError::CorruptRecord`]; a missing
+    /// record returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns [`ReceiptError::Read`] when the record cannot be read and
+    /// [`ReceiptError::CorruptRecord`] after quarantining an unusable record.
+    pub fn load(&self, receipt_key: &str) -> Result<Option<ReceiptRecord>, ReceiptError> {
+        let stem = record_stem(receipt_key);
+        let path = self.records_dir().join(format!("{stem}.json"));
+        match Self::load_record(&path)? {
+            Loaded::Found(record) => Ok(Some(record)),
+            Loaded::Corrupt if path.exists() => {
+                let diagnostic = self.quarantine(&path, "malformed_or_truncated_record")?;
+                Err(ReceiptError::CorruptRecord { diagnostic })
+            }
+            Loaded::Corrupt => Ok(None),
+        }
+    }
+
+    /// Remove the durable record for a receipt key, if present.
+    ///
+    /// Intended only for spool retention of acknowledged entries and explicit
+    /// operator purges; the caller owns the policy decision.
+    ///
+    /// # Errors
+    /// Returns [`ReceiptError::Write`] when the record exists but cannot be
+    /// removed.
+    pub fn remove_record(&self, receipt_key: &str) -> Result<bool, ReceiptError> {
+        let stem = record_stem(receipt_key);
+        let path = self.records_dir().join(format!("{stem}.json"));
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                sync_directory(&self.records_dir()).map_err(|error| {
+                    ReceiptError::Write(format!("sync receipt directory: {error}"))
+                })?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(ReceiptError::Write(format!(
+                "remove receipt record {}: {error}",
+                path.display()
+            ))),
+        }
+    }
+
     /// Accept a parsed hook payload under an explicit stable receipt key.
     ///
     /// The same key always returns the same occurrence identity, timestamp and
