@@ -4007,4 +4007,36 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(expired["error"], "retained_cursor_expired");
     }
+
+    #[tokio::test]
+    async fn provider_error_body_omits_refused_connection_token() {
+        const SECRET: &str = "instagram-made-up-non-secret-token";
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback test port");
+        let port = listener.local_addr().expect("loopback address").port();
+        drop(listener);
+        let provider = iris_providers::instagram::InstagramProvider::with_base_url(
+            SECRET,
+            format!("http://127.0.0.1:{port}/v23.0"),
+        )
+        .expect("provider builds");
+        let error = provider
+            .list_contacts(None)
+            .await
+            .expect_err("refused connection fails");
+
+        let (status, Json(body)) = provider_error("instagram", &error);
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            !body.error.contains(SECRET),
+            "502 body leaked the token: {}",
+            body.error
+        );
+        assert!(
+            body.error.starts_with("provider 'instagram' failed: "),
+            "502 body should keep the provider framing: {}",
+            body.error
+        );
+    }
 }
