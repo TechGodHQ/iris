@@ -55,3 +55,37 @@ pub enum ReceiptError {
     #[error("ingest endpoint returned an invalid acknowledgement")]
     InvalidAcknowledgement,
 }
+
+/// A failure of the durable spool layer.
+///
+/// Diagnostics are deliberately content-free: no variant carries hook payload
+/// text, transcript content, tool payloads, working directories or credentials.
+#[derive(Debug, Error)]
+pub enum SpoolError {
+    /// A receipt-store or submission failure beneath the spool.
+    #[error(transparent)]
+    Receipt(#[from] ReceiptError),
+    /// The spool is at a settled capacity bound and refused a new entry.
+    #[error("spool queue is full at {entries} entries / {bytes} bytes; no entry was accepted")]
+    QueueFull {
+        /// Live entry count at refusal.
+        entries: usize,
+        /// Total on-disk bytes at refusal.
+        bytes: u64,
+    },
+    /// The requested state transition is not valid for the entry's current state.
+    #[error("spool entry state transition is invalid: {0}")]
+    InvalidTransition(String),
+    /// A spool entry file was malformed and has been quarantined.
+    #[error("spool entry is corrupt; content-free diagnostic at {diagnostic}")]
+    CorruptEntry {
+        /// Path to the content-free quarantine diagnostic.
+        diagnostic: PathBuf,
+    },
+    /// A spool entry could not be encoded.
+    #[error("spool entry encoding failed: {0}")]
+    Encoding(String),
+    /// The supplied spool limits or retry policy are unusable.
+    #[error("invalid spool configuration: {0}")]
+    InvalidConfig(String),
+}
