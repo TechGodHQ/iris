@@ -1,0 +1,24 @@
+[Unit]
+Description=Iris Claude Code hook sender
+Documentation=https://github.com/TechGodHQ/iris/blob/main/docs/providers/claude-code.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The environment file holds the endpoint and a reference to the secret.
+# It must be mode 0600 and must not be committed to any repository.
+EnvironmentFile=%h/.config/iris/claude-hooks.env
+ExecStart=%h/.local/bin/iris-claude-hooks send
+Restart=on-failure
+RestartSec=5s
+# The sender reads only its state root and environment.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/iris/claude-hooks
+# Adjust ReadWritePaths if IRIS_HOOK_STATE_DIR points elsewhere.
+
+[Install]
+WantedBy=default.target

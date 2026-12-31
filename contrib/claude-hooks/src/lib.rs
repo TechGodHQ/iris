@@ -13,6 +13,11 @@
 //! read transcripts, tool payloads, raw working directories, or credentials,
 //! and it never writes credential material into a receipt record.
 
+pub mod config;
+pub mod install;
+pub mod probe;
+pub mod status;
+
 mod boundary;
 mod entry;
 mod error;
@@ -29,4 +34,4 @@ pub use policy::{AttemptFailure, MAX_EVENT_BYTES, RetryDecision, RetryPolicy, Sp
 pub use record::{RECEIPT_RECORD_SCHEMA_VERSION, ReceiptRecord};
 pub use spool::{DeliveryReport, Spool, SpoolOutcome, SpoolUsage};
 pub use store::{ReceiptOutcome, ReceiptStore, derive_receipt_key};
-pub use submit::{IngestAck, IngestSubmitter, SubmitFailure};
+pub use submit::{IngestAck, IngestSubmitter, SubmitFailure, batch_envelope};

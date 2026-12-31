@@ -8,6 +8,7 @@ use std::{
 
 use iris_claude_hooks::{
     IngestAck, IngestSubmitter, ReceiptError, ReceiptOutcome, ReceiptRecord, ReceiptStore,
+    batch_envelope,
 };
 use iris_providers::claude_hooks::{HookSourceConfig, IgnoredReason, RejectedReason};
 use pretty_assertions::assert_eq;
@@ -263,7 +264,7 @@ async fn submission_uses_exact_persisted_bytes() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/ingest"))
-        .and(body_string(record.batch_json.clone()))
+        .and(body_string(batch_envelope(&record.batch_json)))
         .respond_with(ResponseTemplate::new(201).set_body_raw(
             r#"{"outcome":"applied","committed_at":"2026-12-30T00:00:00Z"}"#,
             "application/json",
@@ -281,7 +282,10 @@ async fn submission_uses_exact_persisted_bytes() {
     assert_eq!(ack, IngestAck::Applied);
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].body, record.batch_json.as_bytes());
+    assert_eq!(
+        requests[0].body,
+        batch_envelope(&record.batch_json).as_bytes()
+    );
 }
 
 #[tokio::test]
