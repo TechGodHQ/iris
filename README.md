@@ -23,6 +23,11 @@ To add another source, you implement one Rust trait.
 - **Audit log:** sends are recorded in a hash-chained log, so you can tell if an entry was changed.
 - **Self-hosted:** run it from the Docker image or build it with Cargo.
 
+Herdr workstation events can be bridged to Iris's existing authenticated
+`POST /ingest` contract by the separate `iris-herdr-bridge` daemon. See
+[`docs/providers/herdr-bridge.md`](docs/providers/herdr-bridge.md) for its
+protocol-19, bounded-spool, retry, and manual systemd installation contract.
+
 ## Quick Start
 
 ```bash
