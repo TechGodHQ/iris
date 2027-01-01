@@ -418,10 +418,7 @@ pub fn operation_for_request(method: &Method, path: &str) -> Option<Operation> {
         if single_segment(path, "/poll/messages/").is_some() {
             return Some(Operation::PollMessages);
         }
-        if single_segment(path, "/v1/attachments/").is_some_and(|rest| {
-            rest.strip_suffix("/content")
-                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
-        }) {
+        if attachment_content_id(path).is_some() {
             return Some(Operation::AttachmentContent);
         }
     } else if method == Method::POST {
@@ -451,6 +448,22 @@ fn single_segment<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         Some(rest)
     }
+}
+
+/// The attachment id in the handwritten `GET /v1/attachments/{id}/content`
+/// route.
+///
+/// The remainder after the prefix always carries the `content` segment, so
+/// [`single_segment`] cannot match this route. Require exactly
+/// `<non-empty id>/content`: one further slash, no trailing or additional
+/// segment.
+fn attachment_content_id(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/attachments/")?;
+    let (id, tail) = rest.split_once('/')?;
+    if id.is_empty() || tail != "content" {
+        return None;
+    }
+    Some(id)
 }
 
 /// Resolve one scoped credential against durable authority.
@@ -762,6 +775,52 @@ mod tests {
                 )
             });
             assert_eq!(operation.name(), route.name);
+        }
+    }
+
+    /// The router binds handwritten routes the generator does not enumerate.
+    /// Each must still resolve to its operation, and the attachment matcher
+    /// must accept exactly the two-segment `<id>/content` shape.
+    #[test]
+    fn handwritten_routes_map_to_their_operations() {
+        assert_eq!(
+            operation_for_request(&Method::GET, "/status"),
+            Some(Operation::Status)
+        );
+        assert_eq!(
+            operation_for_request(&Method::GET, "/contract"),
+            Some(Operation::Contract)
+        );
+        let id = "0b7e2b7a-6a1b-4c55-9d0f-2a8f6a0f7c11";
+        let content = format!("/v1/attachments/{id}/content");
+        assert_eq!(
+            operation_for_request(&Method::GET, &content),
+            Some(Operation::AttachmentContent)
+        );
+        assert_eq!(
+            operation_for_request(&Method::HEAD, &content),
+            Some(Operation::AttachmentContent)
+        );
+        assert_eq!(
+            operation_for_request(&Method::POST, &content),
+            None,
+            "the attachment content route is GET/HEAD only"
+        );
+        for path in [
+            "/v1/attachments/".to_owned(),
+            "/v1/attachments//content".to_owned(),
+            format!("/v1/attachments/{id}"),
+            format!("/v1/attachments/{id}/"),
+            format!("/v1/attachments/{id}/content/"),
+            format!("/v1/attachments/{id}/content/extra"),
+            format!("/v1/attachments/{id}/other"),
+            format!("/v1/attachments/{id}/content{id}"),
+        ] {
+            assert_eq!(
+                operation_for_request(&Method::GET, &path),
+                None,
+                "path {path} must not resolve to an operation"
+            );
         }
     }
 

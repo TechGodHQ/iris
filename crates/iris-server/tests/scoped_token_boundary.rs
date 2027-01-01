@@ -25,11 +25,12 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use iris_core::{
-    AuditEntry, AuditFilter, AuditLog, AuthorityGeneration, ClientId, ClockSkew, Contact,
-    IrisError, Message, MessageProvider, MintTokenRequest, OutboundMessage, PrincipalId,
-    PrincipalRevocation, ProviderCapability, ProviderMetadata, RecordOutcome, Result as IrisResult,
-    Scope, ScopeSet, ScopedTokenAuthority, SourceGrantSet, StoredTokenRecord, Thread, ThreadFilter,
-    TokenAuthorityError, TokenDigest, TokenGrants, TokenId, TokenState,
+    AttachmentContent, AttachmentRef, AttachmentStore, AuditEntry, AuditFilter, AuditLog,
+    AuthorityGeneration, ClientId, ClockSkew, Contact, IrisError, Message, MessageProvider,
+    MintTokenRequest, OutboundMessage, PrincipalId, PrincipalRevocation, ProviderCapability,
+    ProviderMetadata, RecordOutcome, Result as IrisResult, Scope, ScopeSet, ScopedTokenAuthority,
+    SourceGrantSet, StoredTokenRecord, Thread, ThreadFilter, TokenAuthorityError, TokenDigest,
+    TokenGrants, TokenId, TokenState,
 };
 use iris_server::{
     AuthModeSetting, AuthSettings, IngestPublicationSettings, ScopedAuthSettings, SseSettings,
@@ -283,7 +284,38 @@ struct Fixture {
     app: Router,
     spy: Arc<SpyProvider>,
     authority: Arc<TestAuthority>,
+    attachments: Arc<CountingStore>,
     _tmp: TempDir,
+}
+
+/// Attachment store wrapper that counts `get` calls, so a denial can prove the
+/// handler never reached storage.
+#[derive(Debug)]
+struct CountingStore {
+    inner: iris_storage::LocalFsStore,
+    reads: AtomicUsize,
+}
+
+impl CountingStore {
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AttachmentStore for CountingStore {
+    async fn store(&self, content: AttachmentContent) -> IrisResult<AttachmentRef> {
+        self.inner.store(content).await
+    }
+
+    async fn get(&self, id: &uuid::Uuid) -> IrisResult<AttachmentContent> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(id).await
+    }
+
+    async fn delete(&self, id: &uuid::Uuid) -> IrisResult<()> {
+        self.inner.delete(id).await
+    }
 }
 
 fn fixture(
@@ -293,6 +325,10 @@ fn fixture(
 ) -> Fixture {
     let tmp = tempfile::tempdir().expect("tempdir");
     let spy = Arc::new(SpyProvider::default());
+    let attachments = Arc::new(CountingStore {
+        inner: iris_storage::LocalFsStore::new(tmp.path()),
+        reads: AtomicUsize::new(0),
+    });
     let auth = AuthSettings {
         mode,
         scoped: Some(ScopedAuthSettings {
@@ -303,7 +339,7 @@ fn fixture(
     };
     let app = create_app_with_auth_settings(
         vec![spy.clone() as Arc<dyn MessageProvider>],
-        Arc::new(iris_storage::LocalFsStore::new(tmp.path())),
+        attachments.clone(),
         Arc::new(NullAudit),
         None,
         [],
@@ -319,6 +355,7 @@ fn fixture(
         app,
         spy,
         authority,
+        attachments,
         _tmp: tmp,
     }
 }
@@ -954,4 +991,90 @@ async fn mcp_tools_require_the_same_scope_as_http() {
     assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
     assert_error(&body, "insufficient_scope");
     assert_eq!(fixture.spy.list_calls(), 1, "no second list call");
+}
+
+/// The handwritten `/v1/attachments/{id}/content` route is bound by the same
+/// gate: a key without `iris.attachments.read` is refused before the handler
+/// touches storage, and a key with it receives the stored bytes.
+#[tokio::test]
+async fn attachment_content_requires_the_attachments_scope() {
+    let authority = TestAuthority::with_records(vec![
+        record("TA-1", "secret-a", &[Scope::MessagesRead], false, 3_600),
+        record("TA-2", "secret-b", &[Scope::AttachmentsRead], false, 3_600),
+    ]);
+    let fixture = fixture(AuthModeSetting::ScopedTokens, None, authority);
+    let bytes = b"synthetic attachment bytes".to_vec();
+    let stored = fixture
+        .attachments
+        .store(AttachmentContent {
+            mime_type: "text/plain".to_owned(),
+            filename: Some("synthetic.txt".to_owned()),
+            bytes: bytes.clone(),
+        })
+        .await
+        .expect("store attachment");
+    let path = format!("/v1/attachments/{}/content", stored.id);
+
+    // No credential: the route is not open.
+    let (status, body, _) = send(fixture.app.clone(), Method::GET, &path, None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    assert_eq!(
+        fixture.attachments.reads(),
+        0,
+        "an unauthenticated request must not read the attachment store"
+    );
+
+    // A key without iris.attachments.read is refused before any store read.
+    let (status, body, _) = send(
+        fixture.app.clone(),
+        Method::GET,
+        &path,
+        Some("secret-a"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_error(&body, "insufficient_scope");
+    assert_eq!(
+        fixture.attachments.reads(),
+        0,
+        "a denied request must not read the attachment store"
+    );
+
+    // HEAD is the same route under the same scope.
+    let (status, body, _) = send(
+        fixture.app.clone(),
+        Method::HEAD,
+        &path,
+        Some("secret-a"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+    assert_eq!(
+        fixture.attachments.reads(),
+        0,
+        "a denied HEAD must not read the attachment store"
+    );
+
+    // A key holding iris.attachments.read gets the stored bytes.
+    let (status, body, headers) = send(
+        fixture.app.clone(),
+        Method::GET,
+        &path,
+        Some("secret-b"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body.as_bytes(), bytes.as_slice());
+    assert_eq!(
+        headers
+            .get(header::CONTENT_TYPE)
+            .expect("content type")
+            .to_str()
+            .expect("ascii"),
+        "text/plain"
+    );
+    assert_eq!(fixture.attachments.reads(), 1, "one admitted read");
 }
