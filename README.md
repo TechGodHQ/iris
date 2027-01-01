@@ -11,6 +11,7 @@ Every messaging service has its own API, its own data model and its own login. I
 - **Telegram:** through a bot, so Iris sees the chats your bot is in.
 - **Email:** over IMAP and SMTP, with as many mailboxes as you want.
 - **SMS:** through Termux:API on an Android phone over SSH, reading and sending.
+- **Herdr:** workspace and agent-status events from a local Herdr 0.8.0 daemon, bridged over Iris's authenticated ingest; see [the Herdr provider guide](docs/providers/herdr.md).
 
 To add another source, you implement one Rust trait.
 
