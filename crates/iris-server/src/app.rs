@@ -10,6 +10,7 @@ use iris_core::{AttachmentStore, AuditLog, IngestStore, MessageProvider};
 use iris_providers::ForwardPollService;
 
 use crate::{
+    auth::{AuthModeSetting, AuthSettings, ScopedAuthSettings},
     publication::{IngestPublicationSettings, IngestPublisher},
     replay_broker::ReplayBroker,
     routes,
@@ -72,6 +73,10 @@ pub struct AppState {
     pub(crate) replay_broker: ReplayBroker,
     /// Optional static bearer token for the general HTTP API.
     pub api_token: Option<Arc<str>>,
+    /// Declared authorization mode.
+    pub auth_mode: AuthModeSetting,
+    /// Durable scoped-token authority settings, when the mode resolves them.
+    pub scoped_auth: Option<ScopedAuthSettings>,
     /// Optional forward-poll trusted context and service.
     pub forward_poll: Option<ForwardPollSettings>,
 }
@@ -294,6 +299,42 @@ pub fn create_app_with_forward_poll(
     cors_allowed_origins: Vec<HeaderValue>,
     forward_poll: Option<ForwardPollSettings>,
 ) -> Router {
+    create_app_with_auth_settings(
+        providers,
+        attachments,
+        audit,
+        ingest,
+        ingest_sources,
+        ingest_secrets,
+        sse,
+        api_token,
+        publication,
+        cors_allowed_origins,
+        forward_poll,
+        AuthSettings::default(),
+    )
+}
+
+/// Creates the application with an explicit authorization mode.
+///
+/// [`AuthSettings::default`] is `static_bearer`, which keeps every existing
+/// caller byte-identical. A scoped-capable mode without durable authority
+/// settings fails closed at the gate with 503.
+#[allow(clippy::too_many_arguments)]
+pub fn create_app_with_auth_settings(
+    providers: Vec<Arc<dyn MessageProvider>>,
+    attachments: Arc<dyn AttachmentStore>,
+    audit: Arc<dyn AuditLog>,
+    ingest: Option<Arc<dyn IngestStore>>,
+    ingest_sources: impl IntoIterator<Item = String>,
+    ingest_secrets: BTreeMap<String, String>,
+    sse: SseSettings,
+    api_token: Option<String>,
+    publication: IngestPublicationSettings,
+    cors_allowed_origins: Vec<HeaderValue>,
+    forward_poll: Option<ForwardPollSettings>,
+    auth: AuthSettings,
+) -> Router {
     let ingest_sources = ingest_sources.into_iter().collect();
     // A blank configuration value must never turn into a valid empty bearer token.
     let ingest_secrets = ingest_secrets
@@ -314,6 +355,8 @@ pub fn create_app_with_forward_poll(
         api_token: api_token
             .filter(|token| !token.trim().is_empty())
             .map(Arc::from),
+        auth_mode: auth.mode,
+        scoped_auth: auth.scoped,
         forward_poll,
     };
     if let Some(store) = state.ingest.clone() {
