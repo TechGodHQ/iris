@@ -465,9 +465,13 @@ async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
                 // A pre-acceptance provider rejection keeps the historical
                 // try-each-provider behavior. A post-acceptance outcome stops
                 // here: retrying another provider could resend an accepted
-                // message.
+                // message. It is printed as the same `OutboundSendFailure`
+                // JSON the generated HTTP and MCP surfaces emit.
                 if error.rejection().is_some() {
                     continue;
+                }
+                if let Some(failure) = error.wire_failure() {
+                    return Err(anyhow::anyhow!(failure.to_string()));
                 }
                 return Err(anyhow::anyhow!(error.to_string()));
             }

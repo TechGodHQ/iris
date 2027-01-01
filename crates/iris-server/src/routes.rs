@@ -847,14 +847,16 @@ fn retained_error_response(error: &IrisError) -> Response {
     (status, Json(body)).into_response()
 }
 
+#[allow(clippy::result_large_err)]
 async fn send_message(
     state: &AppState,
     input: generated::GeneratedOperationInput,
-) -> Result<Json<Message>, (StatusCode, Json<ErrorResponse>)> {
-    let thread_id = required_path(&input, "thread_id")?;
-    let request: SendMessageRequest = serde_json::from_value(input.body).map_err(bad_request)?;
+) -> Result<Json<Message>, Response> {
+    let thread_id = required_path(&input, "thread_id").map_err(IntoResponse::into_response)?;
+    let request: SendMessageRequest =
+        serde_json::from_value(input.body).map_err(|error| bad_request(error).into_response())?;
     let attachments = iris_core::decode_attachments(request.attachments.as_ref())
-        .map_err(|error| bad_request(error.to_string()))?;
+        .map_err(|error| bad_request(error.to_string()).into_response())?;
     let provider_id = request.provider;
     let outbound = OutboundMessage {
         body: request.body,
@@ -867,8 +869,12 @@ async fn send_message(
         // intentionally authoritative even when two same-type instances expose
         // colliding source thread IDs; without it, ownership discovery remains
         // the deterministic fallback.
-        Some(provider_id) => provider_by_id(state, provider_id)?,
-        None => provider_for_thread(state, &thread_id).await?,
+        Some(provider_id) => {
+            provider_by_id(state, provider_id).map_err(IntoResponse::into_response)?
+        }
+        None => provider_for_thread(state, &thread_id)
+            .await
+            .map_err(IntoResponse::into_response)?,
     };
     let message = iris_providers::capture::send_message_and_capture(
         provider.as_ref(),
@@ -1118,21 +1124,29 @@ fn live_query_error(error: LiveQueryError) -> (StatusCode, Json<ErrorResponse>) 
 /// Map a structured send/capture outcome to the HTTP error response.
 ///
 /// A pre-acceptance provider rejection keeps its existing status mapping. A
-/// post-acceptance outcome is a gateway failure that names the stable code;
-/// it never claims the provider rejected the accepted result.
+/// post-acceptance outcome is the declared `OutboundSendFailure` JSON object
+/// shared with the compiled CLI and MCP surfaces; it carries the stable code,
+/// sanitized accepted identities and `automatic_retry=false`, and never claims
+/// the provider rejected the accepted result. A typed identity/replay conflict
+/// is a 409; every other post-acceptance outcome is a 502 gateway failure.
 fn send_capture_error(
     provider_id: &str,
     error: &iris_providers::capture::SendCaptureError,
-) -> (StatusCode, Json<ErrorResponse>) {
+) -> Response {
     if let Some(rejection) = error.rejection() {
-        return provider_error(provider_id, rejection);
+        return provider_error(provider_id, rejection).into_response();
     }
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(ErrorResponse {
-            error: format!("provider '{provider_id}' failed: {error}"),
-        }),
-    )
+    let status = match error {
+        iris_providers::capture::SendCaptureError::Conflict { .. } => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    let body = error.wire_failure().unwrap_or_else(|| {
+        serde_json::json!({
+            "error": error.code(),
+            "automatic_retry": false,
+        })
+    });
+    (status, Json(body)).into_response()
 }
 
 fn provider_error(provider_id: &str, error: &IrisError) -> (StatusCode, Json<ErrorResponse>) {
@@ -1657,6 +1671,15 @@ mod tests {
             api_token: None,
             forward_poll: None,
         }
+    }
+
+    async fn error_body(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body bytes");
+        let value = serde_json::from_slice(&bytes).expect("error body is JSON");
+        (status, value)
     }
 
     fn router_with_api_token(api_token: &str) -> axum::Router {
@@ -3091,14 +3114,15 @@ mod tests {
         let mut request = input_with_thread(unknown, &[]);
         request.body = serde_json::json!({"body": "hello"});
         let started = std::time::Instant::now();
-        let (status, Json(error)) = send_message(&state, request).await.unwrap_err();
+        let response = send_message(&state, request).await.unwrap_err();
         let elapsed = started.elapsed();
         assert!(
             elapsed <= FIRST_SEND_BOUND,
             "first unknown-id send took {elapsed:?}, bound {FIRST_SEND_BOUND:?}"
         );
+        let (status, error) = error_body(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(error.error, format!("thread not found: {unknown}"));
+        assert_eq!(error["error"], format!("thread not found: {unknown}"));
         let calls_after_miss = total_calls(&call_counts);
 
         // Repeat 404: answered from the bounded negative cache with no
@@ -3106,14 +3130,15 @@ mod tests {
         let mut request = input_with_thread(unknown, &[]);
         request.body = serde_json::json!({"body": "hello"});
         let started = std::time::Instant::now();
-        let (status, Json(error)) = send_message(&state, request).await.unwrap_err();
+        let response = send_message(&state, request).await.unwrap_err();
         let elapsed = started.elapsed();
         assert!(
             elapsed <= CACHED_REPEAT_BOUND,
             "repeat 404 took {elapsed:?}, bound {CACHED_REPEAT_BOUND:?}"
         );
+        let (status, error) = error_body(response).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(error.error, format!("thread not found: {unknown}"));
+        assert_eq!(error["error"], format!("thread not found: {unknown}"));
         assert_eq!(
             total_calls(&call_counts),
             calls_after_miss,
@@ -3521,10 +3546,14 @@ mod tests {
             }],
         });
 
-        let (status, Json(error)) = send_message(&state, input).await.unwrap_err();
+        let response = send_message(&state, input).await.unwrap_err();
+        let (status, error) = error_body(response).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(error.error.contains("mixes"), "{}", error.error);
+        assert!(
+            error["error"].as_str().unwrap().contains("mixes"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -3542,10 +3571,14 @@ mod tests {
             }],
         });
 
-        let (status, Json(error)) = send_message(&state, input).await.unwrap_err();
+        let response = send_message(&state, input).await.unwrap_err();
+        let (status, error) = error_body(response).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(error.error.contains("only stored_id"), "{}", error.error);
+        assert!(
+            error["error"].as_str().unwrap().contains("only stored_id"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -3563,10 +3596,14 @@ mod tests {
             }],
         });
 
-        let (status, Json(error)) = send_message(&state, input).await.unwrap_err();
+        let response = send_message(&state, input).await.unwrap_err();
+        let (status, error) = error_body(response).await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(error.error.contains("base64"), "{}", error.error);
+        assert!(
+            error["error"].as_str().unwrap().contains("base64"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

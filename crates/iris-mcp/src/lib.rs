@@ -159,7 +159,22 @@ impl McpServer {
                 Ok(page) => json!(page),
                 Err(error) => return Ok(tool_result(&retained_error_json(&error), true)),
             },
-            "send_message" => serde_json::to_value(self.send_message(&request.arguments).await?)?,
+            "send_message" => match self.send_message(&request.arguments).await {
+                Ok(message) => serde_json::to_value(message)?,
+                Err(error) => {
+                    // Carry the shared `OutboundSendFailure` object verbatim so
+                    // this transport reports the same code and accepted
+                    // identities as generated HTTP and the compiled CLI. A
+                    // pre-acceptance rejection keeps the historical error text.
+                    if let Some(capture) =
+                        error.downcast_ref::<iris_providers::capture::SendCaptureError>()
+                        && let Some(failure) = capture.wire_failure()
+                    {
+                        return Ok(tool_result(&failure, true));
+                    }
+                    return Err(error);
+                }
+            },
             "audit_query" => serde_json::to_value(self.audit_query(&request.arguments).await?)?,
             "ingest_batch" => serde_json::to_value(self.ingest_batch(&request.arguments).await?)?,
             "poll_messages" => {
@@ -348,7 +363,7 @@ impl McpServer {
             &outbound,
         )
         .await
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .map_err(anyhow::Error::new)
     }
 
     async fn ingest_batch(&self, arguments: &Value) -> anyhow::Result<Value> {
@@ -588,7 +603,7 @@ mod tests {
     use iris_core::{
         AuditAction, AuditEvent, AuditLog, IngestMutation, ProviderCapability, ProviderMetadata,
     };
-    use iris_providers::mock::MockProvider;
+    use iris_providers::mock::{MockProvider, MockSendMode};
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use tokio::io::BufReader;
@@ -955,6 +970,54 @@ mod tests {
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(entries, vec![expected]);
+    }
+
+    #[tokio::test]
+    async fn send_message_tool_returns_the_shared_structured_failure_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let audit: Arc<dyn AuditLog> =
+            Arc::new(iris_audit::LocalFsAuditLog::new(temp.path().join("audit")));
+        let mock = Arc::new(
+            MockProvider::with_audit(audit.clone())
+                .with_instance_id("mock.prefix")
+                .with_send_mode(MockSendMode::AcceptedPrefixThenRejected)
+                .with_occurrence_id("m-1"),
+        );
+        let server = McpServer::new(vec![mock as Arc<dyn MessageProvider>], audit);
+
+        let response = server
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "send_message",
+                    "arguments": {
+                        "thread_id": "chat-7",
+                        "body": "with attachment",
+                        "provider": "mock.prefix",
+                        "attachments": [{
+                            "mime_type": "image/png",
+                            "filename": "first.png",
+                            "data_base64": "aGk="
+                        }]
+                    }
+                }
+            }))
+            .await;
+
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error content text");
+        let failure: Value = serde_json::from_str(text).expect("structured failure JSON");
+        assert_eq!(failure["error"], "outbound_partial_failure");
+        assert_eq!(failure["automatic_retry"], false);
+        assert_eq!(
+            failure["accepted_prefixes"][0]["occurrence_id"],
+            "m-1-prefix"
+        );
+        assert_eq!(failure["accepted_prefixes"][0]["source"], "mock");
     }
 
     #[tokio::test]
