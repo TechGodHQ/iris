@@ -439,6 +439,39 @@ impl TokenDigest {
         Self(bytes)
     }
 
+    /// The lowercase hex form a durable store persists.
+    ///
+    /// This renders the digest, never the secret: a digest is not a credential
+    /// and cannot be presented as one.
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        use std::fmt::Write as _;
+        let mut encoded = String::with_capacity(64);
+        for byte in self.0 {
+            write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        encoded
+    }
+
+    /// Parse a lowercase or uppercase hex digest.
+    ///
+    /// Anything other than exactly 64 hex digits is rejected, so a truncated or
+    /// padded stored value can never be read as a digest.
+    #[must_use]
+    pub fn from_hex(encoded: &str) -> Option<Self> {
+        if encoded.len() != 64 {
+            return None;
+        }
+        let digits = encoded.as_bytes();
+        let mut bytes = [0u8; 32];
+        for index in 0..32 {
+            let high = hex_value(digits[index * 2])?;
+            let low = hex_value(digits[index * 2 + 1])?;
+            bytes[index] = high << 4 | low;
+        }
+        Some(Self(bytes))
+    }
+
     /// Compare two digests without an early exit.
     #[must_use]
     pub fn ct_eq(self, other: Self) -> bool {
@@ -453,6 +486,16 @@ impl TokenDigest {
 impl fmt::Debug for TokenDigest {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("TokenDigest(<redacted>)")
+    }
+}
+
+/// One hex digit, or `None` for any non-hex byte.
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -685,6 +728,41 @@ impl TokenRecord {
             state: TokenState::Active,
             authority_generation,
         }
+    }
+
+    /// Rebuild one record from a persisted digest and its stored fields.
+    ///
+    /// A durable authority store keeps only the secret's digest, so a record
+    /// read back can never be reconstructed through [`TokenRecord::new`], which
+    /// needs the secret. The rebuilt record carries every field the store
+    /// persisted and stays subject to the same pure checks; `not_before` is the
+    /// issue instant, because a token is not valid before it was issued.
+    #[must_use]
+    pub const fn from_digest(
+        token_id: TokenId,
+        digest: TokenDigest,
+        subject: TokenSubject,
+        grants: TokenGrants,
+        lifetime: TokenLifetime,
+        authority_generation: AuthorityGeneration,
+    ) -> Self {
+        Self {
+            token_id,
+            digest,
+            subject,
+            grants,
+            lifetime,
+            not_before_unix: lifetime.issued_at_unix(),
+            state: TokenState::Active,
+            authority_generation,
+        }
+    }
+
+    /// Set the persisted lifecycle state.
+    #[must_use]
+    pub const fn with_state(mut self, state: TokenState) -> Self {
+        self.state = state;
+        self
     }
 
     /// Refuse the token before this Unix time.

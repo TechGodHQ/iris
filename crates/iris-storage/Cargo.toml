@@ -19,6 +19,9 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
 fs2 = { workspace = true }
+# The durable scoped-token authority is one SQLite file; `bundled` compiles the
+# amalgamation so no system libsqlite3 is required on the deploy image.
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
