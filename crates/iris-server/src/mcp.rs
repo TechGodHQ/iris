@@ -145,5 +145,8 @@ pub fn mcp_http_router(state: AppState) -> anyhow::Result<Router> {
         async move { dispatch_mcp_tool(&state, &locations, &name, args).await }
     })
     .map_err(|error| anyhow::anyhow!("MCP HTTP configuration error: {error}"))?;
-    Ok(runtime)
+    // The outer authorization gate has already authenticated this request.
+    // This inner layer enforces the same per-operation scope as the equivalent
+    // HTTP row for every JSON-RPC `tools/call`.
+    Ok(runtime.layer(axum::middleware::from_fn(crate::auth::authorize_mcp_tool)))
 }

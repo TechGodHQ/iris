@@ -641,13 +641,77 @@ fn cors_allowed_origins_from_env() -> anyhow::Result<Vec<axum::http::HeaderValue
     }
 }
 
-/// Reject public listening addresses when no HTTP bearer token is configured.
+/// Resolve the explicit authorization mode and durable authority settings.
+///
+/// The default is `static_bearer`, so an unset environment keeps today's
+/// behavior exactly. Every scoped-capable mode requires an authority path; a
+/// missing or unreadable authority is a startup error, never a silent
+/// fallback to the static token.
+fn auth_settings_from_env() -> anyhow::Result<iris_server::AuthSettings> {
+    let mode_name = match std::env::var("IRIS_AUTH_MODE") {
+        Ok(raw) => raw,
+        Err(std::env::VarError::NotPresent) => "static_bearer".to_owned(),
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "IRIS_AUTH_MODE is not valid unicode: {error}"
+            ));
+        }
+    };
+    let mode = iris_server::AuthModeSetting::from_name(&mode_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "IRIS_AUTH_MODE must be one of static_bearer, static_bearer_plus_scoped or scoped_tokens (got {mode_name:?})"
+        )
+    })?;
+    if !mode.accepts_scoped() {
+        return Ok(iris_server::AuthSettings { mode, scoped: None });
+    }
+    let path = match std::env::var("IRIS_TOKEN_AUTHORITY_PATH") {
+        Ok(path) => path,
+        Err(std::env::VarError::NotPresent) => {
+            anyhow::bail!("IRIS_TOKEN_AUTHORITY_PATH is required when IRIS_AUTH_MODE={mode_name}")
+        }
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "IRIS_TOKEN_AUTHORITY_PATH is not valid unicode: {error}"
+            ));
+        }
+    };
+    if path.trim().is_empty() {
+        anyhow::bail!("IRIS_TOKEN_AUTHORITY_PATH must not be blank");
+    }
+    let floor = match std::env::var("IRIS_TOKEN_AUTHORITY_GENERATION_FLOOR") {
+        Ok(raw) => raw.trim().parse::<u64>().map_err(|error| {
+            anyhow::anyhow!("IRIS_TOKEN_AUTHORITY_GENERATION_FLOOR is not a u64: {error}")
+        })?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(error) => {
+            return Err(anyhow::anyhow!(
+                "IRIS_TOKEN_AUTHORITY_GENERATION_FLOOR is not valid unicode: {error}"
+            ));
+        }
+    };
+    let generation_floor = iris_core::AuthorityGeneration::new(floor);
+    let authority =
+        iris_storage::SqliteTokenAuthority::open(&path, generation_floor).map_err(|error| {
+            anyhow::anyhow!("cannot open the scoped-token authority at {path}: {error}")
+        })?;
+    Ok(iris_server::AuthSettings {
+        mode,
+        scoped: Some(iris_server::ScopedAuthSettings {
+            authority: std::sync::Arc::new(authority),
+            generation_floor,
+            clock_skew: iris_core::ClockSkew::ZERO,
+        }),
+    })
+}
+
+/// Reject public listening addresses when no HTTP credential is configured.
 ///
 /// This intentionally names no overlay network: loopback, RFC1918, carrier-grade
 /// NAT, and IPv6 unique-local addresses are safe deployment classes regardless of
 /// which network product provides them.
-fn validate_unauthenticated_bind(addr: &str, has_api_token: bool) -> anyhow::Result<()> {
-    if has_api_token {
+fn validate_unauthenticated_bind(addr: &str, auth_configured: bool) -> anyhow::Result<()> {
+    if auth_configured {
         return Ok(());
     }
     let address: std::net::SocketAddr = addr.parse().map_err(|_| {
@@ -672,9 +736,13 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let api_token = std::env::var("IRIS_API_TOKEN")
         .ok()
         .filter(|token| !token.trim().is_empty());
+    let auth = auth_settings_from_env()?;
     let cors_allowed_origins = cors_allowed_origins_from_env()?;
-    validate_unauthenticated_bind(&args.addr, api_token.is_some())?;
-    if api_token.is_none() {
+    validate_unauthenticated_bind(
+        &args.addr,
+        api_token.is_some() || auth.mode.accepts_scoped(),
+    )?;
+    if api_token.is_none() && auth.mode == iris_server::AuthModeSetting::StaticBearer {
         tracing::warn!(
             "IRIS_API_TOKEN is unset: HTTP API authentication is disabled; binding is restricted to a non-public address"
         );
@@ -703,7 +771,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             "owner-index acquisition failed; forward polling stays unavailable until a complete acquisition publishes"
         );
     }
-    let app = iris_server::create_app_with_forward_poll(
+    let app = iris_server::create_app_with_auth_settings(
         providers.clone(),
         store,
         audit,
@@ -715,6 +783,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         iris_server::IngestPublicationSettings::default(),
         cors_allowed_origins,
         forward_poll,
+        auth,
     );
 
     let listener = tokio::net::TcpListener::bind(&args.addr).await?;

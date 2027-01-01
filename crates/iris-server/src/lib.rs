@@ -5,6 +5,7 @@
 //! from the core API definition by iris-codegen.
 
 pub mod app;
+pub mod auth;
 pub mod mcp;
 pub mod publication;
 pub mod routes;
@@ -15,10 +16,12 @@ mod cors;
 mod replay_broker;
 
 pub use app::{
-    ForwardPollSettings, create_app, create_app_with_forward_poll, create_app_with_ingest,
-    create_app_with_ingest_sse_and_api_token, create_app_with_ingest_sse_api_token_and_cors,
+    ForwardPollSettings, create_app, create_app_with_auth_settings, create_app_with_forward_poll,
+    create_app_with_ingest, create_app_with_ingest_sse_and_api_token,
+    create_app_with_ingest_sse_api_token_and_cors,
     create_app_with_ingest_sse_api_token_and_publication, create_app_with_sse,
 };
+pub use auth::{AuthModeSetting, AuthSettings, Operation, RequestAuth, ScopedAuthSettings};
 pub use cors::parse_allowed_origins;
 pub use publication::{IngestPublicationSettings, IngestPublisher};
 pub use sse::SseSettings;

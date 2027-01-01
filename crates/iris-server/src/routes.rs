@@ -18,21 +18,18 @@ use axum::{
 };
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundMessage, ProviderDescriptor, ReaderOperation, RetainedError, Thread,
-    ThreadFilter,
+    MessageProvider, OutboundMessage, ProviderDescriptor, RetainedError, Thread, ThreadFilter,
 };
 use iris_providers::{
     ForwardPollError, LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::app::{AppState, ThreadOwnerEntry};
 use crate::trusted_context::{
-    ForwardPollContextRejection, ResolvedPrincipal, extract_forward_poll_context,
-    map_forward_poll_context_rejection,
+    ResolvedPrincipal, extract_forward_poll_context, map_forward_poll_context_rejection,
 };
 
 /// Generated MCP/operation manifest with the per-operation parameter
@@ -98,11 +95,7 @@ pub fn router(state: AppState) -> Router {
 pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<HeaderValue>) -> Router {
     debug_assert_ne!(generated::GENERATED_ROUTES, []);
     let generated = generated::generated_router()
-        .layer(middleware::from_fn_with_state(state.clone(), ingest_auth))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            forward_poll_auth,
-        ));
+        .layer(middleware::from_fn_with_state(state.clone(), ingest_auth));
     let router = Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
@@ -125,7 +118,10 @@ pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<Header
         .expect("committed generated MCP manifest and static Origin policy must be valid")
         .with_state(());
     let router = router.nest("/mcp", mcp);
-    let router = router.layer(middleware::from_fn_with_state(state.clone(), api_auth));
+    let router = router.layer(middleware::from_fn_with_state(
+        state.clone(),
+        crate::auth::authorization_gate,
+    ));
     let router = if cors_allowed_origins.is_empty() {
         router
     } else {
@@ -148,96 +144,6 @@ async fn preflight_no_content(request: Request<Body>, next: Next) -> Response {
         *response.status_mut() = StatusCode::NO_CONTENT;
     }
     response
-}
-
-/// Authenticate every HTTP endpoint except the liveness probe.
-async fn api_auth(
-    State(state): State<AppState>,
-    request: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    // The two forward-poll routes authenticate through the trusted-context
-    // adapter, never the deployment-wide legacy token: a poll request presents
-    // the reader credential in the same Authorization header, and the
-    // protected-path adapter resolves and authorizes it before any handler.
-    if forward_poll_operation_for_path(request.uri().path()).is_some() {
-        return next.run(request).await;
-    }
-    if request.uri().path() == "/health" || state.api_token.is_none() {
-        return next.run(request).await;
-    }
-    let authorization = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if authorization.is_none_or(|provided| {
-        !constant_time_secret_eq(state.api_token.as_deref().expect("checked above"), provided)
-    }) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "invalid or missing bearer authorization".to_string(),
-            }),
-        )
-            .into_response();
-    }
-    next.run(request).await
-}
-
-/// The forward-poll reader operation a request path serves, if any.
-///
-/// The two generated poll routes are the only protected paths; every other
-/// request bypasses this adapter completely.
-fn forward_poll_operation_for_path(path: &str) -> Option<ReaderOperation> {
-    if path == "/poll/threads" {
-        return Some(ReaderOperation::PollThreads);
-    }
-    let rest = path.strip_prefix("/poll/messages/")?;
-    if rest.is_empty() || rest.contains('/') {
-        None
-    } else {
-        Some(ReaderOperation::PollMessages)
-    }
-}
-
-/// Resolve the presented credential for the two forward-poll routes.
-///
-/// Runs on request parts only, before the generated context extractor, any
-/// body-consuming extractor, the handler body or provider work. A rejection is
-/// stored as a typed extension and mapped by the generated extractor; no
-/// handler or dispatch is reached.
-async fn forward_poll_auth(
-    State(state): State<AppState>,
-    mut request: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    let Some(operation) = forward_poll_operation_for_path(request.uri().path()) else {
-        return next.run(request).await;
-    };
-    let Some(settings) = state.forward_poll.as_ref() else {
-        request
-            .extensions_mut()
-            .insert(ForwardPollContextRejection::Unavailable);
-        return next.run(request).await;
-    };
-    match settings.trusted_context.resolve_headers(request.headers()) {
-        Ok(context) => {
-            if context.authorize(operation).is_err() {
-                request
-                    .extensions_mut()
-                    .insert(ForwardPollContextRejection::Authorization);
-            } else {
-                request.extensions_mut().insert(ResolvedPrincipal(context));
-            }
-        }
-        Err(rejection) => {
-            request
-                .extensions_mut()
-                .insert(ForwardPollContextRejection::Credential(rejection));
-        }
-    }
-    next.run(request).await
 }
 
 const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
@@ -289,7 +195,8 @@ async fn ingest_auth(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if authorization.is_none_or(|provided| !constant_time_secret_eq(secret, provided)) {
+    if authorization.is_none_or(|provided| !crate::auth::constant_time_secret_eq(secret, provided))
+    {
         return (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
@@ -300,16 +207,6 @@ async fn ingest_auth(
     }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
-}
-
-fn constant_time_secret_eq(expected: &str, provided: &str) -> bool {
-    let expected = Sha256::digest(expected.as_bytes());
-    let provided = Sha256::digest(provided.as_bytes());
-    let mut difference = 0_u8;
-    for (left, right) in expected.iter().zip(provided.iter()) {
-        difference |= left ^ right;
-    }
-    difference == 0
 }
 
 fn unavailable(error: &str) -> Response {
@@ -1669,6 +1566,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         }
     }
@@ -2334,6 +2233,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
         let _router = super::router(app_state);
@@ -2695,6 +2596,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
         let app = router(app_state);
@@ -3351,6 +3254,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
         let app = router(state);
@@ -3391,6 +3296,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
         let app = router(state);
@@ -3440,6 +3347,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
         let app = router(state);
@@ -3495,6 +3404,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
         let mut input = input_with_thread(thread_id, &[]);
@@ -3638,6 +3549,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
 
@@ -3677,6 +3590,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
 
@@ -3705,6 +3620,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
 
@@ -3744,6 +3661,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
 
@@ -3790,6 +3709,8 @@ mod tests {
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
+            auth_mode: crate::auth::AuthModeSetting::StaticBearer,
+            scoped_auth: None,
             forward_poll: None,
         };
 
