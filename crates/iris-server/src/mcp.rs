@@ -102,7 +102,18 @@ async fn dispatch_mcp_tool(
 }
 
 /// Surface the operation error message declared by the shared HTTP handlers.
+///
+/// A structured error body (one carrying more than the stable `error` code,
+/// such as the shared `OutboundSendFailure` object) is carried through as its
+/// exact JSON so MCP clients observe the same code and accepted identities as
+/// the HTTP and CLI send surfaces.
 fn error_text(status: StatusCode, value: &Value) -> String {
+    let structured = value
+        .as_object()
+        .is_some_and(|object| object.len() > 1 && object.contains_key("error"));
+    if structured {
+        return value.to_string();
+    }
     value.get("error").and_then(Value::as_str).map_or_else(
         || format!("operation failed with HTTP {status}"),
         str::to_owned,

@@ -67,6 +67,73 @@ impl SendCaptureError {
             Self::PostAcceptance(_) | Self::Conflict { .. } => None,
         }
     }
+
+    /// Structured wire outcome for a post-acceptance failure.
+    ///
+    /// Returns `None` for a pre-acceptance provider rejection, which keeps the
+    /// existing provider error response. Every returned value matches the
+    /// `OutboundSendFailure` model declared once in `api/operations.yaml`:
+    /// a stable `error` code, `automatic_retry: false`, and only the sanitized
+    /// accepted identities, reconciliation key, commit generation and failure
+    /// descriptions that the exact variant carries.
+    #[must_use]
+    pub fn wire_failure(&self) -> Option<Value> {
+        let (code, failure) = match self {
+            Self::Rejected(_) => return None,
+            Self::PostAcceptance(failure) => (failure.code(), failure),
+            Self::Conflict { accepted, conflict } => {
+                return Some(json!({
+                    "error": conflict.code(),
+                    "accepted": accepted,
+                    "reason": "accepted occurrence identity is already bound to a different immutable payload",
+                    "automatic_retry": false,
+                }));
+            }
+        };
+        let body = match failure {
+            OutboundCaptureFailure::CaptureFailed { accepted, reason } => json!({
+                "error": code,
+                "accepted": accepted,
+                "reason": reason,
+                "automatic_retry": false,
+            }),
+            OutboundCaptureFailure::AuditFailed {
+                accepted,
+                commit_generation,
+                reason,
+            } => json!({
+                "error": code,
+                "accepted": accepted,
+                "commit_generation": commit_generation,
+                "reason": reason,
+                "automatic_retry": false,
+            }),
+            OutboundCaptureFailure::Ambiguous {
+                reconciliation,
+                reason,
+            } => {
+                let mut body = json!({
+                    "error": code,
+                    "reason": reason,
+                    "automatic_retry": false,
+                });
+                if let Some(key) = reconciliation {
+                    body["reconciliation"] = json!(key);
+                }
+                body
+            }
+            OutboundCaptureFailure::PartialFailure {
+                accepted_prefixes,
+                later_failure,
+            } => json!({
+                "error": code,
+                "accepted_prefixes": accepted_prefixes,
+                "later_failure": later_failure,
+                "automatic_retry": false,
+            }),
+        };
+        Some(body)
+    }
 }
 
 impl fmt::Display for SendCaptureError {

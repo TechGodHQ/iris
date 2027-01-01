@@ -116,6 +116,35 @@ export type MessageKind = "text" | "rich_text" | "image" | "audio" | "video" | "
 /** Declared response model `MessageList`. */
 export type MessageList = Message[];
 
+/** Declared response model `OutboundAcceptedIdentity`. */
+export interface OutboundAcceptedIdentity {
+  message_id: string;
+  occurrence_id: string;
+  provider_instance: string;
+  source: string;
+  thread_source_id: string;
+}
+
+/** Declared response model `OutboundReconciliationKey`. */
+export interface OutboundReconciliationKey {
+  occurrence_id: string;
+  provider_instance: string;
+  source: string;
+  thread_source_id: string;
+}
+
+/** Declared response model `OutboundSendFailure`. */
+export interface OutboundSendFailure {
+  accepted?: OutboundAcceptedIdentity;
+  accepted_prefixes?: OutboundAcceptedIdentity[];
+  automatic_retry: false;
+  commit_generation?: number;
+  error: "outbound_partial_failure" | "outbound_capture_failed" | "outbound_audit_failed" | "outbound_ambiguous" | "outbound_identity_conflict" | "outbound_replay_conflict";
+  later_failure?: string;
+  reason?: string;
+  reconciliation?: OutboundReconciliationKey;
+}
+
 /** Declared response model `ProviderDescriptor`. */
 export interface ProviderDescriptor {
   capabilities: string[];
@@ -285,7 +314,7 @@ export interface PollThreadsParams {
 /** Result type declared as `ForwardPollPage<Thread>` with schema `ForwardPollThreadPage`. */
 export type PollThreadsResult = ForwardPollThreadPage;
 
-/** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
+/** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. The successful result remains the normalized first accepted `Message`. A post-acceptance failure returns the declared `OutboundSendFailure` object with its stable `error` code and `automatic_retry=false`; a pre-acceptance provider rejection keeps the existing provider error. */
 export interface SendMessageParams {
   thread_id: string;
   body: string;
@@ -295,7 +324,7 @@ export interface SendMessageParams {
   attachments?: Array<{ data_base64: string; filename?: string; mime_type: string } | { stored_id: string }>;
 }
 
-/** Result type declared as `Message` with schema `Message`. */
+/** Result type declared as `Result<Message, OutboundSendFailure>` with schema `Message`. */
 export type SendMessageResult = Message;
 
 /** Query tamper-evident provider audit events. */
@@ -469,7 +498,7 @@ export class IrisClient {
     });
   }
 
-  /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. */
+  /** Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. The successful result remains the normalized first accepted `Message`. A post-acceptance failure returns the declared `OutboundSendFailure` object with its stable `error` code and `automatic_retry=false`; a pre-acceptance provider rejection keeps the existing provider error. */
   async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
     const url = this.makeUrl("/messages/" + encodeURIComponent(String(params.thread_id)));
     return this.request(url, {

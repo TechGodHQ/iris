@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::email::EmailProvider;
 use crate::instagram::InstagramProvider;
-use crate::mock::MockProvider;
+use crate::mock::{MockProvider, MockSendMode};
 use crate::sms::SmsProvider;
 use crate::telegram::TelegramProvider;
 
@@ -674,6 +674,33 @@ fn build_provider(
                 } else {
                     mock.with_fixture(&provider.id, source)
                 };
+            }
+            // Deterministic synthetic send fixtures for the generated-surface
+            // acceptance path. They only script this development mock; no real
+            // provider reads them and the default remains `Accepted`.
+            if let Some(mode) = provider.credentials.get("mode") {
+                mock = mock.with_send_mode(match mode.as_str() {
+                    "accepted" => MockSendMode::Accepted,
+                    "ambiguous" => MockSendMode::Ambiguous,
+                    "accepted-prefix-then-rejected" => MockSendMode::AcceptedPrefixThenRejected,
+                    "accepted-prefix-then-ambiguous" => MockSendMode::AcceptedPrefixThenAmbiguous,
+                    other => anyhow::bail!(
+                        "mock provider '{}' declares unsupported send mode {other:?}",
+                        provider.id
+                    ),
+                });
+            }
+            if let Some(occurrence) = provider.credentials.get("occurrence_id") {
+                mock = mock.with_occurrence_id(occurrence);
+            }
+            if let Some(timestamp) = provider.credentials.get("timestamp") {
+                let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).map_err(|error| {
+                    anyhow::anyhow!(
+                        "mock provider '{}' declares an invalid send timestamp {timestamp:?}: {error}",
+                        provider.id
+                    )
+                })?;
+                mock = mock.with_send_timestamp(parsed.with_timezone(&chrono::Utc));
             }
             Arc::new(mock)
         }

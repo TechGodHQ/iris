@@ -273,6 +273,85 @@ models:
       committed_at:
         type: string
         format: date-time
+  OutboundAcceptedIdentity:
+    type: object
+    description: >-
+      Sanitized identity of one occurrence the external provider positively
+      accepted. It is derived only from the configured-instance scope, the
+      source thread identity and the stable source occurrence identity; it never
+      contains credentials, authorization headers, bodies or raw configuration.
+    required: [message_id, source, provider_instance, thread_source_id, occurrence_id]
+    properties:
+      message_id:
+        type: string
+        format: uuid
+      source:
+        type: string
+      provider_instance:
+        type: string
+      thread_source_id:
+        type: string
+      occurrence_id:
+        type: string
+  OutboundReconciliationKey:
+    type: object
+    description: >-
+      Source-supported reconciliation material for an occurrence whose external
+      outcome is unknown. Declared only when the source supplied a stable
+      occurrence identity.
+    required: [source, provider_instance, thread_source_id, occurrence_id]
+    properties:
+      source:
+        type: string
+      provider_instance:
+        type: string
+      thread_source_id:
+        type: string
+      occurrence_id:
+        type: string
+  OutboundSendFailure:
+    type: object
+    description: >-
+      Structured post-acceptance send outcome shared by the generated HTTP,
+      CLI and MCP send surfaces. `error` is the stable machine-readable code
+      and `automatic_retry` is always false: no variant authorizes an automatic
+      resend. `outbound_partial_failure` carries `accepted_prefixes` and
+      `later_failure`; `outbound_capture_failed` carries `accepted` and
+      `reason`; `outbound_audit_failed` carries `accepted`,
+      `commit_generation` and `reason`; `outbound_ambiguous` carries `reason`
+      and `reconciliation` only when the source supports one;
+      `outbound_identity_conflict` and `outbound_replay_conflict` carry
+      `accepted` and `reason`. A pre-acceptance provider rejection keeps the
+      existing provider error response and is not a member of this model.
+    required: [error, automatic_retry]
+    properties:
+      error:
+        type: string
+        enum:
+          - outbound_partial_failure
+          - outbound_capture_failed
+          - outbound_audit_failed
+          - outbound_ambiguous
+          - outbound_identity_conflict
+          - outbound_replay_conflict
+      automatic_retry:
+        type: boolean
+        enum: [false]
+      accepted:
+        $ref: "#/models/OutboundAcceptedIdentity"
+      accepted_prefixes:
+        type: array
+        items:
+          $ref: "#/models/OutboundAcceptedIdentity"
+      reconciliation:
+        $ref: "#/models/OutboundReconciliationKey"
+      commit_generation:
+        type: integer
+        minimum: 0
+      later_failure:
+        type: string
+      reason:
+        type: string
 
 operations:
   - name: list_messages
@@ -499,11 +578,15 @@ operations:
       `subject`. Providers without a subject concept ignore it. Pass `html`
       to include an HTML alternative for the email provider; providers
       without an HTML body concept ignore it, and the HTML body is never
-      persisted in the returned message or the send audit.
+      persisted in the returned message or the send audit. The successful
+      result remains the normalized first accepted `Message`. A
+      post-acceptance failure returns the declared `OutboundSendFailure`
+      object with its stable `error` code and `automatic_retry=false`; a
+      pre-acceptance provider rejection keeps the existing provider error.
     method: POST
     path: /messages/{thread_id}
     read: false
-    output_type: Message
+    output_type: Result<Message, OutboundSendFailure>
     output_schema: Message
     parameters:
       - name: thread_id

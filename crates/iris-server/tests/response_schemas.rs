@@ -17,12 +17,14 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use chrono::{TimeZone, Utc};
 use iris_core::{
-    Attachment, AuditFilter, AuditLog, Contact, ForwardPolling, IngestBatch, IngestMutation,
-    IngestScope, IngestScopeRegistration, IngestScopeRegistry, IngestStore, IngestedInboxReader,
-    Message, MessageKind, MessageProvider, OutboundAttachment, OutboundMessage, ProviderDescriptor,
-    RetainedOperation, RetainedQuery, RetainedQueryResult, ThreadFilter, ingested_contact,
-    ingested_message, ingested_thread,
+    AcceptedOutboundIdentity, Attachment, AuditFilter, AuditLog, Contact, ForwardPolling,
+    IngestBatch, IngestMutation, IngestScope, IngestScopeRegistration, IngestScopeRegistry,
+    IngestStore, IngestedInboxReader, Message, MessageKind, MessageProvider, OutboundAttachment,
+    OutboundCaptureConflict, OutboundCaptureFailure, OutboundMessage, ProviderDescriptor,
+    ReconciliationKey, RetainedOperation, RetainedQuery, RetainedQueryResult, ThreadFilter,
+    ingested_contact, ingested_message, ingested_thread,
 };
+use iris_providers::capture::SendCaptureError;
 use iris_providers::mock::MockProvider;
 use iris_server::SseSettings;
 use iris_storage::{LocalFsIngestStore, LocalFsStore};
@@ -533,6 +535,83 @@ async fn check_ingest_outcome(validator: &SchemaValidator<'_>, temp: &tempfile::
     expect_valid(validator, "IngestBatchOutcome", &outcome);
 }
 
+/// Serialize every structured send-failure variant the generated HTTP, CLI
+/// and MCP surfaces share and validate each against the declared
+/// `OutboundSendFailure` model and its identity/reconciliation references.
+fn check_outbound_failure_schemas(validator: &SchemaValidator<'_>) {
+    let accepted = AcceptedOutboundIdentity {
+        message_id: Uuid::from_u128(0x0bad_c0de_0000_0000_0000_0000_0000_0001),
+        source: "mock".into(),
+        provider_instance: "mock.ops".into(),
+        thread_source_id: "chat-7".into(),
+        occurrence_id: "m-1".into(),
+    };
+    expect_valid_serialized(validator, "OutboundAcceptedIdentity", &accepted);
+    let reconciliation = ReconciliationKey {
+        source: "mock".into(),
+        provider_instance: "mock.ops".into(),
+        thread_source_id: "chat-7".into(),
+        occurrence_id: "m-1".into(),
+    };
+    expect_valid_serialized(validator, "OutboundReconciliationKey", &reconciliation);
+
+    let variants = [
+        OutboundCaptureFailure::CaptureFailed {
+            accepted: accepted.clone(),
+            reason: "durable writer failed".to_owned(),
+        },
+        OutboundCaptureFailure::AuditFailed {
+            accepted: accepted.clone(),
+            commit_generation: 7,
+            reason: "audit append failed".to_owned(),
+        },
+        OutboundCaptureFailure::Ambiguous {
+            reconciliation: Some(reconciliation),
+            reason: "external outcome unknown".to_owned(),
+        },
+        OutboundCaptureFailure::Ambiguous {
+            reconciliation: None,
+            reason: "external outcome unknown without a reconciliation key".to_owned(),
+        },
+        OutboundCaptureFailure::PartialFailure {
+            accepted_prefixes: vec![accepted.clone()],
+            later_failure: "later request rejected".to_owned(),
+        },
+    ];
+    for failure in variants {
+        let code = failure.code();
+        let wire = SendCaptureError::PostAcceptance(failure)
+            .wire_failure()
+            .expect("post-acceptance failure emits the shared wire object");
+        assert_eq!(wire["error"], code);
+        assert_eq!(wire["automatic_retry"], false);
+        expect_valid(validator, "OutboundSendFailure", &wire);
+    }
+    for conflict in [
+        OutboundCaptureConflict::ImmutablePayload,
+        OutboundCaptureConflict::ReplayKeyReused,
+    ] {
+        let wire = SendCaptureError::Conflict {
+            accepted: accepted.clone(),
+            conflict,
+        }
+        .wire_failure()
+        .expect("a typed conflict emits the shared wire object");
+        assert_eq!(wire["error"], conflict.code());
+        assert_eq!(wire["automatic_retry"], false);
+        expect_valid(validator, "OutboundSendFailure", &wire);
+    }
+    assert!(
+        SendCaptureError::Rejected(iris_core::IrisError::Provider {
+            provider: "mock".into(),
+            message: "rejected before acceptance".into(),
+        })
+        .wire_failure()
+        .is_none(),
+        "a pre-acceptance rejection keeps the existing provider error"
+    );
+}
+
 #[tokio::test]
 async fn fixture_provider_responses_satisfy_every_declared_schema() {
     let models = contract_models();
@@ -542,6 +621,7 @@ async fn fixture_provider_responses_satisfy_every_declared_schema() {
     check_fixture_provider_values(&validator, &temp).await;
     check_retained_pages(&validator, &temp).await;
     check_ingest_outcome(&validator, &temp).await;
+    check_outbound_failure_schemas(&validator);
 
     let visited: BTreeSet<String> = validator.visited.lock().unwrap().clone();
     let declared: BTreeSet<String> = models.keys().cloned().collect();
