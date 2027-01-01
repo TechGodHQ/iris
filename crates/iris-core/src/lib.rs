@@ -19,6 +19,7 @@ pub mod owner_index;
 pub mod provider;
 pub mod realtime;
 pub mod retained;
+pub mod scoped_token;
 pub mod storage;
 pub mod trusted_context;
 pub mod wire;
@@ -81,6 +82,13 @@ pub use retained::{
     RetainedError, RetainedOperation, RetainedPage, RetainedQuery, RetainedQueryResult,
     SnapshotMetadata, attachment_content_status, compare_contacts, compare_messages,
     compare_threads, message_bounds,
+};
+pub use scoped_token::{
+    AuthMode, AuthenticatedContext, AuthorityGeneration, BearerCredential, ClientId, ClockSkew,
+    DEFAULT_TOKEN_LIFETIME_DAYS, MAX_BEARER_HEADER_BYTES, MAX_CLOCK_SKEW_SECONDS,
+    MAX_TOKEN_LIFETIME_DAYS, SECONDS_PER_DAY, Scope, ScopeParseError, ScopeSet, SourceGrantSet,
+    SourceId, TokenDigest, TokenError, TokenGrants, TokenId, TokenLifetime, TokenRecord,
+    TokenRejection, TokenState, TokenSubject, parse_bearer_header,
 };
 pub use storage::{AttachmentContent, AttachmentRef, AttachmentStore};
 pub use trusted_context::{
