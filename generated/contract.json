@@ -351,6 +351,111 @@
       },
       "type": "array"
     },
+    "OutboundAcceptedIdentity": {
+      "additionalProperties": false,
+      "description": "Sanitized identity of one occurrence the external provider positively accepted. It is derived only from the configured-instance scope, the source thread identity and the stable source occurrence identity; it never contains credentials, authorization headers, bodies or raw configuration.",
+      "properties": {
+        "message_id": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "occurrence_id": {
+          "type": "string"
+        },
+        "provider_instance": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "thread_source_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message_id",
+        "source",
+        "provider_instance",
+        "thread_source_id",
+        "occurrence_id"
+      ],
+      "type": "object"
+    },
+    "OutboundReconciliationKey": {
+      "additionalProperties": false,
+      "description": "Source-supported reconciliation material for an occurrence whose external outcome is unknown. Declared only when the source supplied a stable occurrence identity.",
+      "properties": {
+        "occurrence_id": {
+          "type": "string"
+        },
+        "provider_instance": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "thread_source_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "provider_instance",
+        "thread_source_id",
+        "occurrence_id"
+      ],
+      "type": "object"
+    },
+    "OutboundSendFailure": {
+      "additionalProperties": false,
+      "description": "Structured post-acceptance send outcome shared by the generated HTTP, CLI and MCP send surfaces. `error` is the stable machine-readable code and `automatic_retry` is always false: no variant authorizes an automatic resend. `outbound_partial_failure` carries `accepted_prefixes` and `later_failure`; `outbound_capture_failed` carries `accepted` and `reason`; `outbound_audit_failed` carries `accepted`, `commit_generation` and `reason`; `outbound_ambiguous` carries `reason` and `reconciliation` only when the source supports one; `outbound_identity_conflict` and `outbound_replay_conflict` carry `accepted` and `reason`. A pre-acceptance provider rejection keeps the existing provider error response and is not a member of this model.",
+      "properties": {
+        "accepted": {
+          "$ref": "#/models/OutboundAcceptedIdentity"
+        },
+        "accepted_prefixes": {
+          "items": {
+            "$ref": "#/models/OutboundAcceptedIdentity"
+          },
+          "type": "array"
+        },
+        "automatic_retry": {
+          "enum": [
+            false
+          ],
+          "type": "boolean"
+        },
+        "commit_generation": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "enum": [
+            "outbound_partial_failure",
+            "outbound_capture_failed",
+            "outbound_audit_failed",
+            "outbound_ambiguous",
+            "outbound_identity_conflict",
+            "outbound_replay_conflict"
+          ],
+          "type": "string"
+        },
+        "later_failure": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "reconciliation": {
+          "$ref": "#/models/OutboundReconciliationKey"
+        }
+      },
+      "required": [
+        "error",
+        "automatic_retry"
+      ],
+      "type": "object"
+    },
     "ProviderDescriptor": {
       "additionalProperties": false,
       "properties": {
@@ -1032,12 +1137,12 @@
     {
       "cli_command": null,
       "delivery": "unary",
-      "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.",
+      "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. The successful result remains the normalized first accepted `Message`. A post-acceptance failure returns the declared `OutboundSendFailure` object with its stable `error` code and `automatic_retry=false`; a pre-acceptance provider rejection keeps the existing provider error.",
       "http_error_responses": [],
       "method": "POST",
       "name": "send_message",
       "output_schema": "Message",
-      "output_type": "Message",
+      "output_type": "Result<Message, OutboundSendFailure>",
       "parameters": [
         {
           "description": "Attachments to send; each item is inline bytes (`mime_type` + `data_base64`, optional `filename`) or a stored `iris://attachment` reference (`stored_id`).",

@@ -1552,7 +1552,7 @@
       }
     },
     {
-      "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit.",
+      "description": "Send a message to a thread through the owning provider. For the email provider, a mailbox address used as `thread_id` starts a new email thread; percent-encode the address in the HTTP path (for example `%40` for `@`) and pass `subject` for the new email. Replies to an existing email thread keep the provider's existing `Re: ...` subject and ignore `subject`. Providers without a subject concept ignore it. Pass `html` to include an HTML alternative for the email provider; providers without an HTML body concept ignore it, and the HTML body is never persisted in the returned message or the send audit. The successful result remains the normalized first accepted `Message`. A post-acceptance failure returns the declared `OutboundSendFailure` object with its stable `error` code and `automatic_retry=false`; a pre-acceptance provider rejection keeps the existing provider error.",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

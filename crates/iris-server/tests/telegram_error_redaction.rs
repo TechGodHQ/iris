@@ -99,8 +99,18 @@ async fn refused_telegram_send_returns_502_without_the_bot_token() {
         !body.contains("http://") && !body.contains("https://"),
         "the request URL must not appear in the HTTP response body: {body}"
     );
+    // A transport failure after dispatch is the reviewed structured
+    // `outbound_ambiguous` outcome (IRIS-128 classification, IRIS-129 public
+    // contract); it must still name the provider operation and carry the
+    // sanitized transport cause, never a fabricated provider rejection.
+    let structured: serde_json::Value =
+        serde_json::from_str(&body).expect("structured send failure JSON");
+    assert_eq!(structured["error"], "outbound_ambiguous", "{body}");
+    assert_eq!(structured["automatic_retry"], false, "{body}");
     assert!(
-        body.contains("provider 'telegram' failed") && body.contains("sendMessage"),
+        structured["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("telegram sendMessage failed")),
         "the response must still name the provider and failed operation: {body}"
     );
     assert!(
