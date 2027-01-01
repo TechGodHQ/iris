@@ -414,6 +414,7 @@ async fn check_retained_pages(validator: &SchemaValidator<'_>, temp: &tempfile::
         limit: 50,
         cursor: None,
         access_scope: "schema-test".into(),
+        allowed_provider_instances: None,
     };
     let messages = store
         .retained_page(open(RetainedOperation::Messages {

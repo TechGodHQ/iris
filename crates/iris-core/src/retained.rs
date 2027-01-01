@@ -7,6 +7,7 @@
 //! cursor tokens; this module defines only typed values and ordering rules.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -42,6 +43,9 @@ pub enum RetainedError {
     /// A page/limit/filter input is invalid before execution.
     #[error("retained query is invalid: {0}")]
     QueryInvalid(String),
+    /// The requested retained resource is outside the caller's source grants.
+    #[error("retained resource is outside the credential's source grants")]
+    ResourceNotGranted,
 }
 
 impl RetainedError {
@@ -53,6 +57,7 @@ impl RetainedError {
             Self::CursorExpired => "retained_cursor_expired",
             Self::StoreUnavailable(_) => "retained_store_unavailable",
             Self::QueryInvalid(_) => "retained_query_invalid",
+            Self::ResourceNotGranted => "resource_not_granted",
         }
     }
 }
@@ -149,6 +154,14 @@ pub struct RetainedQuery {
     pub cursor: Option<String>,
     /// Opaque access-scope binding; authorization stays outside the reader.
     pub access_scope: String,
+    /// Provider instances the caller may read, when the operation is scoped.
+    ///
+    /// `None` means the unrestricted historical behavior. `Some(set)` binds the
+    /// page (and every continuation cursor) to exactly those provider
+    /// instances: items owned by any other source are filtered before
+    /// ordering, limits and snapshot capture, and an exact thread outside the
+    /// set is refused rather than read.
+    pub allowed_provider_instances: Option<BTreeSet<String>>,
 }
 
 impl RetainedQuery {

@@ -8,7 +8,7 @@
 //! creation without extension on read.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -46,6 +46,8 @@ struct SnapshotRecord {
     limit: u32,
     ordering: String,
     access_scope: String,
+    #[serde(default)]
+    allowed_provider_instances: Option<BTreeSet<String>>,
     backend_id: String,
     commit_generation: u64,
     captured_at: DateTime<Utc>,
@@ -182,7 +184,11 @@ impl LocalFsIngestStore {
         let state = self.read_state_locked()?;
         let now = Utc::now();
         let backend_id = backend_id(self.root());
-        let (operation, thread_id, items, coverage) = snapshot_content(&state, query.operation)?;
+        let (operation, thread_id, items, coverage) = snapshot_content(
+            &state,
+            query.operation,
+            query.allowed_provider_instances.as_ref(),
+        )?;
 
         let token = Uuid::new_v4().simple().to_string();
         let mut record = SnapshotRecord {
@@ -191,6 +197,7 @@ impl LocalFsIngestStore {
             limit: query.limit,
             ordering: RETAINED_ORDERING_VERSION.to_owned(),
             access_scope: query.access_scope.clone(),
+            allowed_provider_instances: query.allowed_provider_instances.clone(),
             backend_id,
             commit_generation: state.generation,
             captured_at: now,
@@ -236,6 +243,7 @@ impl LocalFsIngestStore {
             || record.limit != query.limit
             || record.ordering != RETAINED_ORDERING_VERSION
             || record.access_scope != query.access_scope
+            || record.allowed_provider_instances != query.allowed_provider_instances
             || record.backend_id != backend_id(self.root())
         {
             return Err(RetainedError::CursorInvalid(
@@ -292,14 +300,33 @@ impl IngestedInboxReader for LocalFsIngestStore {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn snapshot_content(
     state: &crate::ingest::IngestState,
     operation: RetainedOperation,
+    allowed_provider_instances: Option<&BTreeSet<String>>,
 ) -> std::result::Result<(&'static str, Option<Uuid>, SnapshotItems, CoverageSummary), IrisError> {
+    let owns_allowed_instance = |thread: &Thread| {
+        allowed_provider_instances.is_none_or(|allowed| {
+            thread
+                .provider_instance
+                .as_deref()
+                .is_some_and(|instance| allowed.contains(instance))
+        })
+    };
     match operation {
         RetainedOperation::Messages { thread_id } => {
-            if !state.threads.contains_key(&thread_id) {
-                return Err(IrisError::RetainedThreadNotFound(thread_id.to_string()));
+            let Some(thread) = state.threads.get(&thread_id) else {
+                // A scoped query never distinguishes an absent thread from an
+                // ungranted one: both fail with the same resource denial.
+                return Err(if allowed_provider_instances.is_some() {
+                    RetainedError::ResourceNotGranted.into()
+                } else {
+                    IrisError::RetainedThreadNotFound(thread_id.to_string())
+                });
+            };
+            if !owns_allowed_instance(thread) {
+                return Err(RetainedError::ResourceNotGranted.into());
             }
             let mut items: Vec<Message> = state
                 .messages
@@ -333,7 +360,12 @@ fn snapshot_content(
             ))
         }
         RetainedOperation::Threads => {
-            let mut items: Vec<Thread> = state.threads.values().cloned().collect();
+            let mut items: Vec<Thread> = state
+                .threads
+                .values()
+                .filter(|thread| owns_allowed_instance(thread))
+                .cloned()
+                .collect();
             for thread in &mut items {
                 if let Some(scope) = thread_scope(thread)
                     && let Some(generation) = archived_generation(state, &scope, thread.id)
@@ -363,7 +395,19 @@ fn snapshot_content(
             Ok(("threads", None, SnapshotItems::Threads(items), coverage))
         }
         RetainedOperation::Contacts => {
-            let mut items: Vec<Contact> = state.contacts.values().cloned().collect();
+            let mut items: Vec<Contact> = state
+                .contacts
+                .values()
+                .filter(|contact| {
+                    allowed_provider_instances.is_none_or(|allowed| {
+                        contact
+                            .provider_instance
+                            .as_deref()
+                            .is_some_and(|instance| allowed.contains(instance))
+                    })
+                })
+                .cloned()
+                .collect();
             items.sort_by(compare_contacts);
             let coverage = coverage_summary(
                 if items.is_empty() {
@@ -673,6 +717,7 @@ mod tests {
             limit,
             cursor,
             access_scope: iris_core::DEFAULT_RETAINED_ACCESS_SCOPE.into(),
+            allowed_provider_instances: None,
         }
     }
 
@@ -1006,6 +1051,56 @@ mod tests {
         assert_eq!(page.snapshot.commit_generation, 2);
     }
 
+    #[tokio::test]
+    async fn scoped_retained_queries_filter_before_paging_and_deny_unowned_threads() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(&temp);
+        seed(&store).await;
+        let own_instance = scope().provider_instance();
+        let allowed = BTreeSet::from([own_instance]);
+        let own_query = |operation| RetainedQuery {
+            operation,
+            limit: 50,
+            cursor: None,
+            access_scope: iris_core::DEFAULT_RETAINED_ACCESS_SCOPE.into(),
+            allowed_provider_instances: Some(allowed.clone()),
+        };
+        let page = page_threads(
+            store
+                .retained_page(own_query(RetainedOperation::Threads))
+                .await,
+        );
+        assert_eq!(page.items.len(), 2, "own scope sees its retained threads");
+
+        let other = BTreeSet::from(["ingest/v1/other-instance".to_owned()]);
+        let other_query = |operation| RetainedQuery {
+            operation,
+            limit: 50,
+            cursor: None,
+            access_scope: iris_core::DEFAULT_RETAINED_ACCESS_SCOPE.into(),
+            allowed_provider_instances: Some(other.clone()),
+        };
+        let page = page_threads(
+            store
+                .retained_page(other_query(RetainedOperation::Threads))
+                .await,
+        );
+        assert!(
+            page.items.is_empty(),
+            "ungranted scope is filtered before paging"
+        );
+        let denied = store
+            .retained_page(other_query(RetainedOperation::Messages {
+                thread_id: THREAD_A,
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            denied,
+            IrisError::Retained(RetainedError::ResourceNotGranted)
+        ));
+    }
+
     #[test]
     fn capacity_is_fixed_and_lru_eviction_is_deterministic() {
         assert_eq!(SNAPSHOT_CAPACITY, 1_024);
@@ -1021,6 +1116,7 @@ mod tests {
                     limit: 50,
                     ordering: RETAINED_ORDERING_VERSION.into(),
                     access_scope: iris_core::DEFAULT_RETAINED_ACCESS_SCOPE.into(),
+                    allowed_provider_instances: None,
                     backend_id: "/fixture".into(),
                     commit_generation: 1,
                     captured_at: now,

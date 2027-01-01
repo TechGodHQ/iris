@@ -18,7 +18,8 @@ use axum::{
 };
 use iris_core::{
     AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundMessage, ProviderDescriptor, RetainedError, Thread, ThreadFilter,
+    MessageProvider, OutboundAttachment, OutboundMessage, ProviderDescriptor, RetainedError,
+    Thread, ThreadFilter,
 };
 use iris_providers::{
     ForwardPollError, LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache,
@@ -28,6 +29,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::app::{AppState, ThreadOwnerEntry};
+use crate::ownership::{self, GrantDenial, GrantView};
 use crate::trusted_context::{
     ResolvedPrincipal, extract_forward_poll_context, map_forward_poll_context_rejection,
 };
@@ -246,10 +248,15 @@ async fn health() -> Json<serde_json::Value> {
 }
 
 /// Return per-provider realtime status without performing provider I/O.
+///
+/// A scoped token sees only the instances inside its source grants; no count,
+/// name or status of an ungranted instance is returned.
 async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let grants = GrantView::current();
     let providers: Vec<_> = state
         .providers
         .iter()
+        .filter(|provider| grants.allows(provider.id()))
         .map(|provider| {
             let realtime = provider.realtime_status();
             serde_json::json!({
@@ -265,9 +272,11 @@ async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
 }
 
 fn list_providers(state: &AppState) -> Json<Vec<ProviderDescriptor>> {
+    let grants = GrantView::current();
     let providers: Vec<_> = state
         .providers
         .iter()
+        .filter(|provider| grants.allows(provider.id()))
         .map(|provider| ProviderDescriptor::from_provider(provider.as_ref()))
         .collect();
     Json(providers)
@@ -293,6 +302,13 @@ pub(crate) async fn get_attachment_content(
                 .into_response();
         }
     };
+    // Ownership is resolved before the attachment store is touched. A scoped
+    // token whose grants do not cover the attachment gets the same structured
+    // `attachment_not_available` result as an unknown or archived id, so the
+    // response never reveals another source's attachment existence.
+    if let Err(denial) = ownership::check_attachment(&state, &uuid, &GrantView::current()) {
+        return denial.response();
+    }
 
     match state.attachments.get(&uuid).await {
         Ok(content) => {
@@ -410,6 +426,18 @@ async fn forward_poll_messages(
         Err(response) => return response,
     };
     let since = input.query.get("since").map(String::as_str);
+    let grants = GrantView::current();
+    if !grants.is_unrestricted() {
+        // Authorize the exact owner before any provider page read. The
+        // authoritative owner index answers without provider I/O; an
+        // unresolvable or ungranted owner fails closed.
+        let Ok(owner) = settings.service.resolve_thread_owner(thread_id) else {
+            return GrantDenial::ResourceNotGranted.response();
+        };
+        if !grants.allows(&owner) {
+            return GrantDenial::ResourceNotGranted.response();
+        }
+    }
     match settings
         .service
         .poll_messages(context.context(), thread_id, since, limit)
@@ -436,6 +464,11 @@ async fn forward_poll_threads(
         Err(response) => return response,
     };
     let since = input.query.get("since").map(String::as_str);
+    let grants = GrantView::current();
+    // A poll of an exact instance narrows the grant and never widens it.
+    if let Err(denial) = grants.check_instance(provider_instance) {
+        return denial.response();
+    }
     match settings
         .service
         .poll_threads(context.context(), provider_instance, since, limit)
@@ -581,7 +614,16 @@ async fn list_threads(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Thread>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query("list_threads", &input)?;
-    let service = LiveQueryService::new(state.providers.clone());
+    let grants = GrantView::current();
+    if let Some(instance) = q.provider_instance.as_deref() {
+        grants.check_instance(instance).map_err(denial_error)?;
+    }
+    // Query only the instances inside the grant, before sorting and limiting.
+    let providers = grants.providers(&state.providers);
+    if !grants.is_unrestricted() && providers.is_empty() && q.provider_instance.is_none() {
+        return Ok(Json(Vec::new()));
+    }
+    let service = LiveQueryService::new(providers);
     let threads = service
         .list_threads(
             q.limit,
@@ -604,7 +646,12 @@ async fn list_contacts(
     input: generated::GeneratedOperationInput,
 ) -> Result<Json<Vec<Contact>>, (StatusCode, Json<ErrorResponse>)> {
     let q = parse_list_query("list_contacts", &input)?;
-    let service = LiveQueryService::new(state.providers.clone());
+    let grants = GrantView::current();
+    let providers = grants.providers(&state.providers);
+    if !grants.is_unrestricted() && providers.is_empty() {
+        return Ok(Json(Vec::new()));
+    }
+    let service = LiveQueryService::new(providers);
     let contacts = service
         .list_contacts(q.limit, q.cursor.as_deref())
         .await
@@ -618,7 +665,33 @@ async fn list_messages(
 ) -> Result<Json<Vec<Message>>, (StatusCode, Json<ErrorResponse>)> {
     let thread_id = required_path(&input, "thread_id")?;
     let q = parse_list_query("list_messages", &input)?;
+    let grants = GrantView::current();
     let service = LiveQueryService::new(state.providers.clone());
+    if let Some(instance) = q.provider_instance.as_deref() {
+        // An explicit instance narrows but never widens the grant. The
+        // provider then proves the thread belongs to that instance; a scoped
+        // caller can never reach an instance outside its grant.
+        grants.check_instance(instance).map_err(denial_error)?;
+        let messages = service
+            .list_messages(&thread_id, q.before, q.limit, Some(instance), Some(state))
+            .await
+            .map_err(live_query_error)?;
+        ownership::remember_attachments(state, instance, &messages);
+        return Ok(Json(messages));
+    }
+    if !grants.is_unrestricted() {
+        // Single-item reads are authorized from Iris-managed ownership state
+        // before any provider call. Unknown or ungranted ownership fails
+        // closed, so a denial performs zero provider I/O.
+        let owner =
+            ownership::resolve_thread_owner(state, &thread_id, &grants).map_err(denial_error)?;
+        let messages = service
+            .list_messages(&thread_id, q.before, q.limit, Some(&owner), Some(state))
+            .await
+            .map_err(live_query_error)?;
+        ownership::remember_attachments(state, &owner, &messages);
+        return Ok(Json(messages));
+    }
     let messages = service
         .list_messages(
             &thread_id,
@@ -629,6 +702,9 @@ async fn list_messages(
         )
         .await
         .map_err(live_query_error)?;
+    if let Some(owner) = ownership::cached_thread_owner(state, &thread_id) {
+        ownership::remember_attachments(state, &owner, &messages);
+    }
     Ok(Json(messages))
 }
 
@@ -646,8 +722,19 @@ async fn list_messages_v2(state: &AppState, input: generated::GeneratedOperation
         Ok(service) => service,
         Err(response) => return *response,
     };
-    match service.list_messages(&thread_id, limit, cursor).await {
-        Ok(page) => Json(page).into_response(),
+    let grants = GrantView::current();
+    match service
+        .list_messages_scoped(&thread_id, limit, cursor, grants.allowed_instances())
+        .await
+    {
+        Ok(page) => {
+            for message in &page.items {
+                if let Some(owner) = message.sender.provider_instance.as_deref() {
+                    ownership::remember_attachments(state, owner, std::slice::from_ref(message));
+                }
+            }
+            Json(page).into_response()
+        }
         Err(error) => retained_error_response(&error),
     }
 }
@@ -661,7 +748,11 @@ async fn list_threads_v2(state: &AppState, input: generated::GeneratedOperationI
         Ok(service) => service,
         Err(response) => return *response,
     };
-    match service.list_threads(limit, cursor).await {
+    let grants = GrantView::current();
+    match service
+        .list_threads_scoped(limit, cursor, grants.allowed_instances())
+        .await
+    {
         Ok(page) => Json(page).into_response(),
         Err(error) => retained_error_response(&error),
     }
@@ -676,7 +767,11 @@ async fn list_contacts_v2(state: &AppState, input: generated::GeneratedOperation
         Ok(service) => service,
         Err(response) => return *response,
     };
-    match service.list_contacts(limit, cursor).await {
+    let grants = GrantView::current();
+    match service
+        .list_contacts_scoped(limit, cursor, grants.allowed_instances())
+        .await
+    {
         Ok(page) => Json(page).into_response(),
         Err(error) => retained_error_response(&error),
     }
@@ -729,6 +824,10 @@ fn retained_error_response(error: &IrisError) -> Response {
             StatusCode::BAD_REQUEST,
             serde_json::json!({"error": "retained_query_invalid", "message": message}),
         ),
+        IrisError::Retained(RetainedError::ResourceNotGranted) => (
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "resource_not_granted"}),
+        ),
         IrisError::RetainedThreadNotFound(thread_id) => (
             StatusCode::NOT_FOUND,
             serde_json::json!({"error": "retained_thread_not_found", "thread_id": thread_id}),
@@ -761,6 +860,21 @@ async fn send_message(
         html: request.html,
         attachments,
     };
+    let grants = GrantView::current();
+    if let Some(provider_id) = provider_id.as_deref() {
+        grants
+            .check_instance(provider_id)
+            .map_err(GrantDenial::response)?;
+    }
+    if !grants.is_unrestricted() {
+        // Nested attachment references inherit the thread/source grant and are
+        // resolved before the attachment store or any provider is touched.
+        for attachment in &outbound.attachments {
+            if let OutboundAttachment::Stored(id) = attachment {
+                ownership::check_attachment(state, id, &grants).map_err(GrantDenial::response)?;
+            }
+        }
+    }
     let provider = match provider_id.as_deref() {
         // A configured instance id is an explicit routing directive. It is
         // intentionally authoritative even when two same-type instances expose
@@ -769,9 +883,17 @@ async fn send_message(
         Some(provider_id) => {
             provider_by_id(state, provider_id).map_err(IntoResponse::into_response)?
         }
-        None => provider_for_thread(state, &thread_id)
+        None if grants.is_unrestricted() => provider_for_thread(state, &thread_id)
             .await
             .map_err(IntoResponse::into_response)?,
+        None => {
+            // An explicit grant resolves the thread owner from Iris-managed
+            // ownership state before any provider I/O; unknown or ungranted
+            // ownership fails closed.
+            let owner = ownership::resolve_thread_owner(state, &thread_id, &grants)
+                .map_err(GrantDenial::response)?;
+            provider_by_id(state, &owner).map_err(IntoResponse::into_response)?
+        }
     };
     let message = iris_providers::capture::send_message_and_capture(
         provider.as_ref(),
@@ -872,18 +994,58 @@ async fn audit_query(
                 .map_err(bad_request)
         })
         .transpose()?;
-    let entries = state
-        .audit
-        .query(&AuditFilter {
-            provider: filter.provider,
-            action: filter.action,
-            since: filter.since,
-            until: filter.until,
-            limit,
-            source_id: filter.source_id,
-        })
-        .await
-        .map_err(|error| provider_error("audit", &error))?;
+    let grants = GrantView::current();
+    if let Some(provider) = filter.provider.as_deref() {
+        grants.check_instance(provider).map_err(denial_error)?;
+    }
+    let entries = if let Some(allowed) = grants.allowed_instances() {
+        // Audit is filtered to the caller's granted instances before ordering
+        // and the global limit; no entry, count or provider name outside the
+        // grant is returned.
+        let providers: Vec<String> = filter.provider.clone().map_or_else(
+            || allowed.iter().cloned().collect(),
+            |provider| vec![provider],
+        );
+        let mut entries = Vec::new();
+        for provider in providers {
+            let queried = state
+                .audit
+                .query(&AuditFilter {
+                    provider: Some(provider),
+                    action: filter.action,
+                    since: filter.since,
+                    until: filter.until,
+                    limit,
+                    source_id: filter.source_id.clone(),
+                })
+                .await
+                .map_err(|error| provider_error("audit", &error))?;
+            entries.extend(queried);
+        }
+        entries.sort_by(|left, right| {
+            left.event
+                .timestamp
+                .cmp(&right.event.timestamp)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        if let Some(limit) = limit {
+            entries.truncate(limit);
+        }
+        entries
+    } else {
+        state
+            .audit
+            .query(&AuditFilter {
+                provider: filter.provider,
+                action: filter.action,
+                since: filter.since,
+                until: filter.until,
+                limit,
+                source_id: filter.source_id,
+            })
+            .await
+            .map_err(|error| provider_error("audit", &error))?
+    };
     Ok(Json(entries))
 }
 
@@ -907,6 +1069,8 @@ async fn provider_for_thread(
 }
 
 fn cache_thread_owners(state: &AppState, provider_id: &str, threads: &[Thread]) {
+    // Retain every ownership observation for scoped resolution.
+    ownership::remember_threads(state, provider_id, threads);
     if let Ok(mut owners) = state.thread_owners.write() {
         for thread in threads {
             owners.insert(
@@ -1171,6 +1335,15 @@ fn required_path(
             }),
         )
     })
+}
+
+fn denial_error(denial: GrantDenial) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        denial.status(),
+        Json(ErrorResponse {
+            error: denial.code().to_owned(),
+        }),
+    )
 }
 
 fn bad_request(error: impl std::fmt::Display) -> (StatusCode, Json<ErrorResponse>) {
@@ -1556,6 +1729,8 @@ mod tests {
                 .map(|provider| Arc::new(provider) as Arc<dyn MessageProvider>)
                 .collect(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -2223,6 +2398,8 @@ mod tests {
         let app_state = crate::app::AppState {
             providers: Vec::new(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -2586,6 +2763,8 @@ mod tests {
                 support.clone() as Arc<dyn MessageProvider>,
             ],
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3244,6 +3423,8 @@ mod tests {
         let state = AppState {
             providers: vec![fake.clone() as Arc<dyn MessageProvider>],
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3286,6 +3467,8 @@ mod tests {
         let state = AppState {
             providers: vec![fake.clone() as Arc<dyn MessageProvider>],
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3337,6 +3520,8 @@ mod tests {
         let state = AppState {
             providers: vec![provider as Arc<dyn MessageProvider>],
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3394,6 +3579,8 @@ mod tests {
         let state = AppState {
             providers: vec![fake.clone() as Arc<dyn MessageProvider>],
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3539,6 +3726,8 @@ mod tests {
         let app_state = AppState {
             providers: Vec::new(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: store,
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3580,6 +3769,8 @@ mod tests {
         let app_state = AppState {
             providers: Vec::new(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3610,6 +3801,8 @@ mod tests {
         let app_state = AppState {
             providers: Vec::new(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: Arc::new(NullStore),
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3651,6 +3844,8 @@ mod tests {
         let app_state = AppState {
             providers: Vec::new(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: store,
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
@@ -3699,6 +3894,8 @@ mod tests {
         let app_state = AppState {
             providers: Vec::new(),
             thread_owners: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            thread_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            attachment_sources: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
             attachments: store,
             audit: Arc::new(iris_audit::LocalFsAuditLog::new(
                 "/tmp/iris-server-test-audit",
