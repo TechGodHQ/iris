@@ -20,6 +20,7 @@ pub mod provider;
 pub mod realtime;
 pub mod retained;
 pub mod scoped_token;
+pub mod scoped_token_authority;
 pub mod storage;
 pub mod trusted_context;
 pub mod wire;
@@ -89,6 +90,10 @@ pub use scoped_token::{
     MAX_TOKEN_LIFETIME_DAYS, SECONDS_PER_DAY, Scope, ScopeParseError, ScopeSet, SourceGrantSet,
     SourceId, TokenDigest, TokenError, TokenGrants, TokenId, TokenLifetime, TokenRecord,
     TokenRejection, TokenState, TokenSubject, parse_bearer_header,
+};
+pub use scoped_token_authority::{
+    AuthorityAdmissionError, MintTokenRequest, PrincipalRevocation, ScopedTokenAuthority,
+    StoredTokenRecord, TOKEN_AUTHORITY_SCHEMA_VERSION, TokenAuthorityError,
 };
 pub use storage::{AttachmentContent, AttachmentRef, AttachmentStore};
 pub use trusted_context::{

@@ -20,12 +20,14 @@ mod ingest;
 mod outbound_capture;
 mod owner_index;
 mod retained;
+mod scoped_token_authority;
 
 pub use ingest::LocalFsIngestStore;
 pub use owner_index::{
     AuthoritativeOwnerIndex, LocalFsOwnerIndexStore, OWNER_INDEX_STATE_SCHEMA_VERSION,
     OwnerAcquisition, OwnerIndexSnapshot,
 };
+pub use scoped_token_authority::SqliteTokenAuthority;
 
 use async_trait::async_trait;
 use chrono::Utc;
