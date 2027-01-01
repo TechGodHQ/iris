@@ -3,53 +3,36 @@
 //! A [`CredentialPolicy`] is the deployment's protected credential table. It is
 //! pure and zero-I/O: the caller supplies both the presented credential and the
 //! current Unix time, so resolution never reads ambient environment variables,
-//! shared process state or a clock. The resolved shape and the frozen rejection
-//! codes come from [`crate::trusted_context`], which is COD-493's contract
-//! surface for the resolved or rejected outcome.
+//! shared process state or a clock. Every entry is one [`TokenRecord`] from the
+//! scoped-token model: the raw secret is kept only as a SHA-256 digest and one
+//! validation path covers expiry, revocation, digest and generation checks.
 //!
 //! The table is the "independently protected deployment policy" the per-surface
-//! authentication adapters verify against. Issuance, revocation interfaces and
-//! credential provisioning are COD-493 work and are not implemented here: this
-//! module only resolves a credential that policy already admits.
+//! authentication adapters verify against. This module is the legacy
+//! static-bearer adapter for the existing reader paths; issuance, revocation
+//! interfaces, durable authority and the scoped server composition are COD-493
+//! work and are not implemented here.
 
 use std::fmt;
 
+use crate::scoped_token::{
+    AuthorityGeneration, ClientId, ClockSkew, Scope, ScopeSet, SourceGrantSet, TokenGrants,
+    TokenId, TokenLifetime, TokenRecord, TokenRejection, TokenState, TokenSubject,
+};
 use crate::trusted_context::{
     CredentialEpoch, CredentialRejection, PrincipalContext, PrincipalId, PrincipalResolution,
-    ReaderGrants,
+    ReaderGrants, ReaderOperation,
 };
-
-/// Compare two secret strings without an early exit.
-///
-/// The length difference is folded into the accumulator and the comparison walks
-/// the longer input, so equal-length mismatches and length mismatches cost the
-/// same number of iterations.
-fn constant_time_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
-    let mut difference = u8::from(left.len() != right.len());
-    let longest = left.len().max(right.len());
-    for index in 0..longest {
-        let left_byte = left.get(index).copied().unwrap_or(0);
-        let right_byte = right.get(index).copied().unwrap_or(0);
-        difference |= left_byte ^ right_byte;
-    }
-    difference == 0
-}
 
 /// One credential the deployment policy admits.
 ///
-/// The presented secret is never rendered: [`fmt::Debug`] redacts it, and no
-/// accessor returns it.
+/// The entry stores a digest-only [`TokenRecord`] plus the legacy enumerated
+/// reader-grant view the existing poll adapter uses. The presented secret is
+/// never rendered: [`fmt::Debug`] redacts it, and no accessor returns it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CredentialEntry {
-    secret: String,
-    principal_id: PrincipalId,
+    record: TokenRecord,
     grants: ReaderGrants,
-    credential_epoch: CredentialEpoch,
-    not_before_unix: Option<u64>,
-    not_after_unix: Option<u64>,
-    revoked: bool,
 }
 
 impl CredentialEntry {
@@ -61,15 +44,20 @@ impl CredentialEntry {
         grants: ReaderGrants,
         credential_epoch: CredentialEpoch,
     ) -> Self {
-        Self {
-            secret: secret.into(),
-            principal_id,
-            grants,
-            credential_epoch,
-            not_before_unix: None,
-            not_after_unix: None,
-            revoked: false,
-        }
+        let secret = secret.into();
+        let token_id = TokenId::new(format!("legacy-static-bearer-{}", credential_epoch.get()))
+            .expect("legacy token id fits the identity bound");
+        let client_id = ClientId::new("legacy-static-bearer")
+            .expect("legacy client id fits the identity bound");
+        let record = TokenRecord::new(
+            token_id,
+            &secret,
+            TokenSubject::new(principal_id, client_id),
+            TokenGrants::new(scopes_for_reader_grants(grants), SourceGrantSet::all()),
+            TokenLifetime::compatibility(),
+            AuthorityGeneration::new(credential_epoch.get()),
+        );
+        Self { record, grants }
     }
 
     /// Admit one credential with exactly the five reader grants.
@@ -90,34 +78,34 @@ impl CredentialEntry {
     /// Refuse the credential before this Unix time (not yet valid).
     #[must_use]
     pub const fn with_not_before(mut self, not_before_unix: u64) -> Self {
-        self.not_before_unix = Some(not_before_unix);
+        self.record.set_not_before(not_before_unix);
         self
     }
 
     /// Refuse the credential at or after this Unix time (expired).
     #[must_use]
     pub const fn with_not_after(mut self, not_after_unix: u64) -> Self {
-        self.not_after_unix = Some(not_after_unix);
+        self.record.set_expiry(not_after_unix);
         self
     }
 
     /// Mark the credential revoked or superseded.
     #[must_use]
     pub const fn revoked(mut self) -> Self {
-        self.revoked = true;
+        self.record.set_state(TokenState::Revoked);
         self
     }
 
     /// The principal this credential resolves to.
     #[must_use]
     pub const fn principal_id(&self) -> &PrincipalId {
-        &self.principal_id
+        self.record.principal_id()
     }
 
     /// The opaque credential generation.
     #[must_use]
     pub const fn credential_epoch(&self) -> CredentialEpoch {
-        self.credential_epoch
+        CredentialEpoch::new(self.record.authority_generation().get())
     }
 
     /// The enumerated grants this credential carries.
@@ -126,18 +114,54 @@ impl CredentialEntry {
         self.grants
     }
 
+    /// The digest-only token record backing this credential.
+    #[must_use]
+    pub const fn record(&self) -> &TokenRecord {
+        &self.record
+    }
+
+    /// The token instance identifier.
+    #[must_use]
+    pub const fn token_id(&self) -> &TokenId {
+        self.record.token_id()
+    }
+
+    /// The registered client identity.
+    #[must_use]
+    pub const fn client_id(&self) -> &ClientId {
+        self.record.client_id()
+    }
+
+    /// The canonical scoped-token grant set.
+    #[must_use]
+    pub const fn scopes(&self) -> ScopeSet {
+        self.record.scopes()
+    }
+
+    /// The canonical source-grant set.
+    #[must_use]
+    pub const fn source_grants(&self) -> &SourceGrantSet {
+        self.record.source_grants()
+    }
+
+    /// The token lifecycle state.
+    #[must_use]
+    pub const fn state(&self) -> TokenState {
+        self.record.state()
+    }
+
+    /// The authority generation that wrote this record.
+    #[must_use]
+    pub const fn authority_generation(&self) -> AuthorityGeneration {
+        self.record.authority_generation()
+    }
+
     fn matches(&self, presented: &str) -> bool {
-        constant_time_eq(&self.secret, presented)
+        self.record.matches_secret(presented)
     }
 
     fn is_current(&self, now_unix: u64) -> bool {
-        !self.revoked
-            && self
-                .not_before_unix
-                .is_none_or(|not_before| now_unix >= not_before)
-            && self
-                .not_after_unix
-                .is_none_or(|not_after| now_unix < not_after)
+        self.record.is_current(now_unix)
     }
 }
 
@@ -146,14 +170,35 @@ impl fmt::Debug for CredentialEntry {
         formatter
             .debug_struct("CredentialEntry")
             .field("secret", &"<redacted>")
-            .field("principal_id", &self.principal_id)
+            .field("principal_id", self.record.principal_id())
             .field("grants", &self.grants)
             .field("credential_epoch", &"<opaque>")
-            .field("not_before_unix", &self.not_before_unix)
-            .field("not_after_unix", &self.not_after_unix)
-            .field("revoked", &self.revoked)
+            .field("token_id", self.record.token_id())
+            .field("client_id", self.record.client_id())
+            .field("scopes", &self.record.scopes())
+            .field("source_grants", self.record.source_grants())
+            .field("state", &self.record.state())
             .finish()
     }
+}
+
+/// Map the legacy five reader grants onto the reviewed scope vocabulary.
+///
+/// This is a compatibility projection for the existing static-bearer reader
+/// paths; scoped tokens carry their scope set directly.
+fn scopes_for_reader_grants(grants: ReaderGrants) -> ScopeSet {
+    let mut scopes = Vec::new();
+    if grants.allows(ReaderOperation::ListProviders) {
+        scopes.push(Scope::StatusRead);
+    }
+    if grants.allows(ReaderOperation::ListThreads)
+        || grants.allows(ReaderOperation::ListMessages)
+        || grants.allows(ReaderOperation::PollThreads)
+        || grants.allows(ReaderOperation::PollMessages)
+    {
+        scopes.push(Scope::MessagesRead);
+    }
+    ScopeSet::from_scopes(scopes)
 }
 
 /// The deployment's protected credential table.
@@ -202,14 +247,20 @@ impl CredentialPolicy {
             .iter()
             .find(|entry| entry.matches(presented))
             .ok_or(CredentialRejection::Unknown)?;
-        if !entry.is_current(now_unix) {
-            return Err(CredentialRejection::RevokedOrExpired);
+        match entry.record.authenticate_secret(
+            presented,
+            now_unix,
+            ClockSkew::ZERO,
+            AuthorityGeneration::new(0),
+        ) {
+            Ok(context) => Ok(PrincipalContext::new(
+                context.principal_id().clone(),
+                entry.grants,
+                CredentialEpoch::new(context.authority_generation().get()),
+            )),
+            Err(TokenRejection::UnknownToken) => Err(CredentialRejection::Unknown),
+            Err(_) => Err(CredentialRejection::RevokedOrExpired),
         }
-        Ok(PrincipalContext::new(
-            entry.principal_id.clone(),
-            entry.grants,
-            entry.credential_epoch,
-        ))
     }
 
     /// Re-validate one already-resolved principal and credential generation.
@@ -225,8 +276,8 @@ impl CredentialPolicy {
         now_unix: u64,
     ) -> bool {
         self.entries.iter().any(|entry| {
-            entry.principal_id == *principal_id
-                && entry.credential_epoch == credential_epoch
+            entry.record.principal_id() == principal_id
+                && entry.record.authority_generation().get() == credential_epoch.get()
                 && entry.is_current(now_unix)
         })
     }
@@ -244,8 +295,8 @@ impl CredentialPolicy {
         self.entries
             .iter()
             .find(|entry| {
-                entry.principal_id == *principal_id
-                    && entry.credential_epoch == credential_epoch
+                entry.record.principal_id() == principal_id
+                    && entry.record.authority_generation().get() == credential_epoch.get()
                     && entry.is_current(now_unix)
             })
             .map(CredentialEntry::grants)
@@ -355,5 +406,22 @@ mod tests {
         assert!(!rendered.contains("reader-secret-a"));
         assert!(!rendered.contains("reader-secret-b"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn the_entry_carries_one_digest_only_token_record() {
+        let entry = CredentialEntry::reader(
+            "reader-secret-a",
+            principal("reader-a"),
+            CredentialEpoch::new(4),
+        );
+        assert_eq!(
+            entry.scopes(),
+            ScopeSet::from_scopes([Scope::MessagesRead, Scope::StatusRead])
+        );
+        assert_eq!(entry.source_grants(), &SourceGrantSet::All);
+        assert_eq!(entry.state(), TokenState::Active);
+        assert_eq!(entry.authority_generation().get(), 4);
+        assert!(!format!("{:?}", entry.record()).contains("reader-secret-a"));
     }
 }
