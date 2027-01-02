@@ -128,6 +128,7 @@ fn audit(key: &str) -> AuditEvent {
         source_id: Some(key.into()),
         timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
         metadata: json!({"count": 0}),
+        caller: None,
     }
 }
 

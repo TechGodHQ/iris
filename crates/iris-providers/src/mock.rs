@@ -225,6 +225,7 @@ impl MockProvider {
                     source_id,
                     timestamp: Utc::now(),
                     metadata,
+                    caller: None,
                 })
                 .await?;
         }

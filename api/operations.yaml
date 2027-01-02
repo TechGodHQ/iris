@@ -116,7 +116,20 @@ models:
           type: string
   AuditAction:
     type: string
-    enum: [normalize, send, fetch_attachment]
+    enum: [normalize, send, fetch_attachment, ingest, authorization_denied]
+  AuditCaller:
+    type: object
+    required: [auth_mode]
+    properties:
+      auth_mode:
+        type: string
+        enum: [scoped_token, static_bearer, local, system, unattributed]
+      token_id:
+        type: [string, "null"]
+      principal_id:
+        type: [string, "null"]
+      client_id:
+        type: [string, "null"]
   AuditEvent:
     type: object
     required: [action, provider, source_id, timestamp, metadata]
@@ -131,6 +144,8 @@ models:
         type: string
         format: date-time
       metadata: {}
+      caller:
+        $ref: "#/models/AuditCaller"
   AuditEntry:
     type: object
     required: [id, event, prev_hash, self_hash]
@@ -673,7 +688,7 @@ operations:
         required: false
         location: query
       - name: action
-        description: Include only this action (`normalize`, `send`, or `fetch_attachment`).
+        description: Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, or `authorization_denied`).
         type: string
         required: false
         location: query
@@ -689,6 +704,16 @@ operations:
         location: query
       - name: source_id
         description: Include only this provider-specific source ID.
+        type: string
+        required: false
+        location: query
+      - name: principal_id
+        description: Include only entries attributed to this stable principal id.
+        type: string
+        required: false
+        location: query
+      - name: token_id
+        description: Include only entries attributed to this token instance id.
         type: string
         required: false
         location: query

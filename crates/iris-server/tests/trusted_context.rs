@@ -123,7 +123,7 @@ struct NullAudit;
 #[async_trait]
 impl AuditLog for NullAudit {
     async fn record(&self, _event: iris_core::AuditEvent) -> IrisResult<AuditEntry> {
-        unimplemented!("protected-path tests must never record audit events")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
 
     async fn query(&self, _filter: &AuditFilter) -> IrisResult<Vec<AuditEntry>> {
@@ -140,7 +140,7 @@ impl AuditLog for NullAudit {
         _source_id: &str,
         _event: iris_core::AuditEvent,
     ) -> IrisResult<RecordOutcome> {
-        unimplemented!("protected-path tests must never record audit events")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
 }
 

@@ -252,6 +252,7 @@ pub fn map_ingest_batch(event: &HerdrEvent<'_>) -> Result<IngestBatch> {
             source_id: Some(mapping.dedupe_key),
             timestamp: event.received_at,
             metadata: json!({"mutation_count": mutation_count, "dropped_count": dropped_count}),
+            caller: None,
         }),
     })
 }

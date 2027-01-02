@@ -269,6 +269,8 @@ async fn tool_calls_share_the_rest_operation_handlers() {
             until: None,
             limit: None,
             source_id: None,
+            principal_id: None,
+            token_id: None,
         })
         .await
         .unwrap();

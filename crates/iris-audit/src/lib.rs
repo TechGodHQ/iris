@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs::OpenOptions,
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -10,9 +11,54 @@ use std::{
 
 use async_trait::async_trait;
 use fs2::FileExt;
-use iris_core::{AuditEntry, AuditEvent, AuditFilter, AuditLog, IrisError, RecordOutcome, Result};
+use iris_core::{
+    AuditCaller, AuditEntry, AuditEvent, AuditFilter, AuditLog, IrisError, RecordOutcome, Result,
+};
 use sha2::{Digest, Sha256};
 use tokio::{fs, sync::Mutex};
+
+tokio::task_local! {
+    /// The caller identity bound to the current task, when one is known.
+    ///
+    /// The HTTP/MCP authorization gate binds the request's mode and non-secret
+    /// identity, the CLI and stdio MCP entries bind `local`, and a task with no
+    /// binding is background work (`system`). The audit backend stamps this
+    /// value onto an event that does not already carry a caller, so provider
+    /// record helpers need no extra argument and no event can silently omit
+    /// attribution.
+    static AUDIT_CALLER: AuditCaller;
+}
+
+/// Run `future` with `caller` bound for audit attribution.
+pub async fn with_audit_caller<F>(caller: AuditCaller, future: F) -> F::Output
+where
+    F: Future,
+{
+    AUDIT_CALLER.scope(caller, future).await
+}
+
+/// Run `future` as a local-process caller unless a caller is already bound.
+///
+/// The HTTP/MCP gate's own binding wins on authenticated requests; the CLI and
+/// stdio MCP entries use this to label everything else local without
+/// overwriting an enclosing request identity.
+pub async fn with_local_caller_if_unset<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    match AUDIT_CALLER.try_with(|_| ()) {
+        Ok(()) => future.await,
+        Err(_) => AUDIT_CALLER.scope(AuditCaller::local(), future).await,
+    }
+}
+
+/// The caller bound to this task, or the background `system` caller.
+#[must_use]
+pub fn current_caller() -> AuditCaller {
+    AUDIT_CALLER
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| AuditCaller::system())
+}
 
 /// Append-only local audit log. Entries are one canonical JSON object per line,
 /// grouped by the UTC date of their event timestamp.
@@ -145,8 +191,14 @@ impl LocalFsAuditLog {
     async fn append_with_key_check(
         &self,
         key: Option<(&str, &str)>,
-        event: AuditEvent,
+        mut event: AuditEvent,
     ) -> Result<(AuditEntry, RecordOutcome)> {
+        // Attribution is stamped once, before hashing, by the ambient caller
+        // bound for this task. No per-append log read is involved: the hash
+        // chain tail still comes from the marker or one linear read.
+        if event.caller.is_none() {
+            event.caller = Some(current_caller());
+        }
         let _guard = self.write_lock.lock().await;
         let _file_lock = self.acquire_write_lock().await?;
         if let Some((provider, source_id)) = key {
@@ -236,6 +288,22 @@ impl AuditLog for LocalFsAuditLog {
                     .is_none_or(|v| entry.event.source_id.as_ref() == Some(v))
                 && filter.since.is_none_or(|v| entry.event.timestamp >= v)
                 && filter.until.is_none_or(|v| entry.event.timestamp <= v)
+                && filter.principal_id.as_ref().is_none_or(|v| {
+                    entry
+                        .event
+                        .caller
+                        .as_ref()
+                        .and_then(|caller| caller.principal_id.as_ref())
+                        == Some(v)
+                })
+                && filter.token_id.as_ref().is_none_or(|v| {
+                    entry
+                        .event
+                        .caller
+                        .as_ref()
+                        .and_then(|caller| caller.token_id.as_ref())
+                        == Some(v)
+                })
         });
         if let Some(limit) = filter.limit {
             entries.truncate(limit);
@@ -381,6 +449,7 @@ mod tests {
             source_id: Some(source.into()),
             timestamp: Utc.with_ymd_and_hms(2026, 8, 13, 12, 0, 0).unwrap(),
             metadata: serde_json::json!({"count": 1}),
+            caller: None,
         }
     }
 
@@ -575,5 +644,117 @@ mod tests {
         let read = log.query(&AuditFilter::default()).await.unwrap();
         assert_eq!(read, recorded);
         assert!(log.verify_chain().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn legacy_entries_without_a_caller_parse_and_the_chain_continues() {
+        use iris_core::{AuditAuthMode, AuditCaller, AuditEntry};
+
+        let temp = tempfile::tempdir().unwrap();
+        let log = LocalFsAuditLog::new(temp.path());
+        let id = uuid::Uuid::new_v4();
+        // Current-format (pre-caller) canonical bytes: no `caller` key.
+        let mut legacy: AuditEntry = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "event": {
+                "action": "normalize",
+                "provider": "telegram",
+                "source_id": "legacy-1",
+                "timestamp": "2026-08-13T12:00:00Z",
+                "metadata": {"count": 1}
+            },
+            "prev_hash": null,
+            "self_hash": ""
+        }))
+        .expect("legacy entry parses without a caller");
+        legacy.self_hash = super::entry_hash(&legacy).unwrap();
+        let dir = temp.path().join("2026-08-13");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{id}.jsonl")),
+            format!("{}\n", serde_json::to_string(&legacy).unwrap()),
+        )
+        .unwrap();
+
+        let next = log.record(event(AuditAction::Send, "new-1")).await.unwrap();
+        assert_eq!(next.prev_hash.as_deref(), Some(legacy.self_hash.as_str()));
+        assert!(log.verify_chain().await.unwrap());
+        let entries = log.query(&AuditFilter::default()).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event.caller, None);
+        assert_eq!(
+            entries[1].event.caller,
+            Some(AuditCaller::system()),
+            "an unbound task is background work"
+        );
+        assert_eq!(
+            entries[1].event.caller.as_ref().unwrap().auth_mode,
+            AuditAuthMode::System
+        );
+    }
+
+    #[tokio::test]
+    async fn bound_callers_are_stamped_and_queryable_by_principal_and_token() {
+        use iris_core::{AuditCaller, AuditEntry};
+
+        let temp = tempfile::tempdir().unwrap();
+        let log = LocalFsAuditLog::new(temp.path());
+        let system = log
+            .record(event(AuditAction::Normalize, "system-1"))
+            .await
+            .unwrap();
+        assert_eq!(system.event.caller, Some(AuditCaller::system()));
+        let local =
+            super::with_local_caller_if_unset(log.record(event(AuditAction::Send, "local-1")))
+                .await
+                .unwrap();
+        assert_eq!(local.event.caller, Some(AuditCaller::local()));
+        let scoped = super::with_audit_caller(
+            AuditCaller::scoped("TA-9", "P-9", "C-9"),
+            log.record(event(AuditAction::Send, "scoped-1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scoped.event.caller,
+            Some(AuditCaller::scoped("TA-9", "P-9", "C-9"))
+        );
+        // A nested local binding must not overwrite an enclosing request caller.
+        let nested = super::with_audit_caller(
+            AuditCaller::scoped("TA-9", "P-9", "C-9"),
+            super::with_local_caller_if_unset(log.record(event(AuditAction::Send, "scoped-2"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            nested.event.caller.as_ref().unwrap().token_id.as_deref(),
+            Some("TA-9")
+        );
+
+        let by_principal: Vec<AuditEntry> = log
+            .query(&AuditFilter {
+                principal_id: Some("P-9".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_principal, vec![scoped, nested]);
+        let by_token = log
+            .query(&AuditFilter {
+                token_id: Some("TA-9".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(by_token.len(), 2);
+        assert_eq!(
+            log.query(&AuditFilter {
+                token_id: Some("TA-OTHER".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            Vec::new()
+        );
     }
 }

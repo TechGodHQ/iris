@@ -100,6 +100,10 @@ impl McpServer {
 
     /// Handle a single JSON-RPC request value and return a JSON-RPC response.
     pub async fn handle_jsonrpc(&self, request: Value) -> Value {
+        iris_audit::with_local_caller_if_unset(self.handle_jsonrpc_inner(request)).await
+    }
+
+    async fn handle_jsonrpc_inner(&self, request: Value) -> Value {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             return error_response(&id, -32600, "missing JSON-RPC method");
@@ -421,6 +425,8 @@ impl McpServer {
                 until: args.until,
                 limit: args.limit.map(|limit| limit as usize),
                 source_id: args.source_id,
+                principal_id: args.principal_id,
+                token_id: args.token_id,
             })
             .await?)
     }
@@ -581,6 +587,8 @@ struct AuditQueryArgs {
     since: Option<chrono::DateTime<chrono::Utc>>,
     until: Option<chrono::DateTime<chrono::Utc>>,
     source_id: Option<String>,
+    principal_id: Option<String>,
+    token_id: Option<String>,
     limit: Option<u32>,
 }
 
@@ -946,6 +954,7 @@ mod tests {
                 source_id: Some("outgoing-1".into()),
                 timestamp: Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap(),
                 metadata: json!({}),
+                caller: None,
             })
             .await
             .unwrap();

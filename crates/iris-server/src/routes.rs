@@ -17,9 +17,9 @@ use axum::{
     routing::get,
 };
 use iris_core::{
-    AuditAction, AuditEntry, AuditFilter, Contact, IngestBatch, IngestOutcome, IrisError, Message,
-    MessageProvider, OutboundAttachment, OutboundMessage, ProviderDescriptor, RetainedError,
-    Thread, ThreadFilter,
+    AuditAction, AuditEntry, AuditEvent, AuditFilter, Contact, IngestBatch, IngestOutcome,
+    IrisError, Message, MessageProvider, OutboundAttachment, OutboundMessage, ProviderDescriptor,
+    RetainedError, Thread, ThreadFilter,
 };
 use iris_providers::{
     ForwardPollError, LiveQueryError, LiveQueryService, RetainedQueryService, ThreadOwnerCache,
@@ -60,6 +60,8 @@ struct AuditQuery {
     since: Option<chrono::DateTime<chrono::Utc>>,
     until: Option<chrono::DateTime<chrono::Utc>>,
     source_id: Option<String>,
+    principal_id: Option<String>,
+    token_id: Option<String>,
     limit: Option<String>,
 }
 
@@ -863,12 +865,20 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
     if let Err(error) = store.scope_registration(&batch.scope()) {
         return bad_request(error.to_string()).into_response();
     }
+    let ingest_identity = (
+        batch.source.clone(),
+        batch.installation_id.clone(),
+        batch.replay_key.clone(),
+    );
     match store.apply_batch(batch).await {
-        Ok(IngestOutcome::Applied { committed_at }) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({"outcome": "applied", "committed_at": committed_at})),
-        )
-            .into_response(),
+        Ok(IngestOutcome::Applied { committed_at }) => {
+            record_ingest_audit(state, &ingest_identity).await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({"outcome": "applied", "committed_at": committed_at})),
+            )
+                .into_response()
+        }
         Ok(IngestOutcome::AlreadyApplied { committed_at }) => (
             StatusCode::OK,
             Json(serde_json::json!({"outcome": "already_applied", "committed_at": committed_at})),
@@ -906,6 +916,27 @@ async fn ingest_batch(state: &AppState, input: generated::GeneratedOperationInpu
         )
             .into_response(),
         Err(error) => bad_request(error.to_string()).into_response(),
+    }
+}
+
+/// Record one content-free audit entry for an applied ingest write.
+///
+/// The caller comes from the request's bound audit context. The source identity
+/// and replay key are opaque identifiers; no batch content or credential value
+/// is ever included. A failed append is reported but cannot undo the durable
+/// write, so the accepted response is unchanged.
+async fn record_ingest_audit(state: &AppState, identity: &(String, String, String)) {
+    let (source, installation_id, replay_key) = identity;
+    let event = AuditEvent {
+        action: AuditAction::Ingest,
+        provider: source.clone(),
+        source_id: Some(replay_key.clone()),
+        timestamp: chrono::Utc::now(),
+        metadata: serde_json::json!({"installation_id": installation_id}),
+        caller: None,
+    };
+    if let Err(error) = state.audit.record(event).await {
+        tracing::warn!(error = %error, "ingest audit append failed");
     }
 }
 
@@ -953,6 +984,8 @@ async fn audit_query(
                     until: filter.until,
                     limit,
                     source_id: filter.source_id.clone(),
+                    principal_id: filter.principal_id.clone(),
+                    token_id: filter.token_id.clone(),
                 })
                 .await
                 .map_err(|error| provider_error("audit", &error))?;
@@ -978,6 +1011,8 @@ async fn audit_query(
                 until: filter.until,
                 limit,
                 source_id: filter.source_id,
+                principal_id: filter.principal_id,
+                token_id: filter.token_id,
             })
             .await
             .map_err(|error| provider_error("audit", &error))?
@@ -1403,7 +1438,7 @@ mod tests {
     #[async_trait]
     impl AuditLog for NullAudit {
         async fn record(&self, _event: AuditEvent) -> iris_core::Result<iris_core::AuditEntry> {
-            unreachable!("authenticated router test does not record audit entries")
+            Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
         }
 
         async fn query(
@@ -1423,7 +1458,7 @@ mod tests {
             _source_id: &str,
             _event: AuditEvent,
         ) -> iris_core::Result<iris_core::RecordOutcome> {
-            unreachable!("authenticated router test does not record audit entries")
+            Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
         }
     }
 
@@ -1803,6 +1838,7 @@ mod tests {
                 source_id: Some(replay_key.to_owned()),
                 timestamp: Utc.with_ymd_and_hms(2026, 9, 2, 12, 0, 0).unwrap(),
                 metadata: serde_json::json!({"event": "bridge_heartbeat"}),
+                caller: None,
             }),
         }
     }
@@ -2127,6 +2163,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(conflict_response.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn ingest_route_audits_each_applied_write_with_caller_and_source() {
+        use iris_core::{AuditAction as CoreAuditAction, AuditCaller};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path().join("ingest")));
+        let audit: Arc<dyn AuditLog> =
+            Arc::new(iris_audit::LocalFsAuditLog::new(temp.path().join("audit")));
+        let mut state = ingest_scoped_state(store);
+        state.audit = audit.clone();
+        let body =
+            serde_json::to_vec(&serde_json::json!({"batch": ingest_batch("event-audit")})).unwrap();
+        let response = router(state.clone())
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(axum::body::Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let entries = audit
+            .query(&iris_core::AuditFilter {
+                action: Some(CoreAuditAction::Ingest),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event.provider, "alpha");
+        assert_eq!(entries[0].event.source_id.as_deref(), Some("event-audit"));
+        assert_eq!(
+            entries[0].event.caller,
+            Some(AuditCaller::scoped("TA-ROUTE", "P-ROUTE", "C-ROUTE")),
+            "the scoped gate caller is recorded"
+        );
+        assert_eq!(
+            entries[0].event.metadata["installation_id"].as_str(),
+            Some("install-routes")
+        );
+
+        // A replay of an already-applied batch is not a new write and adds no entry.
+        let replayed = router(state)
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed.status(), StatusCode::OK);
+        let entries = audit
+            .query(&iris_core::AuditFilter {
+                action: Some(CoreAuditAction::Ingest),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
     }
 
     #[tokio::test]
@@ -3133,6 +3235,7 @@ mod tests {
                 source_id: Some("inbox-1".into()),
                 timestamp: Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap(),
                 metadata: serde_json::json!({}),
+                caller: None,
             })
             .await
             .unwrap();
@@ -3143,6 +3246,7 @@ mod tests {
                 source_id: Some("outgoing-1".into()),
                 timestamp: Utc.with_ymd_and_hms(2026, 8, 14, 12, 1, 0).unwrap(),
                 metadata: serde_json::json!({}),
+                caller: None,
             })
             .await
             .unwrap();

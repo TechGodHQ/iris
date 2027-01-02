@@ -123,15 +123,21 @@ impl MessageProvider for SpyProvider {
     }
 }
 
-/// Audit backend that denied paths never reach; the positive path records
-/// nothing because a content-free batch carries no audit event.
+/// Audit backend that absorbs denial entries without touching disk; the
+/// positive ingest path records nothing because a content-free batch carries
+/// no audit event.
 #[derive(Debug)]
 struct NullAudit;
 
 #[async_trait]
 impl AuditLog for NullAudit {
-    async fn record(&self, _event: AuditEvent) -> IrisResult<AuditEntry> {
-        unimplemented!("synthetic ingest acceptance does not record audit events")
+    async fn record(&self, event: AuditEvent) -> IrisResult<AuditEntry> {
+        Ok(AuditEntry {
+            id: Uuid::new_v4(),
+            event,
+            prev_hash: None,
+            self_hash: String::new(),
+        })
     }
 
     async fn query(&self, _filter: &AuditFilter) -> IrisResult<Vec<AuditEntry>> {
@@ -148,7 +154,7 @@ impl AuditLog for NullAudit {
         _source_id: &str,
         _event: AuditEvent,
     ) -> IrisResult<RecordOutcome> {
-        unimplemented!("synthetic ingest acceptance does not record audit events")
+        Ok(RecordOutcome::Inserted)
     }
 }
 
