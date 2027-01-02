@@ -10,7 +10,6 @@
 //! prove the credential is authenticated before the body is parsed.
 
 use std::{
-    collections::BTreeMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -343,7 +342,6 @@ fn fixture(
         Arc::new(NullAudit),
         None,
         [],
-        BTreeMap::new(),
         SseSettings::default(),
         api_token.map(str::to_owned),
         IngestPublicationSettings::default(),
@@ -1208,7 +1206,6 @@ async fn sta_09_consumer_scoped_read() {
         Arc::new(NullAudit),
         None,
         [],
-        BTreeMap::new(),
         SseSettings::default(),
         None,
         IngestPublicationSettings::default(),

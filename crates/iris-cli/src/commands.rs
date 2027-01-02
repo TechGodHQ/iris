@@ -137,14 +137,12 @@ fn audit_log() -> std::sync::Arc<dyn AuditLog> {
 type IngestConfiguration = (
     Option<std::sync::Arc<dyn iris_core::IngestStore>>,
     Vec<String>,
-    std::collections::BTreeMap<String, String>,
 );
 
 fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfiguration> {
     let sources = config.ingest.sources.clone();
-    let secrets = config.resolved_ingest_secrets();
     if sources.is_empty() {
-        return Ok((None, sources, secrets));
+        return Ok((None, sources));
     }
     let registry = config.resolved_ingest_scopes()?;
     let ingest_dir = std::env::var("IRIS_INGEST_DIR").unwrap_or_else(|_| {
@@ -159,7 +157,6 @@ fn ingest_configuration(config: &IrisConfig) -> anyhow::Result<IngestConfigurati
             ingest_dir, registry,
         ))),
         sources,
-        secrets,
     ))
 }
 
@@ -380,7 +377,7 @@ async fn poll_threads(
 
 fn retained_service() -> anyhow::Result<RetainedQueryService> {
     let config = load_default_config()?;
-    let (store, _, _) = ingest_configuration(&config)?;
+    let (store, _) = ingest_configuration(&config)?;
     let Some(store) = store else {
         return Err(
             iris_core::IrisError::Retained(RetainedError::StoreUnavailable(
@@ -426,7 +423,7 @@ fn retained_cli_error(error: &IrisError) -> anyhow::Error {
 async fn send_message(args: generated::SendMessageArgs) -> anyhow::Result<()> {
     let providers = get_providers(&attachment_store())?;
     let config = load_default_config()?;
-    let (ingest, _, _) = ingest_configuration(&config)?;
+    let (ingest, _) = ingest_configuration(&config)?;
     let attachments = cli_attachments(args.attachments.as_deref(), args.attach_mime.as_deref())?;
     let outbound = OutboundMessage {
         body: args.body.clone(),
@@ -527,7 +524,7 @@ async fn audit_query(args: generated::AuditQueryArgs) -> anyhow::Result<()> {
 
 async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     let config = load_default_config()?;
-    let (store, sources, secrets) = ingest_configuration(&config)?;
+    let (store, sources) = ingest_configuration(&config)?;
     let Some(store) = store else {
         anyhow::bail!("ingest service is not configured");
     };
@@ -537,9 +534,6 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     };
     if !sources.contains(&batch.source) {
         anyhow::bail!("ingest source is not configured: {}", batch.source);
-    }
-    if !secrets.contains_key(&batch.source) {
-        anyhow::bail!("ingest source secret is not configured: {}", batch.source);
     }
     store.scope_registration(&batch.scope())?;
     let outcome = match store.apply_batch(batch).await? {
@@ -758,7 +752,7 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         None => load_default_config()?,
     };
-    let (ingest, ingest_sources, ingest_secrets) = ingest_configuration(&config)?;
+    let (ingest, ingest_sources) = ingest_configuration(&config)?;
     let owners = std::sync::Arc::new(iris_storage::AuthoritativeOwnerIndex::new(
         iris_storage::LocalFsOwnerIndexStore::new(owner_index_dir()),
     ));
@@ -777,7 +771,6 @@ pub async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         iris_server::sse::SseSettings::default(),
         api_token,
         iris_server::IngestPublicationSettings::default(),

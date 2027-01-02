@@ -1402,7 +1402,6 @@ mod tests {
             std::sync::Arc::new(NullAudit),
             None,
             std::iter::empty::<String>(),
-            std::collections::BTreeMap::new(),
             iris_server::SseSettings::default(),
             api_token.map(str::to_owned),
         );

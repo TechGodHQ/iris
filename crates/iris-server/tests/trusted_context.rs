@@ -1077,7 +1077,6 @@ mod forward_poll_matrix {
             audit,
             None,
             Vec::<String>::new(),
-            BTreeMap::new(),
             SseSettings::default(),
             None,
             IngestPublicationSettings::default(),

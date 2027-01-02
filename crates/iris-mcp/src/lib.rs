@@ -41,7 +41,6 @@ pub struct McpServer {
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: BTreeSet<String>,
-    ingest_secret_sources: BTreeSet<String>,
     session: Option<Arc<SessionAdmission>>,
     forward_poll: Option<Arc<ForwardPollService>>,
 }
@@ -55,23 +54,25 @@ impl McpServer {
             audit,
             ingest: None,
             ingest_sources: BTreeSet::new(),
-            ingest_secret_sources: BTreeSet::new(),
             session: None,
             forward_poll: None,
         }
     }
 
     /// Attach the local transactional ingest backend for the generated ingest tool.
+    ///
+    /// The local MCP/stdio transport keeps local-process authority: it is not an
+    /// HTTP surface, so there is no bearer credential to resolve. The retired
+    /// per-source ingest secrets are not part of this path; the remote HTTP
+    /// surface composes a scoped token in the iris-server authorization gate.
     #[must_use]
     pub fn with_ingest(
         mut self,
         ingest: Arc<dyn IngestStore>,
         sources: impl IntoIterator<Item = String>,
-        secret_sources: impl IntoIterator<Item = String>,
     ) -> Self {
         self.ingest = Some(ingest);
         self.ingest_sources = sources.into_iter().collect();
-        self.ingest_secret_sources = secret_sources.into_iter().collect();
         self
     }
 
@@ -375,9 +376,6 @@ impl McpServer {
         )?;
         if !self.ingest_sources.contains(&batch.source) {
             anyhow::bail!("ingest source is not configured: {}", batch.source);
-        }
-        if !self.ingest_secret_sources.contains(&batch.source) {
-            anyhow::bail!("ingest source secret is not configured: {}", batch.source);
         }
         let store = self
             .ingest
@@ -1132,7 +1130,6 @@ mod tests {
         .with_ingest(
             ingest.clone() as Arc<dyn IngestStore>,
             std::iter::empty::<String>(),
-            std::iter::empty::<String>(),
         );
 
         let response = server
@@ -1448,7 +1445,6 @@ mod tests {
         )
         .with_ingest(
             Arc::new(iris_storage::LocalFsIngestStore::new(path, registry)),
-            ["alpha".to_string()],
             ["alpha".to_string()],
         )
     }

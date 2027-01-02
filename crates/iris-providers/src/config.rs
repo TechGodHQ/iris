@@ -97,9 +97,6 @@ pub struct IngestConfig {
     /// Sources permitted to submit normalized batches.
     #[serde(default = "default_ingest_sources")]
     pub sources: Vec<String>,
-    /// Per-source bearer secrets.
-    #[serde(default)]
-    pub secrets: BTreeMap<String, SecretValue>,
     /// Declared source-installation scopes and their trusted registrations.
     #[serde(default)]
     pub scopes: Vec<IngestScopeConfig>,
@@ -135,7 +132,6 @@ impl Default for IngestConfig {
     fn default() -> Self {
         Self {
             sources: default_ingest_sources(),
-            secrets: BTreeMap::new(),
             scopes: Vec::new(),
             legacy: Vec::new(),
         }
@@ -230,9 +226,31 @@ pub fn default_config_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Reject the retired per-source ingest-secret configuration at config load.
+///
+/// R7 retired per-source ingest secrets: `/ingest` is admitted only by a scoped
+/// token carrying `iris.ingest.write` and an exact source grant. A config that
+/// still declares `[ingest.secrets]` fails startup with the replacement instead
+/// of silently ignoring the stale credential.
+fn reject_retired_ingest_secrets(input: &str) -> anyhow::Result<()> {
+    let root: toml::Value = toml::from_str(input)?;
+    let Some(ingest) = root.get("ingest") else {
+        return Ok(());
+    };
+    if ingest.get("secrets").is_some() {
+        anyhow::bail!(
+            "[ingest.secrets] is retired: per-source ingest secrets are no longer accepted; \
+             mint a scoped token with `iris token mint --scope iris.ingest.write --source <source>` \
+             (plus any read/send scopes the caller needs) and send it as the bearer credential"
+        );
+    }
+    Ok(())
+}
+
 impl IrisConfig {
     /// Parse Iris config from TOML text.
     pub fn from_toml(input: &str) -> anyhow::Result<Self> {
+        reject_retired_ingest_secrets(input)?;
         let config: Self = toml::from_str(input)?;
         config.validate_provider_identifiers()?;
         Ok(config)
@@ -342,19 +360,6 @@ impl IrisConfig {
             }
         }
         Ok(resolved)
-    }
-
-    /// Resolve configured batch-ingest secrets. Missing environment-backed
-    /// values remain absent so transports can report an unavailable service.
-    pub fn resolved_ingest_secrets(&self) -> BTreeMap<String, String> {
-        self.ingest
-            .secrets
-            .iter()
-            .filter_map(|(source, secret)| {
-                secret.resolve().ok().map(|value| (source.clone(), value))
-            })
-            .filter(|(_, secret)| !secret.trim().is_empty())
-            .collect()
     }
 
     /// Resolve the deployment reader-credential policy.
@@ -1017,20 +1022,15 @@ enabled = false
     }
 
     #[test]
-    fn ingest_configuration_defaults_and_resolves_per_source_secrets() {
+    fn ingest_configuration_defaults_and_rejects_retired_per_source_secrets() {
         let config = IrisConfig::from_toml(
             r#"
 [ingest]
 sources = ["alpha", "beta"]
-
-[ingest.secrets]
-alpha = "alpha-secret"
-beta = "beta-secret"
 "#,
         )
         .expect("valid config");
         assert_eq!(config.ingest.sources, ["alpha", "beta"]);
-        assert_eq!(config.resolved_ingest_secrets().len(), 2);
         assert_eq!(IrisConfig::default().ingest.sources, ["herdr"]);
         assert_eq!(
             IrisConfig::default().ingest.scopes,
@@ -1042,6 +1042,20 @@ beta = "beta-secret"
                 .unwrap()
                 .is_empty()
         );
+
+        let retired = IrisConfig::from_toml(
+            r#"
+[ingest]
+sources = ["alpha"]
+
+[ingest.secrets]
+alpha = "alpha-secret"
+"#,
+        )
+        .expect_err("retired per-source secrets must fail config loading");
+        let message = retired.to_string();
+        assert!(message.contains("retired"), "{message}");
+        assert!(message.contains("iris token mint"), "{message}");
     }
 
     #[test]

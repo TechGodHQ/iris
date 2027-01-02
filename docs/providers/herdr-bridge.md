@@ -48,7 +48,8 @@ install -m 0644 contrib/systemd/herdr-iris-bridge.service \
 Create `$HOME/.config/herdr-iris-bridge/env` in a trusted local session. Never commit this file or copy its contents into issue comments/logs. The bridge defaults `HERDR_SOCKET` to `$HOME/.config/herdr/herdr.sock`; omit that variable for the default. If an alternate socket path is necessary, use a literal absolute path: systemd `EnvironmentFile` entries are not shell-expanded, so `$HOME` would be passed literally.
 
 ```sh
-IRIS_INGEST_TOKEN="<the locally provisioned Iris ingest bearer token>"
+# A scoped token minted with `iris token mint --scope iris.ingest.write --source herdr`.
+IRIS_INGEST_TOKEN="<the locally provisioned Iris ingest scoped token>"
 IRIS_INGEST_INSTALLATION_ID="<the installation identifier declared in Iris ingest.scopes>"
 ```
 

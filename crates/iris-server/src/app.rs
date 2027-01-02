@@ -1,7 +1,7 @@
 //! Application builder — wires providers into the Axum router.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     sync::{Arc, RwLock},
 };
 
@@ -75,8 +75,6 @@ pub struct AppState {
     pub ingest: Option<Arc<dyn IngestStore>>,
     /// Sources permitted to submit normalized batches.
     pub ingest_sources: BTreeSet<String>,
-    /// Per-source bearer secrets for normalized batch ingestion.
-    pub ingest_secrets: BTreeMap<String, Arc<str>>,
     /// SSE delivery settings (wire-idle heartbeat interval).
     pub sse: SseSettings,
     /// Private process-local owner of SSE replay retention and future fan-out.
@@ -97,20 +95,22 @@ pub fn create_app(
     attachments: Arc<dyn AttachmentStore>,
     audit: Arc<dyn AuditLog>,
 ) -> Router {
-    create_app_with_ingest(providers, attachments, audit, None, [], BTreeMap::new())
+    create_app_with_ingest(providers, attachments, audit, None, [])
 }
 
 /// Creates the application with the optional configured ingest boundary.
 ///
-/// The route remains generated in every build, but returns unavailable until both
-/// the transactional store and a source-specific secret are configured.
+/// The route remains generated in every build, but returns `503` until the
+/// transactional store is configured and a registered ingest source exists. An
+/// authenticated caller must present a scoped token carrying
+/// `iris.ingest.write` and an exact source grant; the deployment static bearer
+/// never opens `/ingest`.
 pub fn create_app_with_ingest(
     providers: Vec<Arc<dyn MessageProvider>>,
     attachments: Arc<dyn AttachmentStore>,
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
 ) -> Router {
     create_app_with_ingest_and_sse(
         providers,
@@ -118,7 +118,6 @@ pub fn create_app_with_ingest(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         SseSettings::default(),
     )
 }
@@ -133,15 +132,7 @@ pub fn create_app_with_sse(
     audit: Arc<dyn AuditLog>,
     sse: SseSettings,
 ) -> Router {
-    create_app_with_ingest_and_sse(
-        providers,
-        attachments,
-        audit,
-        None,
-        [],
-        BTreeMap::new(),
-        sse,
-    )
+    create_app_with_ingest_and_sse(providers, attachments, audit, None, [], sse)
 }
 
 /// Creates the application with explicit ingest and SSE settings.
@@ -151,7 +142,6 @@ pub fn create_app_with_ingest_and_sse(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
 ) -> Router {
     create_app_with_ingest_sse_and_api_token(
@@ -160,7 +150,6 @@ pub fn create_app_with_ingest_and_sse(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         None,
     )
@@ -174,7 +163,6 @@ pub fn create_app_with_ingest_sse_and_api_token(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
     api_token: Option<String>,
 ) -> Router {
@@ -184,7 +172,6 @@ pub fn create_app_with_ingest_sse_and_api_token(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         api_token,
         IngestPublicationSettings::default(),
@@ -205,7 +192,6 @@ pub fn create_app_with_ingest_sse_api_token_and_publication(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
     api_token: Option<String>,
     publication: IngestPublicationSettings,
@@ -216,7 +202,6 @@ pub fn create_app_with_ingest_sse_api_token_and_publication(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         api_token,
         publication,
@@ -237,7 +222,6 @@ pub fn create_app_with_ingest_sse_api_token_and_cors(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
     api_token: Option<String>,
     cors_allowed_origins: Vec<HeaderValue>,
@@ -248,7 +232,6 @@ pub fn create_app_with_ingest_sse_api_token_and_cors(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         api_token,
         IngestPublicationSettings::default(),
@@ -269,7 +252,6 @@ pub fn create_app_with_ingest_sse_api_token_publication_and_cors(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
     api_token: Option<String>,
     publication: IngestPublicationSettings,
@@ -281,7 +263,6 @@ pub fn create_app_with_ingest_sse_api_token_publication_and_cors(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         api_token,
         publication,
@@ -302,7 +283,6 @@ pub fn create_app_with_forward_poll(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
     api_token: Option<String>,
     publication: IngestPublicationSettings,
@@ -315,7 +295,6 @@ pub fn create_app_with_forward_poll(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         api_token,
         publication,
@@ -337,7 +316,6 @@ pub fn create_app_with_auth_settings(
     audit: Arc<dyn AuditLog>,
     ingest: Option<Arc<dyn IngestStore>>,
     ingest_sources: impl IntoIterator<Item = String>,
-    ingest_secrets: BTreeMap<String, String>,
     sse: SseSettings,
     api_token: Option<String>,
     publication: IngestPublicationSettings,
@@ -346,12 +324,6 @@ pub fn create_app_with_auth_settings(
     auth: AuthSettings,
 ) -> Router {
     let ingest_sources = ingest_sources.into_iter().collect();
-    // A blank configuration value must never turn into a valid empty bearer token.
-    let ingest_secrets = ingest_secrets
-        .into_iter()
-        .filter(|(_, secret)| !secret.trim().is_empty())
-        .map(|(source, secret)| (source, Arc::from(secret)))
-        .collect();
     let state = AppState {
         providers,
         thread_owners: Arc::new(RwLock::new(HashMap::new())),
@@ -361,7 +333,6 @@ pub fn create_app_with_auth_settings(
         audit,
         ingest,
         ingest_sources,
-        ingest_secrets,
         sse,
         replay_broker: ReplayBroker::new(),
         api_token: api_token

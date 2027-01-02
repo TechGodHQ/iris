@@ -35,10 +35,10 @@ use axum::{
 };
 use iris_core::{
     AuthenticatedContext, AuthorityAdmissionError, AuthorityGeneration, ClockSkew, CredentialEpoch,
-    PrincipalContext, ReaderGrants, ReaderOperation, Scope, ScopedTokenAuthority,
+    PrincipalContext, ReaderGrants, ReaderOperation, Scope, ScopedTokenAuthority, SourceId,
     TokenAuthorityError, TokenRejection, parse_bearer_header,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -289,7 +289,11 @@ pub async fn authorization_gate(
     let poll_operation = poll_operation_for_path(&path);
 
     if !state.auth_mode.accepts_scoped() {
-        // static_bearer: byte-identical to the previous split behavior.
+        // static_bearer: byte-identical to the previous split behavior, except
+        // that `/ingest` is a scoped-only surface in every mode.
+        if operation == Some(Operation::IngestBatch) {
+            return ingest_requires_scoped_token();
+        }
         if let Some(reader_operation) = poll_operation {
             return run_forward_poll_compatibility(&state, reader_operation, request, next).await;
         }
@@ -306,9 +310,19 @@ pub async fn authorization_gate(
     }
 
     // Scoped-capable modes. The static fast path is intentionally skipped for
-    // the two poll routes: they dispatch through the reader-principal seam, and
-    // the deployment-wide token is not a reader credential.
+    // the two poll routes (they dispatch through the reader-principal seam) and
+    // for `/ingest`, which requires a scoped key with a source grant in every
+    // mode. A presented deployment-wide token is answered explicitly instead of
+    // falling through as an unknown token.
+    if operation == Some(Operation::IngestBatch)
+        && state.auth_mode.accepts_static()
+        && let Some(expected) = state.api_token.as_deref()
+        && static_credential(request.headers(), expected)
+    {
+        return ingest_requires_scoped_token();
+    }
     if poll_operation.is_none()
+        && operation != Some(Operation::IngestBatch)
         && state.auth_mode.accepts_static()
         && let Some(expected) = state.api_token.as_deref()
         && static_credential(request.headers(), expected)
@@ -346,6 +360,9 @@ pub async fn authorization_gate(
             }
             let auth = RequestAuth::Scoped(context);
             request.extensions_mut().insert(auth.clone());
+            if operation == Operation::IngestBatch {
+                return admit_ingest_source(&state, auth, request, next).await;
+            }
             run_with_auth(auth, request, next).await
         }
         ScopedAttempt::NotScoped
@@ -484,6 +501,92 @@ fn attachment_content_id(path: &str) -> Option<&str> {
         return None;
     }
     Some(id)
+}
+
+/// Upper bound on one buffered `/ingest` body, matching the durable store's
+/// input envelope. The credential is authenticated before this bound is applied.
+const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// The one declared `/ingest` request envelope.
+#[derive(Deserialize)]
+struct IngestEnvelope {
+    batch: IngestSource,
+}
+
+/// The source a batch names, read only to compose the grants check.
+#[derive(Deserialize)]
+struct IngestSource {
+    source: String,
+}
+
+/// Compose the source-registration and source-grant checks for `/ingest`.
+///
+/// The composed order is: the credential was already authenticated and scope
+/// checked by [`authorization_gate`]; this function reads the bounded body,
+/// parses the named source, requires that source to be registered and inside
+/// the token's exact source grants, and only then dispatches to the generated
+/// handler. A denial produces zero store writes and reveals nothing about
+/// another source's registration.
+async fn admit_ingest_source(
+    state: &AppState,
+    auth: RequestAuth,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_INGEST_BODY_BYTES).await else {
+        return ingest_bad_request("ingest request body exceeds the configured limit");
+    };
+    let source = match serde_json::from_slice::<IngestEnvelope>(&bytes) {
+        Ok(envelope) => envelope.batch.source,
+        Err(_) => {
+            return ingest_bad_request(
+                "ingest request body must be a JSON object carrying a batch object with a string source",
+            );
+        }
+    };
+    let registered = state.ingest_sources.contains(&source);
+    let granted = SourceId::new(&source).is_ok_and(|source_id| {
+        auth.scoped()
+            .is_some_and(|context| context.authorize_source(&source_id).is_ok())
+    });
+    if !registered || !granted {
+        return resource_not_granted();
+    }
+    run_with_auth(auth, Request::from_parts(parts, Body::from(bytes)), next).await
+}
+
+/// The uniform 400 for a body that cannot reach the durable store.
+fn ingest_bad_request(error: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": error })),
+    )
+        .into_response()
+}
+
+/// 401 for `/ingest` outside scoped-token admission.
+///
+/// The surface never accepts the deployment-wide static token: a source-granted
+/// scoped key is the only credential class that opens it, so the answer names
+/// the replacement instead of pretending the static token was merely invalid.
+fn ingest_requires_scoped_token() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(AuthErrorBody {
+            error: "ingest_requires_scoped_token",
+            error_description: "POST /ingest requires a scoped token carrying iris.ingest.write and an exact source grant; the deployment static bearer does not open ingest".to_owned(),
+        }),
+    )
+        .into_response();
+    if let Ok(value) =
+        header::HeaderValue::from_str("Bearer realm=\"iris\", error=\"invalid_token\"")
+    {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    response
 }
 
 /// Resolve one scoped credential against durable authority.

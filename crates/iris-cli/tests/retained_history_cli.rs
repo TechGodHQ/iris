@@ -141,7 +141,7 @@ fn retained_v2_pages_survive_independent_cli_processes_and_restart() {
     let temp = tempfile::tempdir().expect("temporary test directory");
     std::fs::write(
         temp.path().join("iris.toml"),
-        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"alpha-secret\"\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli-retained\"\nregistration_id = \"reg-cli-retained\"\n",
+        "[ingest]\nsources = [\"alpha\"]\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli-retained\"\nregistration_id = \"reg-cli-retained\"\n",
     )
     .expect("write ingest config");
 
@@ -221,7 +221,7 @@ fn retained_v2_cli_reports_unacquired_history_honestly() {
     let temp = tempfile::tempdir().expect("temporary test directory");
     std::fs::write(
         temp.path().join("iris.toml"),
-        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"alpha-secret\"\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli-retained\"\nregistration_id = \"reg-cli-retained\"\n",
+        "[ingest]\nsources = [\"alpha\"]\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli-retained\"\nregistration_id = \"reg-cli-retained\"\n",
     )
     .expect("write ingest config");
 

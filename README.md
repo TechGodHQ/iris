@@ -466,9 +466,6 @@ pair with an opaque registration ID:
 [ingest]
 sources = ["herdr"]
 
-[ingest.secrets]
-herdr = { env = "IRIS_INGEST_HERDR_SECRET" }
-
 [[ingest.scopes]]
 source = "herdr"
 installation_id = "codefold-hermes"
@@ -478,6 +475,13 @@ registration_id = "reg-codefold-hermes"
 source = "herdr"
 installation_id = "codefold-hermes"
 ```
+
+`POST /ingest` is admitted only by a scoped token minted with
+`iris token mint` that carries `iris.ingest.write` and an exact source grant for
+the batch's source. Per-source ingest secrets are retired: a config that still
+declares `[ingest.secrets]` fails at startup and names the replacement. The
+deployment-wide `IRIS_API_TOKEN` keeps protecting the other routes and never
+opens `/ingest`.
 
 A missing or undeclared scope, a registration ID reused by a different scope,
 and an ambiguous legacy mapping are startup/ingest errors; Iris never infers an

@@ -5,7 +5,6 @@
 //! constructed server over the same root must publish that commit to its
 //! generated SSE stream through the durable scanner.
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,8 +28,6 @@ use tokio::process::Command;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 use uuid::Uuid;
-
-const SECRET: &str = "synthetic-cli-secret";
 
 fn scope() -> IngestScope {
     IngestScope::new("alpha", "install-cli").unwrap()
@@ -227,7 +224,7 @@ async fn compiled_cli_ingest_batch_is_published_from_a_separate_process() {
     let config_path = temp.path().join("iris.toml");
     std::fs::write(
         &config_path,
-        "[ingest]\nsources = [\"alpha\"]\n\n[ingest.secrets]\nalpha = \"synthetic-cli-secret\"\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli\"\nregistration_id = \"reg-cli\"\n",
+        "[ingest]\nsources = [\"alpha\"]\n\n[[ingest.scopes]]\nsource = \"alpha\"\ninstallation_id = \"install-cli\"\nregistration_id = \"reg-cli\"\n",
     )
     .unwrap();
 
@@ -239,7 +236,6 @@ async fn compiled_cli_ingest_batch_is_published_from_a_separate_process() {
         Arc::new(NullAudit),
         Some(ingest),
         ["alpha".to_owned()],
-        BTreeMap::from([("alpha".to_owned(), SECRET.to_owned())]),
         SseSettings {
             heartbeat_interval: Duration::from_secs(30),
         },
