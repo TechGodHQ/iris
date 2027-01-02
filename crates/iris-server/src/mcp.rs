@@ -139,6 +139,7 @@ pub fn mcp_http_router(state: AppState) -> anyhow::Result<Router> {
         tools,
         hydra_mcp_http::OriginPolicy::RejectPresented,
     );
+    let auth_state = state.clone();
     let runtime = hydra_mcp_http::router(config, move |name, args| {
         let state = state.clone();
         let locations = locations.clone();
@@ -147,6 +148,10 @@ pub fn mcp_http_router(state: AppState) -> anyhow::Result<Router> {
     .map_err(|error| anyhow::anyhow!("MCP HTTP configuration error: {error}"))?;
     // The outer authorization gate has already authenticated this request.
     // This inner layer enforces the same per-operation scope as the equivalent
-    // HTTP row for every JSON-RPC `tools/call`.
-    Ok(runtime.layer(axum::middleware::from_fn(crate::auth::authorize_mcp_tool)))
+    // HTTP row for every JSON-RPC `tools/call`, and composes the ingest
+    // source-registration/grant checks before an `ingest_batch` call dispatches.
+    Ok(runtime.layer(axum::middleware::from_fn_with_state(
+        auth_state,
+        crate::auth::authorize_mcp_tool,
+    )))
 }

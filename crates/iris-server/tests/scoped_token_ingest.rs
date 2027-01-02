@@ -6,6 +6,12 @@
 //! mismatched sources are denied before the store, without revealing another
 //! source's registration).
 //!
+//! The same rows are proved over the MCP Streamable HTTP mount (`/mcp`
+//! `tools/call ingest_batch`), because that mount is an alternate ingest
+//! surface: the positive case uses one key on both surfaces, and the denial
+//! cases prove the identical `resource_not_granted`/`ingest_requires_scoped_token`
+//! answers with zero store writes.
+//!
 //! Every denial proves the credential is checked before the body is parsed and
 //! that zero store writes or provider calls occurred: the exact same batch is
 //! still applicable to the durable store afterwards, and the provider spy
@@ -602,5 +608,256 @@ async fn authentication_precedes_body_parsing_and_size_limits() {
         "{body}"
     );
     assert_store_untouched(&fixture.store, &batch("event-auth", SOURCE)).await;
+    assert_eq!(fixture.spy.calls(), 0);
+}
+
+/// Call one MCP tool over the Streamable HTTP mount, as an MCP client would.
+async fn mcp_tool_call(
+    app: Router,
+    bearer: Option<&str>,
+    tool: &str,
+    arguments: Value,
+) -> (StatusCode, String) {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            },
+            "name": tool,
+            "arguments": arguments
+        }
+    })
+    .to_string();
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call")
+        .header("Mcp-Name", tool);
+    if let Some(bearer) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    }
+    let response = app
+        .oneshot(builder.body(Body::from(body)).expect("request"))
+        .await
+        .expect("response");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 2 << 21)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The exact same batch must be acknowledged, not applied again, proving one
+/// store write happened through the MCP surface.
+async fn assert_batch_applied_once(store: &LocalFsIngestStore, batch: &IngestBatch) {
+    assert!(
+        matches!(
+            store.apply_batch(batch.clone()).await.expect("store probe"),
+            IngestOutcome::AlreadyApplied { .. }
+        ),
+        "the MCP call must have applied this exact batch once"
+    );
+}
+
+#[tokio::test]
+async fn sta_14_mcp_ingest_uses_the_same_composed_gate() {
+    let authority = TestAuthority::with_records(vec![record(
+        "TA-GRANTED",
+        "secret-granted",
+        &[Scope::IngestWrite],
+        SourceGrantSet::explicit([source(SOURCE)]),
+    )]);
+    let fixture = fixture(
+        AuthModeSetting::ScopedTokens,
+        None,
+        authority,
+        &[SOURCE, OTHER_SOURCE],
+    );
+
+    // The same key writes one batch through POST /ingest...
+    let (status, body) = send(
+        fixture.app.clone(),
+        Some("secret-granted"),
+        Some(json!({ "batch": batch("event-14-http", SOURCE) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // ...and a second batch through the MCP mount, with the same admission
+    // and grant decisions.
+    let (status, body) = mcp_tool_call(
+        fixture.app.clone(),
+        Some("secret-granted"),
+        "ingest_batch",
+        json!({ "batch": batch("event-14-mcp", SOURCE) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let result: Value = serde_json::from_str(&body).expect("MCP result json");
+    assert_eq!(result["result"]["resultType"], "complete", "{body}");
+    assert_eq!(
+        result["result"]["structuredContent"]["outcome"], "applied",
+        "{body}"
+    );
+    assert_batch_applied_once(&fixture.store, &batch("event-14-mcp", SOURCE)).await;
+    assert_eq!(fixture.spy.calls(), 0, "ingest never calls a provider");
+}
+
+#[tokio::test]
+async fn sta_15_mcp_static_bearer_and_missing_scope_never_open_ingest() {
+    let authority = TestAuthority::with_records(vec![record(
+        "TA-READ",
+        "secret-read-only",
+        &[Scope::MessagesRead],
+        SourceGrantSet::all(),
+    )]);
+    let dual = fixture(
+        AuthModeSetting::StaticBearerPlusScoped,
+        Some("deployment-static"),
+        authority,
+        &[SOURCE],
+    );
+
+    // A presented deployment-wide token is authenticated for other MCP tools
+    // but is refused for ingest, before the arguments are read.
+    let (status, body) = mcp_tool_call(
+        dual.app.clone(),
+        Some("deployment-static"),
+        "ingest_batch",
+        json!({ "batch": batch("event-15-mcp-static", SOURCE) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let error: Value = serde_json::from_str(&body).expect("error json");
+    assert_eq!(error["error"], "ingest_requires_scoped_token");
+
+    // The refusal does not depend on the argument shape.
+    let (status, body) = mcp_tool_call(
+        dual.app.clone(),
+        Some("deployment-static"),
+        "ingest_batch",
+        json!({ "not": "a batch" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // A scoped key without iris.ingest.write is refused by the same per-tool
+    // scope check every other MCP tool uses.
+    let (status, body) = mcp_tool_call(
+        dual.app.clone(),
+        Some("secret-read-only"),
+        "ingest_batch",
+        json!({ "batch": batch("event-15-mcp-scope", SOURCE) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let error: Value = serde_json::from_str(&body).expect("error json");
+    assert_eq!(error["error"], "insufficient_scope");
+
+    // static_bearer mode, with and without a configured deployment token,
+    // answers "needs a key" on the MCP ingest surface too.
+    for api_token in [Some("deployment-static"), None] {
+        let static_mode = fixture(
+            AuthModeSetting::StaticBearer,
+            api_token,
+            TestAuthority::with_records(Vec::new()),
+            &[SOURCE],
+        );
+        let (status, body) = mcp_tool_call(
+            static_mode.app.clone(),
+            api_token,
+            "ingest_batch",
+            json!({ "batch": batch("event-15-mcp-bare", SOURCE) }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        let error: Value = serde_json::from_str(&body).expect("error json");
+        assert_eq!(error["error"], "ingest_requires_scoped_token");
+        assert_store_untouched(&static_mode.store, &batch("event-15-mcp-bare", SOURCE)).await;
+        assert_eq!(static_mode.spy.calls(), 0);
+    }
+
+    assert_store_untouched(&dual.store, &batch("event-15-mcp-static", SOURCE)).await;
+    assert_store_untouched(&dual.store, &batch("event-15-mcp-scope", SOURCE)).await;
+    assert_eq!(dual.spy.calls(), 0);
+}
+
+#[tokio::test]
+async fn sta_16_mcp_unregistered_and_mismatched_sources_are_denied_alike() {
+    let authority = TestAuthority::with_records(vec![record(
+        "TA-ALPHA",
+        "secret-alpha",
+        &[Scope::IngestWrite],
+        SourceGrantSet::explicit([source(SOURCE)]),
+    )]);
+    let fixture = fixture(
+        AuthModeSetting::ScopedTokens,
+        None,
+        authority,
+        &[SOURCE, OTHER_SOURCE],
+    );
+
+    // Registered but outside the token's exact grant.
+    let (status, mismatched_body) = mcp_tool_call(
+        fixture.app.clone(),
+        Some("secret-alpha"),
+        "ingest_batch",
+        json!({ "batch": batch("event-16-mcp-a", OTHER_SOURCE) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{mismatched_body}");
+
+    // Not registered at all: the exact same denial, so the MCP caller cannot
+    // learn whether another source is registered.
+    let (status, unregistered_body) = mcp_tool_call(
+        fixture.app.clone(),
+        Some("secret-alpha"),
+        "ingest_batch",
+        json!({ "batch": batch("event-16-mcp-b", "gamma") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{unregistered_body}");
+    assert_eq!(mismatched_body, unregistered_body);
+    let error: Value = serde_json::from_str(&mismatched_body).expect("error json");
+    assert_eq!(error["error"], "resource_not_granted");
+
+    assert_store_untouched(&fixture.store, &batch("event-16-mcp-a", OTHER_SOURCE)).await;
+    assert_store_untouched(&fixture.store, &batch("event-16-mcp-b", "gamma")).await;
+    assert_eq!(fixture.spy.calls(), 0);
+}
+
+#[tokio::test]
+async fn mcp_ingest_applies_the_same_bounded_body() {
+    let authority = TestAuthority::with_records(vec![record(
+        "TA-GRANTED",
+        "secret-granted",
+        &[Scope::IngestWrite],
+        SourceGrantSet::explicit([source(SOURCE)]),
+    )]);
+    let fixture = fixture(AuthModeSetting::ScopedTokens, None, authority, &[SOURCE]);
+
+    let mut arguments = json!({ "batch": batch("event-bound-mcp", SOURCE) });
+    arguments["padding"] = json!("x".repeat(1024 * 1024 + 64));
+    let (status, body) = mcp_tool_call(
+        fixture.app.clone(),
+        Some("secret-granted"),
+        "ingest_batch",
+        arguments,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let error: Value = serde_json::from_str(&body).expect("error json");
+    assert_eq!(
+        error["error"], "ingest request body exceeds the configured limit",
+        "{body}"
+    );
+    assert_store_untouched(&fixture.store, &batch("event-bound-mcp", SOURCE)).await;
     assert_eq!(fixture.spy.calls(), 0);
 }

@@ -380,23 +380,23 @@ pub async fn authorization_gate(
     }
 }
 
-/// Per-tool scope enforcement for the MCP Streamable HTTP mount.
+/// Per-tool enforcement for the MCP Streamable HTTP mount.
 ///
 /// The outer [`authorization_gate`] has already authenticated the request. The
-/// JSON-RPC `tools/call` name is read from the bounded request body (both the
-/// header-validated and legacy forms) and must hold exactly the same scope as
-/// the equivalent HTTP operation. Protocol methods such as `server/discover`
-/// and `tools/list` require authentication but no operation scope.
-pub async fn authorize_mcp_tool(request: Request, next: Next) -> Response {
+/// JSON-RPC `tools/call` entries are read from the bounded request body and
+/// must hold exactly the same scope as the equivalent HTTP operation. The MCP
+/// mount is also an ingest surface: an `ingest_batch` call composes the same
+/// credential class, body bound and source-grant decisions as `POST /ingest`
+/// before dispatch, so it is never an alternate path around them.
+///
+/// Protocol methods such as `server/discover` and `tools/list` require
+/// authentication but no operation scope.
+pub async fn authorize_mcp_tool(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
     if request.method() != Method::POST {
-        return next.run(request).await;
-    }
-    // Compatibility static auth needs no per-tool scope and keeps its exact
-    // previous body path: do not buffer or inspect it.
-    if !matches!(
-        request.extensions().get::<RequestAuth>(),
-        Some(RequestAuth::Scoped(_))
-    ) {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -410,15 +410,52 @@ pub async fn authorize_mcp_tool(request: Request, next: Next) -> Response {
         )
             .into_response();
     };
-    if let Some(RequestAuth::Scoped(context)) = parts.extensions.get::<RequestAuth>() {
-        for name in tools_call_names(&bytes) {
-            let Some(operation) = Operation::from_generated_name(&name) else {
+    let calls = tools_calls(&bytes);
+    let scoped = parts
+        .extensions
+        .get::<RequestAuth>()
+        .and_then(RequestAuth::scoped);
+    let ingest_calls: Vec<&ToolsCall> = calls
+        .iter()
+        .filter(|call| call.name == Operation::IngestBatch.name())
+        .collect();
+    // Compatibility static auth never opens ingest, on this surface either.
+    // The check runs before any argument parsing so a denial cannot depend on
+    // the body's contents.
+    if !ingest_calls.is_empty() && scoped.is_none() {
+        return ingest_requires_scoped_token();
+    }
+    if let Some(context) = scoped {
+        for call in &calls {
+            let Some(operation) = Operation::from_generated_name(&call.name) else {
                 // Undeclared tools are rejected by the MCP runtime; there is no
                 // operation scope to enforce.
                 continue;
             };
             if context.authorize(operation.scope()).is_err() {
                 return scope_denied(operation.scope());
+            }
+        }
+    }
+    if !ingest_calls.is_empty() {
+        // The same bounded-body and source-registration/grant composition as
+        // `POST /ingest`, after authentication and the operation-scope check.
+        if bytes.len() > MAX_INGEST_BODY_BYTES {
+            return ingest_bad_request("ingest request body exceeds the configured limit");
+        }
+        let context = scoped.expect("ingest calls require a scoped credential");
+        for call in ingest_calls {
+            // A call without a readable `batch.source` cannot name a registered
+            // source; leave it to the shared handler's own 400, which performs
+            // no store write.
+            let Some(source) = ingest_call_source(call) else {
+                continue;
+            };
+            let registered = state.ingest_sources.contains(&source);
+            let granted = SourceId::new(&source)
+                .is_ok_and(|source_id| context.authorize_source(&source_id).is_ok());
+            if !registered || !granted {
+                return resource_not_granted();
             }
         }
     }
@@ -825,33 +862,65 @@ fn stale_generation_response() -> Response {
         .into_response()
 }
 
-/// The tool names carried by JSON-RPC `tools/call` entries in this body.
-fn tools_call_names(bytes: &[u8]) -> Vec<String> {
+/// One JSON-RPC `tools/call` entry in an MCP request body.
+struct ToolsCall {
+    /// The generated tool name from `params.name`.
+    name: String,
+    /// The raw `params.arguments` value, when present.
+    arguments: Option<Value>,
+}
+
+/// The JSON-RPC `tools/call` entries carried by this body.
+///
+/// Each entry is read from `params.name`/`params.arguments`, the same fields
+/// the Streamable HTTP runtime dispatches. Array nesting is walked defensively
+/// so a JSON-RPC batch wrapper cannot carry an unchecked call past this layer,
+/// even though the pinned runtime currently accepts one message per body.
+/// The body is data only: nothing here follows a client-provided destination.
+fn tools_calls(bytes: &[u8]) -> Vec<ToolsCall> {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Vec::new();
     };
-    let mut names = Vec::new();
-    collect_tools_call_names(&value, &mut names);
-    names
+    let mut calls = Vec::new();
+    collect_tools_calls(&value, &mut calls);
+    calls
 }
 
-fn collect_tools_call_names(value: &Value, names: &mut Vec<String>) {
+fn collect_tools_calls(value: &Value, calls: &mut Vec<ToolsCall>) {
     if let Some(array) = value.as_array() {
         for entry in array {
-            collect_tools_call_names(entry, names);
+            collect_tools_calls(entry, calls);
         }
         return;
     }
     if value.get("method").and_then(Value::as_str) != Some("tools/call") {
         return;
     }
-    if let Some(name) = value
-        .get("params")
-        .and_then(|params| params.get("name"))
-        .and_then(Value::as_str)
-    {
-        names.push(name.to_owned());
-    }
+    let Some(params) = value.get("params") else {
+        return;
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    calls.push(ToolsCall {
+        name: name.to_owned(),
+        arguments: params.get("arguments").cloned(),
+    });
+}
+
+/// The batch source named by one `ingest_batch` tool call.
+///
+/// The generated location table routes the single `batch` argument to the
+/// request body, so the source the shared handler will read is exactly
+/// `arguments.batch.source`. A call without that string cannot name a batch
+/// and is left to the handler's own 400, which performs no write.
+fn ingest_call_source(call: &ToolsCall) -> Option<String> {
+    call.arguments
+        .as_ref()?
+        .get("batch")?
+        .get("source")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Current Unix time for token lifetime checks.
