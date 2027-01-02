@@ -171,6 +171,9 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_CONFIG` | Path to the TOML config file | `./iris.toml`, then `~/.config/iris/config.toml` |
 | `IRIS_ENABLED_PROVIDERS` | Comma-separated provider IDs for file-free configuration | unset |
 | `IRIS_API_TOKEN` | Bearer token for the HTTP API; when unset, authentication is disabled and `serve` refuses public bind addresses. Also the legacy static key source for remote CLI mode | unset |
+| `IRIS_AUTH_MODE` | HTTP authorization mode: `static_bearer` (deployment-wide bearer), `static_bearer_plus_scoped`, or `scoped_tokens` | `static_bearer` |
+| `IRIS_TOKEN_AUTHORITY_PATH` | Durable scoped-token authority file; required by the scoped modes and by `iris token` | unset |
+| `IRIS_TOKEN_AUTHORITY_GENERATION_FLOOR` | Minimum accepted authority generation; a restored older file is refused | `0` |
 | `IRIS_CLI_MODE` | CLI invocation mode: `local` (in-process, no key) or `remote` (explicit server and key); `--mode` overrides it | `local` |
 | `IRIS_API_KEY` | Scoped key presented by remote CLI mode and `iris watch`; never accepted as an argument | unset |
 | `IRIS_API_KEY_FILE` | File whose contents are the remote-mode key; used when `IRIS_API_KEY` is unset | unset |
@@ -197,6 +200,9 @@ always takes precedence and the legacy fallback is deprecated.
 | `IRIS_INSTAGRAM_ACCESS_TOKEN` | Instagram Graph API long-lived access token | required for Instagram |
 | `IRIS_INSTAGRAM_IG_USER_ID` | Instagram professional account id; when unset the token's account is resolved once via `GET /me` | `me` (auto-resolved) |
 | `IRIS_INSTAGRAM_BASE_URL` | Graph API base URL (version pin or test proxy) | `https://graph.facebook.com/v23.0` |
+
+Scoped service tokens are managed from the host with `iris token mint|list|revoke|set-grants`
+against the durable authority file; see [docs/scoped-tokens.md](docs/scoped-tokens.md).
 
 ```toml
 [providers.mock]

@@ -51,7 +51,10 @@
         "send",
         "fetch_attachment",
         "ingest",
-        "authorization_denied"
+        "authorization_denied",
+        "mint_token",
+        "update_token_grants",
+        "revoke_token"
       ],
       "type": "string"
     },
@@ -715,7 +718,7 @@
       "output_type": "Vec<AuditEntry>",
       "parameters": [
         {
-          "description": "Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, or `authorization_denied`).",
+          "description": "Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, `authorization_denied`, `mint_token`, `update_token_grants`, or `revoke_token`).",
           "location": "query",
           "name": "action",
           "required": false,

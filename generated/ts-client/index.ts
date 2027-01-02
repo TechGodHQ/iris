@@ -28,7 +28,7 @@ export interface Attachment {
 export type AttachmentContentStatus = "complete" | "reference_only" | "mixed" | "not_applicable";
 
 /** Declared response model `AuditAction`. */
-export type AuditAction = "normalize" | "send" | "fetch_attachment" | "ingest" | "authorization_denied";
+export type AuditAction = "normalize" | "send" | "fetch_attachment" | "ingest" | "authorization_denied" | "mint_token" | "update_token_grants" | "revoke_token";
 
 /** Declared response model `AuditCaller`. */
 export interface AuditCaller {

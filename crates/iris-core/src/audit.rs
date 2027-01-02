@@ -21,6 +21,15 @@ pub enum AuditAction {
     Ingest,
     /// An authorization gate refused a request.
     AuthorizationDenied,
+    /// An operator minted one scoped service token.
+    ///
+    /// Recorded content-free: token id, principal, client, scopes, source grants
+    /// and issuer, never the token secret or its digest.
+    MintToken,
+    /// An operator replaced one scoped service token's grants.
+    UpdateTokenGrants,
+    /// An operator revoked one token or every active token of a principal.
+    RevokeToken,
 }
 
 /// How one audited action was authenticated.

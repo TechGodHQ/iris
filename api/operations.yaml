@@ -116,7 +116,7 @@ models:
           type: string
   AuditAction:
     type: string
-    enum: [normalize, send, fetch_attachment, ingest, authorization_denied]
+    enum: [normalize, send, fetch_attachment, ingest, authorization_denied, mint_token, update_token_grants, revoke_token]
   AuditCaller:
     type: object
     required: [auth_mode]
@@ -688,7 +688,7 @@ operations:
         required: false
         location: query
       - name: action
-        description: Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, or `authorization_denied`).
+        description: Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, `authorization_denied`, `mint_token`, `update_token_grants`, or `revoke_token`).
         type: string
         required: false
         location: query

@@ -213,7 +213,7 @@ pub struct AuditQueryArgs {
     /// Include only events emitted by this provider.
     #[arg(long)]
     pub provider: Option<String>,
-    /// Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, or `authorization_denied`).
+    /// Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, `authorization_denied`, `mint_token`, `update_token_grants`, or `revoke_token`).
     #[arg(long)]
     pub action: Option<String>,
     /// Include entries at or after this RFC3339 timestamp.

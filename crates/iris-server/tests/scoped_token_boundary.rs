@@ -239,6 +239,10 @@ impl ScopedTokenAuthority for TestAuthority {
             .cloned())
     }
 
+    fn list_records(&self) -> Result<Vec<StoredTokenRecord>, TokenAuthorityError> {
+        Ok(self.records.lock().expect("authority records").clone())
+    }
+
     fn authority_generation(&self) -> Result<AuthorityGeneration, TokenAuthorityError> {
         Ok(AuthorityGeneration::new(1))
     }
