@@ -22,8 +22,11 @@
 //! admissions are re-read from the authority on every request: there is no
 //! positive cache.
 
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Json,
@@ -34,9 +37,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use iris_core::{
-    AuthenticatedContext, AuthorityAdmissionError, AuthorityGeneration, ClockSkew, CredentialEpoch,
-    PrincipalContext, ReaderGrants, ReaderOperation, Scope, ScopedTokenAuthority,
-    TokenAuthorityError, TokenRejection, parse_bearer_header,
+    AuditAction, AuditCaller, AuditEvent, AuthenticatedContext, AuthorityAdmissionError,
+    AuthorityGeneration, ClockSkew, CredentialEpoch, PrincipalContext, ReaderGrants,
+    ReaderOperation, Scope, ScopedTokenAuthority, TokenAuthorityError, TokenRejection,
+    parse_bearer_header,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -44,6 +48,106 @@ use sha2::{Digest, Sha256};
 
 use crate::app::AppState;
 use crate::trusted_context::{ForwardPollContextRejection, ResolvedPrincipal};
+
+tokio::task_local! {
+    /// The authentication outcome for the current request.
+    ///
+    /// The authorization gate binds this for every authenticated request so
+    /// handlers reached through the generated HTTP/MCP dispatch can apply the
+    /// caller's source grants without re-parsing credentials. A handler with
+    /// no bound value is a local-process invocation (CLI/MCP stdio) and keeps
+    /// the unrestricted historical behavior.
+    pub static REQUEST_AUTH: RequestAuth;
+}
+
+/// The authentication outcome bound to this request, when one is present.
+#[must_use]
+pub fn current_request_auth() -> Option<RequestAuth> {
+    REQUEST_AUTH.try_with(Clone::clone).ok()
+}
+
+/// Run the downstream router with the request's authentication outcome bound.
+async fn run_with_auth(auth: RequestAuth, request: Request, next: Next) -> Response {
+    let caller = caller_for_auth(&auth);
+    iris_audit::with_audit_caller(caller, REQUEST_AUTH.scope(auth, next.run(request))).await
+}
+
+/// The non-secret audit identity of an admitted request.
+fn caller_for_auth(auth: &RequestAuth) -> AuditCaller {
+    match auth {
+        RequestAuth::StaticBearer => AuditCaller::static_bearer(),
+        RequestAuth::Scoped(context) => caller_for_context(context),
+    }
+}
+
+/// The non-secret audit identity of one scoped token context.
+fn caller_for_context(context: &AuthenticatedContext) -> AuditCaller {
+    AuditCaller::scoped(
+        context.token_id().as_str(),
+        context.principal_id().as_str(),
+        context.client_id().as_str(),
+    )
+}
+
+/// Minimum spacing between denial-audit entries for one identity and reason.
+///
+/// A flood of rejected requests must not grow the audit log without bound: at
+/// most one entry per reason, operation and caller identity is written per
+/// window. Denials are still answered exactly as before.
+const DENIAL_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Upper bound on the denial bucketing map, so hostile token ids cannot grow
+/// process memory without bound.
+const DENIAL_AUDIT_MAX_BUCKETS: usize = 1024;
+
+/// Last denial-audit instant per `reason:operation:identity` bucket.
+static DENIAL_AUDIT_BUCKETS: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether this denial should be written now, per the bounded window.
+fn denial_bucket_open(key: &str) -> bool {
+    let now = Instant::now();
+    let Ok(mut buckets) = DENIAL_AUDIT_BUCKETS.lock() else {
+        return true;
+    };
+    buckets.retain(|_, at| now.duration_since(*at) < DENIAL_AUDIT_WINDOW);
+    if buckets.len() >= DENIAL_AUDIT_MAX_BUCKETS {
+        buckets.clear();
+    }
+    if buckets.contains_key(key) {
+        return false;
+    }
+    buckets.insert(key.to_owned(), now);
+    true
+}
+
+/// Record one content-free `authorization_denied` audit entry.
+///
+/// The event names the operation, the stable reason code and the caller when
+/// it is known; it never carries a credential, header or request body. A
+/// failed append cannot change the denial response.
+async fn audit_denial(
+    state: &AppState,
+    operation: Option<Operation>,
+    reason: &str,
+    caller: AuditCaller,
+) {
+    let operation_name = operation.map_or("unknown", Operation::name);
+    let identity = caller.token_id.as_deref().unwrap_or("-");
+    let key = format!("{reason}:{operation_name}:{identity}");
+    if !denial_bucket_open(&key) {
+        return;
+    }
+    let event = AuditEvent {
+        action: AuditAction::AuthorizationDenied,
+        provider: "auth".to_owned(),
+        source_id: None,
+        timestamp: chrono::Utc::now(),
+        metadata: serde_json::json!({"operation": operation_name, "reason": reason}),
+        caller: Some(caller),
+    };
+    let _ = state.audit.record(event).await;
+}
 
 /// The configured authorization mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -273,13 +377,20 @@ pub async fn authorization_gate(
         }
         if state.api_token.is_none() {
             request.extensions_mut().insert(RequestAuth::StaticBearer);
-            return next.run(request).await;
+            return run_with_auth(RequestAuth::StaticBearer, request, next).await;
         }
         let expected = state.api_token.as_deref().expect("checked above");
         if static_credential(request.headers(), expected) {
             request.extensions_mut().insert(RequestAuth::StaticBearer);
-            return next.run(request).await;
+            return run_with_auth(RequestAuth::StaticBearer, request, next).await;
         }
+        audit_denial(
+            &state,
+            operation,
+            "invalid_static_bearer",
+            AuditCaller::unattributed(),
+        )
+        .await;
         return static_unauthorized();
     }
 
@@ -292,7 +403,7 @@ pub async fn authorization_gate(
         && static_credential(request.headers(), expected)
     {
         request.extensions_mut().insert(RequestAuth::StaticBearer);
-        return next.run(request).await;
+        return run_with_auth(RequestAuth::StaticBearer, request, next).await;
     }
 
     let attempt = admit_scoped(&state, request.headers()).await;
@@ -307,12 +418,18 @@ pub async fn authorization_gate(
             }) else {
                 // An unknown path authenticates, then falls through to the
                 // router's own 404/405; there is no operation to scope-check.
-                request
-                    .extensions_mut()
-                    .insert(RequestAuth::Scoped(context));
-                return next.run(request).await;
+                let auth = RequestAuth::Scoped(context);
+                request.extensions_mut().insert(auth.clone());
+                return run_with_auth(auth, request, next).await;
             };
             if context.authorize(operation.scope()).is_err() {
+                audit_denial(
+                    &state,
+                    Some(operation),
+                    TokenRejection::InsufficientScope.code(),
+                    caller_for_context(&context),
+                )
+                .await;
                 return scope_denied(operation.scope());
             }
             if let Some(reader_operation) = poll_operation {
@@ -323,10 +440,9 @@ pub async fn authorization_gate(
                         reader_operation,
                     )));
             }
-            request
-                .extensions_mut()
-                .insert(RequestAuth::Scoped(context));
-            next.run(request).await
+            let auth = RequestAuth::Scoped(context);
+            request.extensions_mut().insert(auth.clone());
+            run_with_auth(auth, request, next).await
         }
         ScopedAttempt::NotScoped
             if poll_operation.is_some() && state.auth_mode.accepts_static() =>
@@ -337,9 +453,48 @@ pub async fn authorization_gate(
             let reader_operation = poll_operation.expect("checked above");
             run_forward_poll_compatibility(&state, reader_operation, request, next).await
         }
-        ScopedAttempt::NotScoped => scoped_unauthorized(TokenRejection::UnknownToken),
-        ScopedAttempt::Denied(rejection) => scoped_unauthorized(rejection),
-        ScopedAttempt::Unavailable(error) => authority_unavailable(&error),
+        other => scoped_denial_response(&state, operation, other).await,
+    }
+}
+
+/// Answer one refused scoped attempt after recording its bounded denial entry.
+async fn scoped_denial_response(
+    state: &AppState,
+    operation: Option<Operation>,
+    attempt: ScopedAttempt,
+) -> Response {
+    match attempt {
+        ScopedAttempt::Admitted(_) => unreachable!("an admitted request is not a denial"),
+        ScopedAttempt::NotScoped => {
+            audit_denial(
+                state,
+                operation,
+                TokenRejection::UnknownToken.code(),
+                AuditCaller::unattributed(),
+            )
+            .await;
+            scoped_unauthorized(TokenRejection::UnknownToken)
+        }
+        ScopedAttempt::Denied(rejection) => {
+            audit_denial(
+                state,
+                operation,
+                rejection.code(),
+                AuditCaller::unattributed(),
+            )
+            .await;
+            scoped_unauthorized(rejection)
+        }
+        ScopedAttempt::Unavailable(error) => {
+            audit_denial(
+                state,
+                operation,
+                "authority_unavailable",
+                AuditCaller::unattributed(),
+            )
+            .await;
+            authority_unavailable(&error)
+        }
     }
 }
 
@@ -350,7 +505,11 @@ pub async fn authorization_gate(
 /// header-validated and legacy forms) and must hold exactly the same scope as
 /// the equivalent HTTP operation. Protocol methods such as `server/discover`
 /// and `tools/list` require authentication but no operation scope.
-pub async fn authorize_mcp_tool(request: Request, next: Next) -> Response {
+pub async fn authorize_mcp_tool(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
     if request.method() != Method::POST {
         return next.run(request).await;
     }
@@ -381,6 +540,13 @@ pub async fn authorize_mcp_tool(request: Request, next: Next) -> Response {
                 continue;
             };
             if context.authorize(operation.scope()).is_err() {
+                audit_denial(
+                    &state,
+                    Some(operation),
+                    TokenRejection::InsufficientScope.code(),
+                    caller_for_context(context),
+                )
+                .await;
                 return scope_denied(operation.scope());
             }
         }
@@ -547,6 +713,13 @@ async fn run_forward_poll_compatibility(
     match settings.trusted_context.resolve_headers(request.headers()) {
         Ok(context) => {
             if context.authorize(operation).is_err() {
+                audit_denial(
+                    state,
+                    Some(poll_compat_operation(operation)),
+                    "reader_grant_denied",
+                    AuditCaller::unattributed(),
+                )
+                .await;
                 request
                     .extensions_mut()
                     .insert(ForwardPollContextRejection::Authorization);
@@ -555,12 +728,30 @@ async fn run_forward_poll_compatibility(
             }
         }
         Err(rejection) => {
+            audit_denial(
+                state,
+                Some(poll_compat_operation(operation)),
+                rejection.code(),
+                AuditCaller::unattributed(),
+            )
+            .await;
             request
                 .extensions_mut()
                 .insert(ForwardPollContextRejection::Credential(rejection));
         }
     }
-    next.run(request).await
+    run_with_auth(RequestAuth::StaticBearer, request, next).await
+}
+
+/// Map a reader operation onto its generated operation for denial attribution.
+const fn poll_compat_operation(operation: ReaderOperation) -> Operation {
+    match operation {
+        ReaderOperation::PollThreads => Operation::PollThreads,
+        ReaderOperation::PollMessages => Operation::PollMessages,
+        ReaderOperation::ListProviders => Operation::ListProviders,
+        ReaderOperation::ListThreads => Operation::ListThreads,
+        ReaderOperation::ListMessages => Operation::ListMessages,
+    }
 }
 
 /// Constant-time comparison for the compatibility static bearer.
@@ -641,6 +832,32 @@ fn scope_denied(scope: Scope) -> Response {
             .insert(header::WWW_AUTHENTICATE, value);
     }
     response
+}
+
+/// Scoped-mode 403 for a resource outside the credential's source grants.
+///
+/// The body carries no resource id, owner or existence detail: a denial looks
+/// the same whether the item exists in another source or nowhere.
+pub(crate) fn resource_not_granted() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(AuthErrorBody {
+            error: "resource_not_granted",
+            error_description: "resource is outside the credential's source grants".to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+/// Structured 404 for an attachment reference that cannot be resolved inside
+/// the caller's grants. Unknown, archived and cross-source references share
+/// this exact shape so none reveals another source's attachment existence.
+pub(crate) fn attachment_not_available() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "attachment_not_available" })),
+    )
+        .into_response()
 }
 
 /// Scoped-mode 503 when the authority cannot answer, and the stale-generation

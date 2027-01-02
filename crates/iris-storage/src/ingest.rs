@@ -505,7 +505,10 @@ impl LocalFsIngestStore {
                 .insert(cursor.installation_id, cursor.value);
         }
         let committed_at = Utc::now();
-        if let Some(audit) = batch.audit {
+        if let Some(mut audit) = batch.audit {
+            // A caller identity supplied by an ingest client is never trusted:
+            // attribution is stamped only server-side from the request gate.
+            audit.caller = None;
             state.audit.push(audit);
         }
         state

@@ -19,10 +19,11 @@ use std::{
 
 use clap::{Args, Subcommand};
 use iris_core::{
-    AuditAction, AuditEvent, AuditLog, AuthorityGeneration, ClientId, DEFAULT_TOKEN_LIFETIME_DAYS,
-    MAX_TOKEN_LIFETIME_DAYS, MintTokenRequest, PrincipalId, SECONDS_PER_DAY, Scope, ScopeSet,
-    ScopedTokenAuthority, SourceGrantSet, SourceId, StoredTokenRecord, SystemClock,
-    TokenAuthorityError, TokenGrants, TokenId, TokenLifetime, TokenSubject, UnixClock,
+    AuditAction, AuditCaller, AuditEvent, AuditLog, AuthorityGeneration, ClientId,
+    DEFAULT_TOKEN_LIFETIME_DAYS, MAX_TOKEN_LIFETIME_DAYS, MintTokenRequest, PrincipalId,
+    SECONDS_PER_DAY, Scope, ScopeSet, ScopedTokenAuthority, SourceGrantSet, SourceId,
+    StoredTokenRecord, SystemClock, TokenAuthorityError, TokenGrants, TokenId, TokenLifetime,
+    TokenSubject, UnixClock,
 };
 use iris_providers::config::{IrisConfig, load_default_config};
 use iris_storage::SqliteTokenAuthority;
@@ -325,6 +326,7 @@ async fn mint(args: MintArgs) -> Result<(), TokenCliError> {
             "authority_generation": record.authority_generation.get(),
             "audit_correlation_id": audit_correlation_id,
         }),
+        caller: Some(AuditCaller::local()),
     };
     record_audit(&args.settings, event).await
 }
@@ -439,6 +441,7 @@ async fn revoke(args: RevokeArgs) -> Result<(), TokenCliError> {
                     "authority_generation": revocation.authority_generation.get(),
                     "revoked_at_unix": now_unix,
                 }),
+                caller: Some(AuditCaller::local()),
             };
             record_audit(&args.settings, event).await?;
             print_revoked(&revoked_ids, args.json)
@@ -484,6 +487,7 @@ async fn set_grants(args: SetGrantsArgs) -> Result<(), TokenCliError> {
             "issuer": issuer.as_str(),
             "authority_generation": record.authority_generation.get(),
         }),
+        caller: Some(AuditCaller::local()),
     };
     record_audit(&args.settings, event).await?;
     println!("{}", record.token_id.as_str());
@@ -734,6 +738,7 @@ fn revoke_audit_event(
             "revoked_at_unix": revoked_at_unix,
             "state": record.state.as_str(),
         }),
+        caller: Some(AuditCaller::local()),
     }
 }
 

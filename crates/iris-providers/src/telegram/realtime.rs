@@ -1043,6 +1043,7 @@ impl TelegramProvider {
             source_id: Some(key.clone()),
             timestamp: chrono::Utc::now(),
             metadata: metadata.to_json(),
+            caller: None,
         };
         audit.record_once(PROVIDER_ID, &key, event).await
     }

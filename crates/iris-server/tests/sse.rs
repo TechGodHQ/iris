@@ -286,7 +286,7 @@ struct NullAudit;
 #[async_trait]
 impl AuditLog for NullAudit {
     async fn record(&self, _event: iris_core::AuditEvent) -> Result<AuditEntry> {
-        unimplemented!("NullAudit is a selection-time placeholder")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
     async fn query(&self, _filter: &AuditFilter) -> Result<Vec<AuditEntry>> {
         Ok(Vec::new())
@@ -300,7 +300,7 @@ impl AuditLog for NullAudit {
         _source_id: &str,
         _event: iris_core::AuditEvent,
     ) -> Result<RecordOutcome> {
-        unimplemented!("NullAudit is a selection-time placeholder")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
 }
 

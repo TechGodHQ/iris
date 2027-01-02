@@ -17,6 +17,10 @@ pub enum AuditAction {
     Send,
     /// A provider fetched attachment bytes from an upstream source.
     FetchAttachment,
+    /// The ingest boundary durably applied a normalized source batch.
+    Ingest,
+    /// An authorization gate refused a request.
+    AuthorizationDenied,
     /// An operator minted one scoped service token.
     ///
     /// Recorded content-free: token id, principal, client, scopes, source grants
@@ -26,6 +30,109 @@ pub enum AuditAction {
     UpdateTokenGrants,
     /// An operator revoked one token or every active token of a principal.
     RevokeToken,
+}
+
+/// How one audited action was authenticated.
+///
+/// The mode is the compatibility class the composed gate declared when it
+/// admitted the request; it is recorded beside the non-secret identity values
+/// so an operator can tell a scoped service token apart from the static
+/// deployment bearer, a local CLI/stdio invocation and background work.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditAuthMode {
+    /// An authenticated HTTP or Streamable-HTTP MCP request under a scoped
+    /// service token.
+    ScopedToken,
+    /// An authenticated HTTP request under the deployment-wide static bearer.
+    StaticBearer,
+    /// A local CLI or stdio MCP invocation with local-process authority.
+    Local,
+    /// Background work that has no request caller.
+    System,
+    /// A denied request whose caller was not established.
+    Unattributed,
+}
+
+/// The non-secret identity behind one audited action.
+///
+/// The token id, principal id and client id are opaque identifiers. This type
+/// never carries the token secret, its digest, the token label or any request
+/// content, so it is safe to persist in the tamper-evident trail.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditCaller {
+    /// The authentication mode that admitted the action.
+    pub auth_mode: AuditAuthMode,
+    /// The token instance identifier, when the caller held a scoped token.
+    #[serde(default)]
+    pub token_id: Option<String>,
+    /// The stable principal subject, when known.
+    #[serde(default)]
+    pub principal_id: Option<String>,
+    /// The registered client identity, when known.
+    #[serde(default)]
+    pub client_id: Option<String>,
+}
+
+impl AuditCaller {
+    /// A local CLI or stdio MCP invocation.
+    #[must_use]
+    pub const fn local() -> Self {
+        Self {
+            auth_mode: AuditAuthMode::Local,
+            token_id: None,
+            principal_id: None,
+            client_id: None,
+        }
+    }
+
+    /// Background work with no request caller.
+    #[must_use]
+    pub const fn system() -> Self {
+        Self {
+            auth_mode: AuditAuthMode::System,
+            token_id: None,
+            principal_id: None,
+            client_id: None,
+        }
+    }
+
+    /// A denied request whose caller was not established.
+    #[must_use]
+    pub const fn unattributed() -> Self {
+        Self {
+            auth_mode: AuditAuthMode::Unattributed,
+            token_id: None,
+            principal_id: None,
+            client_id: None,
+        }
+    }
+
+    /// The deployment-wide static bearer, which carries no token identity.
+    #[must_use]
+    pub const fn static_bearer() -> Self {
+        Self {
+            auth_mode: AuditAuthMode::StaticBearer,
+            token_id: None,
+            principal_id: None,
+            client_id: None,
+        }
+    }
+
+    /// An authenticated scoped-token request; never the secret or digest.
+    #[must_use]
+    pub fn scoped(
+        token_id: impl Into<String>,
+        principal_id: impl Into<String>,
+        client_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            auth_mode: AuditAuthMode::ScopedToken,
+            token_id: Some(token_id.into()),
+            principal_id: Some(principal_id.into()),
+            client_id: Some(client_id.into()),
+        }
+    }
 }
 
 /// The data recorded by a provider operation before it is chained into the log.
@@ -42,6 +149,12 @@ pub struct AuditEvent {
     /// Non-secret, provider-specific operation metadata.
     #[serde(default)]
     pub metadata: serde_json::Value,
+    /// Non-secret caller identity, when one is known.
+    ///
+    /// Entries written before caller attribution have no such field; the
+    /// canonical serialization omits it, so their stored hashes still verify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<AuditCaller>,
 }
 
 /// An immutable audit event linked to its predecessor by SHA-256 hash.
@@ -72,6 +185,10 @@ pub struct AuditFilter {
     pub limit: Option<usize>,
     /// Include only this provider-specific source ID.
     pub source_id: Option<String>,
+    /// Include only entries attributed to this stable principal id.
+    pub principal_id: Option<String>,
+    /// Include only entries attributed to this token instance id.
+    pub token_id: Option<String>,
 }
 
 impl AuditFilter {
@@ -88,6 +205,8 @@ impl AuditFilter {
             since: None,
             until: None,
             limit: None,
+            principal_id: None,
+            token_id: None,
         }
     }
 }

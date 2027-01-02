@@ -68,7 +68,7 @@ impl GeneratedCommand {
             Self::PollMessages(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "since": args.since.clone(), "limit": args.limit.clone()}),
             Self::PollThreads(args) => serde_json::json!({"provider_instance": args.provider_instance.clone(), "since": args.since.clone(), "limit": args.limit.clone()}),
             Self::SendMessage(args) => serde_json::json!({"thread_id": args.thread_id.clone(), "body": args.body.clone(), "subject": args.subject.clone(), "html": args.html.clone(), "provider": args.provider.clone(), "attachments": args.attachments.clone().unwrap_or_default(), "attach_mime": args.attach_mime.clone()}),
-            Self::AuditQuery(args) => serde_json::json!({"provider": args.provider.clone(), "action": args.action.clone(), "since": args.since.clone(), "until": args.until.clone(), "source_id": args.source_id.clone(), "limit": args.limit.clone()}),
+            Self::AuditQuery(args) => serde_json::json!({"provider": args.provider.clone(), "action": args.action.clone(), "since": args.since.clone(), "until": args.until.clone(), "source_id": args.source_id.clone(), "principal_id": args.principal_id.clone(), "token_id": args.token_id.clone(), "limit": args.limit.clone()}),
             Self::IngestBatch(args) => serde_json::json!({"batch": args.batch.clone()}),
             Self::Watch(args) => serde_json::json!({"provider": args.provider.clone(), "thread_id": args.thread_id.clone(), "cursor": args.cursor.clone()}),
             Self::Describe(_) => serde_json::json!({}),
@@ -213,7 +213,7 @@ pub struct AuditQueryArgs {
     /// Include only events emitted by this provider.
     #[arg(long)]
     pub provider: Option<String>,
-    /// Include only this action (`normalize`, `send`, `fetch_attachment`, `mint_token`, `update_token_grants`, or `revoke_token`).
+    /// Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, `authorization_denied`, `mint_token`, `update_token_grants`, or `revoke_token`).
     #[arg(long)]
     pub action: Option<String>,
     /// Include entries at or after this RFC3339 timestamp.
@@ -225,6 +225,12 @@ pub struct AuditQueryArgs {
     /// Include only this provider-specific source ID.
     #[arg(long)]
     pub source_id: Option<String>,
+    /// Include only entries attributed to this stable principal id.
+    #[arg(long)]
+    pub principal_id: Option<String>,
+    /// Include only entries attributed to this token instance id.
+    #[arg(long)]
+    pub token_id: Option<String>,
     /// Maximum number of entries to return.
     #[arg(long)]
     pub limit: Option<u32>,

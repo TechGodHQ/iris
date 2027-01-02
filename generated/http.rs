@@ -93,7 +93,7 @@ pub const GENERATED_INPUT_NAMES: &[GeneratedInputNames] = &[
     GeneratedInputNames { name: "poll_messages", path: &["thread_id"], query: &["since", "limit"], body: &[] },
     GeneratedInputNames { name: "poll_threads", path: &[], query: &["provider_instance", "since", "limit"], body: &[] },
     GeneratedInputNames { name: "send_message", path: &["thread_id"], query: &[], body: &["body", "subject", "html", "provider", "attachments"] },
-    GeneratedInputNames { name: "audit_query", path: &[], query: &["provider", "action", "since", "until", "source_id", "limit"], body: &[] },
+    GeneratedInputNames { name: "audit_query", path: &[], query: &["provider", "action", "since", "until", "source_id", "principal_id", "token_id", "limit"], body: &[] },
     GeneratedInputNames { name: "ingest_batch", path: &[], query: &[], body: &["batch"] },
     GeneratedInputNames { name: "subscribe_events", path: &[], query: &["provider", "thread_id", "cursor"], body: &[] },
 ];

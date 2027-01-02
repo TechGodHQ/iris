@@ -366,8 +366,10 @@ async fn sta_17_unauthorized_mint() {
         "an unknown admin tool must not succeed: {status} {body}"
     );
 
-    // Nothing was written: the generation, the records and the audit trail are
-    // exactly as they were.
+    // Nothing was written to the authority: the generation and the records are
+    // exactly as they were. The single audit write is the composed gate's
+    // content-free `authorization_denied` record for the unauthenticated probe
+    // (IRIS-142), not an admin effect.
     assert_eq!(
         fixture
             .authority
@@ -377,7 +379,7 @@ async fn sta_17_unauthorized_mint() {
         "a refused mint must not advance the authority generation"
     );
     assert_eq!(record_count(&fixture), baseline_records);
-    assert_eq!(fixture.audit.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.audit.writes.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.spy.list_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -527,8 +529,10 @@ async fn sta_19_revoke_effective() {
     assert_eq!(status, StatusCode::OK, "body: {body}");
 
     // Denials and admits perform no admin effect: the authority records are the
-    // only durable state, and the audit count here belongs to no probe.
-    assert_eq!(fixture.audit.writes.load(Ordering::SeqCst), 0);
+    // only durable state, and the single audit write is the composed gate's
+    // content-free `authorization_denied` record for the revoked-token probe
+    // (IRIS-142), not an admin write.
+    assert_eq!(fixture.audit.writes.load(Ordering::SeqCst), 1);
     let records = fixture.authority.list_records().expect("listing");
     assert_eq!(records.len(), 2, "the revoke changed state, not membership");
     assert_eq!(

@@ -207,6 +207,7 @@ mod tests {
                 source_id: Some(occurrence_id.into()),
                 timestamp,
                 metadata: json!({"operation": "send_message"}),
+                caller: None,
             }),
         }
     }
@@ -270,6 +271,7 @@ mod tests {
                 limit: 50,
                 cursor: None,
                 access_scope: DEFAULT_RETAINED_ACCESS_SCOPE.into(),
+                allowed_provider_instances: None,
             })
             .await
             .unwrap();

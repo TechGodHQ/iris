@@ -57,7 +57,11 @@ async fn main() -> anyhow::Result<()> {
 
     match command {
         Commands::Generated(command) => {
-            commands::execute_generated(command, launch_channel.as_deref()).await
+            iris_audit::with_local_caller_if_unset(commands::execute_generated(
+                command,
+                launch_channel.as_deref(),
+            ))
+            .await
         }
         Commands::Serve(args) => commands::serve(args).await,
         Commands::Token(args) => match token::execute(args).await {

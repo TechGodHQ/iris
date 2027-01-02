@@ -578,6 +578,7 @@ fn build_batch(
             "missing_workspace_snapshot_event_count": missing_workspace_snapshot_event_count,
             "bridge_event_ids": event_ids,
         }),
+        caller: None,
     };
     let batch = IngestBatch {
         source: "herdr".to_owned(),
