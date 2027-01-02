@@ -8,65 +8,36 @@
 //! (provider-filtered) stream terminates in error, or when the unfiltered
 //! aggregate's last branch terminates in error.
 
+use std::process::ExitCode;
+
+use reqwest::header;
 use tokio::io::AsyncWriteExt;
 use tokio_stream::StreamExt;
 
 use crate::generated::WatchArgs;
-
-/// Default Iris server base URL.
-pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:9876";
-
-/// Environment variable overriding the server base URL.
-pub const SERVER_URL_ENV: &str = "IRIS_SERVER_URL";
-
-/// Environment variable carrying the server bearer token for authenticated
-/// requests.
-pub const API_TOKEN_ENV: &str = "IRIS_API_TOKEN";
-
-/// Resolve the server API token from an environment value.
-///
-/// Empty or whitespace-only values count as unset, matching `iris serve`.
-#[must_use]
-pub fn api_token_from_env(env: Option<&str>) -> Option<String> {
-    env.filter(|token| !token.trim().is_empty())
-        .map(str::to_owned)
-}
+use crate::invocation::remote_http_error_message;
 
 /// Exit code reported when the watch stream terminates in error.
 pub const WATCH_EXIT_ERROR: u8 = 1;
 
-/// Run `iris watch` against `IRIS_SERVER_URL`.
+/// Run `iris watch` in the declared remote mode.
 ///
-/// Diagnostics stream to stderr as they arrive. When the exit policy
-/// fires, the returned error makes the process exit non-zero.
+/// `iris watch` is a remote HTTP SSE operation: local mode never fabricates an
+/// in-process stream. The server address and key are mandatory and are passed
+/// in already resolved by the caller, which read them from the environment or
+/// a key file, never from `argv`.
+///
+/// Diagnostics stream to stderr as they arrive. When the exit policy fires,
+/// the returned error makes the process exit non-zero.
 ///
 /// # Errors
-/// Returns an error when the request cannot be established, the
-/// connection fails mid-stream, or the stream terminates in error (the
-/// exit policy).
-pub async fn watch(args: WatchArgs) -> anyhow::Result<()> {
-    let url = server_url_from_env(std::env::var(SERVER_URL_ENV).ok().as_deref());
-    let api_token = api_token_from_env(std::env::var(API_TOKEN_ENV).ok().as_deref());
+/// Returns an error when the request cannot be established, the connection
+/// fails mid-stream, or the stream terminates in error (the exit policy).
+pub async fn watch_target(args: WatchArgs, url: &str, api_key: &str) -> anyhow::Result<ExitCode> {
     let client = reqwest::Client::builder().build()?;
     let stdout = tokio::io::stdout();
     let stderr = tokio::io::stderr();
-    let code = watch_with_io(&args, &url, api_token.as_deref(), &client, stdout, stderr).await?;
-    if code == std::process::ExitCode::SUCCESS {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("watch stream terminated in error"))
-    }
-}
-
-/// Resolve the server base URL from `IRIS_SERVER_URL` or the default.
-///
-/// Empty or whitespace-only values fall back to the default.
-#[must_use]
-pub fn server_url_from_env(env: Option<&str>) -> String {
-    match env {
-        Some(value) if !value.trim().is_empty() => value.trim().to_string(),
-        _ => DEFAULT_SERVER_URL.to_string(),
-    }
+    watch_with_io(&args, url, Some(api_key), &client, stdout, stderr).await
 }
 
 /// One parsed SSE frame.
@@ -273,18 +244,28 @@ where
     let response = request.send().await?;
     let status = response.status();
     if !status.is_success() {
+        let challenge = response
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let body = response.text().await.unwrap_or_default();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            write_line(
-                &mut err,
-                &format!(
-                    "watch: HTTP 401 Unauthorized: {body} (set IRIS_API_TOKEN to the server's API token)"
-                ),
-            )
-            .await?;
-        } else {
-            write_line(&mut err, &format!("watch: HTTP {status}: {body}")).await?;
-        }
+        // A single request, one diagnostic: no retry on 401/403. The message
+        // names the required scope when the server supplied one and never
+        // contains the presented key.
+        write_line(
+            &mut err,
+            &format!(
+                "watch: {}",
+                remote_http_error_message(
+                    status.as_u16(),
+                    status.canonical_reason(),
+                    challenge.as_deref(),
+                    &body,
+                )
+            ),
+        )
+        .await?;
         return Ok(std::process::ExitCode::from(WATCH_EXIT_ERROR));
     }
 
@@ -612,33 +593,6 @@ mod tests {
             }]
         );
         assert_eq!(parser.finish(), Vec::<SseFrame>::new());
-    }
-
-    /// The server URL comes from the environment with a sane default.
-    #[test]
-    fn server_url_defaults_and_env_override() {
-        assert_eq!(server_url_from_env(None), DEFAULT_SERVER_URL);
-        assert_eq!(
-            server_url_from_env(Some("  ")),
-            DEFAULT_SERVER_URL,
-            "blank env falls back to the default"
-        );
-        assert_eq!(
-            server_url_from_env(Some(" http://iris.internal:9091 ")),
-            "http://iris.internal:9091"
-        );
-    }
-
-    /// The API token env value matches `iris serve`: blank counts as unset.
-    #[test]
-    fn api_token_from_env_treats_blank_as_unset() {
-        assert_eq!(api_token_from_env(None), None);
-        assert_eq!(api_token_from_env(Some("")), None);
-        assert_eq!(api_token_from_env(Some("   ")), None);
-        assert_eq!(
-            api_token_from_env(Some("server-token")),
-            Some("server-token".to_string())
-        );
     }
 
     /// Watch against a live in-process server: happy path (messages →

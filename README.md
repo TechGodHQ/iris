@@ -58,7 +58,10 @@ cargo run -p iris-mcp
 
 It reads the same configuration and storage variables as the CLI
 (`IRIS_CONFIG`, `IRIS_ENABLED_PROVIDERS`, `IRIS_ATTACHMENT_DIR`,
-`IRIS_AUDIT_DIR`, `IRIS_INGEST_DIR`).
+`IRIS_AUDIT_DIR`, `IRIS_INGEST_DIR`). The stdio host is local-process mode
+only: `IRIS_MCP_MODE=local` (the default) runs Iris in-process, while a
+`remote-http` request reports `unavailable` and exits non-zero instead of
+falling back. See [docs/cli-mcp-modes.md](docs/cli-mcp-modes.md).
 
 `iris serve` also serves the same generated tools over MCP Streamable HTTP at
 `POST /mcp` on the REST listener. The mount sits behind the same
@@ -167,11 +170,15 @@ always takes precedence and the legacy fallback is deprecated.
 |----------|---------|---------|
 | `IRIS_CONFIG` | Path to the TOML config file | `./iris.toml`, then `~/.config/iris/config.toml` |
 | `IRIS_ENABLED_PROVIDERS` | Comma-separated provider IDs for file-free configuration | unset |
-| `IRIS_API_TOKEN` | Bearer token for the HTTP API; when unset, authentication is disabled and `serve` refuses public bind addresses | unset |
+| `IRIS_API_TOKEN` | Bearer token for the HTTP API; when unset, authentication is disabled and `serve` refuses public bind addresses. Also the legacy static key source for remote CLI mode | unset |
+| `IRIS_CLI_MODE` | CLI invocation mode: `local` (in-process, no key) or `remote` (explicit server and key); `--mode` overrides it | `local` |
+| `IRIS_API_KEY` | Scoped key presented by remote CLI mode and `iris watch`; never accepted as an argument | unset |
+| `IRIS_API_KEY_FILE` | File whose contents are the remote-mode key; used when `IRIS_API_KEY` is unset | unset |
+| `IRIS_MCP_MODE` | Stdio MCP host mode: `local`; `remote-http` reports unavailable instead of falling back | `local` |
 | `IRIS_ATTACHMENT_DIR` | Attachment storage root | platform data directory + `iris/attachments` |
 | `IRIS_AUDIT_DIR` | Tamper-evident audit log directory | platform data directory + `iris/audit` |
 | `IRIS_INGEST_DIR` | Ingest spool directory used by `iris ingest-batch` and `iris-mcp` when ingest sources are configured | platform data directory + `iris/ingest` |
-| `IRIS_SERVER_URL` | Server base URL used by `iris watch` | `http://127.0.0.1:9876` |
+| `IRIS_SERVER_URL` | Server base URL used by remote CLI mode and `iris watch`; required (no default) in remote mode | unset |
 | `IRIS_MOCK_MODE` | Mock provider mode label; the built-in mock returns canned data regardless, and the example below sets `development` | unset |
 | `IRIS_TELEGRAM_BOT_TOKEN` | Telegram Bot API token | unset |
 | `IRIS_EMAIL_IMAP_HOST` | IMAP host | unset |
@@ -402,20 +409,28 @@ complete source history.
 
 ### Streaming with `iris watch`
 
-The generated `iris watch` command consumes the existing SSE operation. Its
-`--provider` and `--thread-id` filters are exact matches, `--cursor` resumes
-from an opaque server-issued replay cursor, and `--include-cursor` selects a
+`iris watch` is a **remote** operation: it consumes the existing SSE operation
+from an explicitly configured server with a key. Set `IRIS_SERVER_URL` and a
+key (`IRIS_API_KEY`, `IRIS_API_KEY_FILE`, or the legacy static
+`IRIS_API_TOKEN`) and pass `--mode remote`; local mode rejects `watch` instead
+of quietly calling a server. The server requires `iris.events.read` for the
+stream (and source grants for any `--provider` filter). Its `--provider` and
+`--thread-id` filters are exact matches, `--cursor` resumes from an opaque
+server-issued replay cursor, and `--include-cursor` selects a
 checkpoint-friendly output envelope:
 
 ```bash
+export IRIS_SERVER_URL=http://127.0.0.1:9876
+export IRIS_API_KEY_FILE="$HOME/.config/iris/events-key"
+
 # Backwards-compatible message-only JSONL (the default)
-iris watch --provider telegram
+iris --mode remote watch --provider telegram
 
 # Save the cursor-bearing JSONL envelopes for caller-owned checkpoint storage
-iris watch --provider telegram --include-cursor
+iris --mode remote watch --provider telegram --include-cursor
 
 # Resume after the last cursor your consumer durably saved
-iris watch --provider telegram --cursor '<saved-cursor>' --include-cursor
+iris --mode remote watch --provider telegram --cursor '<saved-cursor>' --include-cursor
 ```
 
 Without `--include-cursor`, each stdout line is the unchanged normalized

@@ -43,8 +43,32 @@ fn forward_poll_service(
     )))
 }
 
+/// Mode selector for this stdio host. Local is the only implemented mode.
+const MODE_ENV: &str = "IRIS_MCP_MODE";
+
+/// Refuse an unimplemented remote MCP transport instead of fabricating or
+/// silently falling back to local execution.
+fn validate_mode() -> anyhow::Result<()> {
+    let mode = match std::env::var(MODE_ENV) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(error) => anyhow::bail!("{MODE_ENV} is not valid unicode: {error}"),
+    };
+    match mode.trim() {
+        "" | "local" => Ok(()),
+        "remote-http" | "remote_http" | "remote" => anyhow::bail!(
+            "unavailable: remote MCP HTTP mode is not implemented in this stdio host; \
+             run `iris serve` and use POST /mcp, or set {MODE_ENV}=local"
+        ),
+        other => anyhow::bail!(
+            "{MODE_ENV} must be 'local' (got {other:?}); remote MCP HTTP mode is unavailable"
+        ),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    validate_mode()?;
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
