@@ -49,7 +49,10 @@
       "enum": [
         "normalize",
         "send",
-        "fetch_attachment"
+        "fetch_attachment",
+        "mint_token",
+        "update_token_grants",
+        "revoke_token"
       ],
       "type": "string"
     },
@@ -673,7 +676,7 @@
       "output_type": "Vec<AuditEntry>",
       "parameters": [
         {
-          "description": "Include only this action (`normalize`, `send`, or `fetch_attachment`).",
+          "description": "Include only this action (`normalize`, `send`, `fetch_attachment`, `mint_token`, `update_token_grants`, or `revoke_token`).",
           "location": "query",
           "name": "action",
           "required": false,

@@ -12,6 +12,8 @@ use clap::{Parser, Subcommand};
 
 mod watch;
 
+mod token;
+
 #[derive(Parser)]
 #[command(name = "iris")]
 #[command(version, about = "LLM-first, source-agnostic messaging system")]
@@ -39,6 +41,8 @@ enum Commands {
     Generated(generated::GeneratedCommand),
     /// Serve the HTTP API.
     Serve(commands::ServeArgs),
+    /// Mint, list, revoke and re-grant scoped service tokens (operator-local).
+    Token(token::TokenArgs),
 }
 
 #[tokio::main]
@@ -56,6 +60,13 @@ async fn main() -> anyhow::Result<()> {
             commands::execute_generated(command, launch_channel.as_deref()).await
         }
         Commands::Serve(args) => commands::serve(args).await,
+        Commands::Token(args) => match token::execute(args).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("iris token: {error}");
+                std::process::exit(error.exit_code());
+            }
+        },
     }
 }
 

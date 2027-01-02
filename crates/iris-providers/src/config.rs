@@ -317,6 +317,34 @@ impl IrisConfig {
         Ok(())
     }
 
+    /// Every enabled configured provider-instance id, without resolving any
+    /// credential.
+    ///
+    /// This applies exactly the enablement rule [`Self::resolved_enabled_providers`]
+    /// applies — a default declaration exists only when it has no named instances
+    /// or carries its own credentials — and returns exactly the identifiers that
+    /// resolution would produce, but never reads an environment variable. It
+    /// exists so an operator command that only validates a name (for example
+    /// minting a scoped token for one configured mailbox) cannot fail on an
+    /// unrelated provider's missing credential value.
+    pub fn enabled_provider_instance_ids(&self) -> anyhow::Result<Vec<String>> {
+        self.validate_provider_identifiers()?;
+        let mut ids = Vec::new();
+        for (provider_type, provider) in &self.providers {
+            if provider.enabled
+                && (provider.instances.is_empty() || !provider.credentials.is_empty())
+            {
+                ids.push(provider_type.clone());
+            }
+            for (instance, instance_config) in &provider.instances {
+                if instance_config.enabled {
+                    ids.push(format!("{provider_type}.{instance}"));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
     /// Resolve enabled provider entries and their env-backed secrets.
     pub fn resolved_enabled_providers(&self) -> anyhow::Result<Vec<ResolvedProviderConfig>> {
         self.validate_provider_identifiers()?;
@@ -1558,5 +1586,94 @@ enabled = true
                 );
             }
         }
+    }
+
+    #[test]
+    fn enabled_provider_instance_ids_lists_configured_instances_without_resolving_secrets() {
+        let _guard = env_lock().lock().expect("environment lock");
+        let mut config = IrisConfig::default();
+
+        // A default declaration with its own credentials is an instance; its
+        // named instance's credential is environment-backed and definitely unset,
+        // so naming it must not require resolving that value.
+        let email = ProviderConfig {
+            credentials: BTreeMap::from([(
+                "imap_host".to_owned(),
+                SecretValue::Inline("imap.example".to_owned()),
+            )]),
+            instances: BTreeMap::from([(
+                "ops-codefold".to_owned(),
+                ProviderConfig {
+                    credentials: BTreeMap::from([(
+                        "imap_host".to_owned(),
+                        SecretValue::FromEnv {
+                            env: "IRIS_TEST_UNSET_IMAP_HOST_FOR_LISTING".to_owned(),
+                        },
+                    )]),
+                    ..ProviderConfig::default()
+                },
+            )]),
+            ..ProviderConfig::default()
+        };
+        config.providers.insert("email".to_owned(), email);
+
+        // A structural parent with only named children is not an instance.
+        let telegram = ProviderConfig {
+            instances: BTreeMap::from([(
+                "alerts".to_owned(),
+                ProviderConfig {
+                    credentials: BTreeMap::from([(
+                        "bot_token".to_owned(),
+                        SecretValue::Inline("synthetic-bot-value".to_owned()),
+                    )]),
+                    ..ProviderConfig::default()
+                },
+            )]),
+            ..ProviderConfig::default()
+        };
+        config.providers.insert("telegram".to_owned(), telegram);
+
+        // A disabled declaration and a disabled instance are both excluded.
+        config.providers.insert(
+            "sms".to_owned(),
+            ProviderConfig {
+                enabled: false,
+                ..ProviderConfig::default()
+            },
+        );
+        let mock = ProviderConfig {
+            instances: BTreeMap::from([(
+                "retired".to_owned(),
+                ProviderConfig {
+                    enabled: false,
+                    credentials: BTreeMap::from([(
+                        "imap_host".to_owned(),
+                        SecretValue::Inline("imap.example".to_owned()),
+                    )]),
+                    ..ProviderConfig::default()
+                },
+            )]),
+            ..ProviderConfig::default()
+        };
+        config.providers.insert("mock".to_owned(), mock);
+
+        assert_eq!(
+            config
+                .enabled_provider_instance_ids()
+                .expect("identifiers resolve"),
+            vec![
+                "email".to_owned(),
+                "email.ops-codefold".to_owned(),
+                "telegram.alerts".to_owned(),
+            ],
+            "only enabled declarations/instances are named, and nothing is resolved"
+        );
+
+        // The contrast is deliberate: full resolution needs that env value and
+        // fails without it, which is exactly why the listing helper exists.
+        assert!(
+            config.resolved_enabled_providers().is_err(),
+            "resolving credentials would fail while the unset value stays unset"
+        );
     }
 }

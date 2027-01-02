@@ -17,6 +17,15 @@ pub enum AuditAction {
     Send,
     /// A provider fetched attachment bytes from an upstream source.
     FetchAttachment,
+    /// An operator minted one scoped service token.
+    ///
+    /// Recorded content-free: token id, principal, client, scopes, source grants
+    /// and issuer, never the token secret or its digest.
+    MintToken,
+    /// An operator replaced one scoped service token's grants.
+    UpdateTokenGrants,
+    /// An operator revoked one token or every active token of a principal.
+    RevokeToken,
 }
 
 /// The data recorded by a provider operation before it is chained into the log.

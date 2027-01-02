@@ -334,6 +334,14 @@ pub trait ScopedTokenAuthority: fmt::Debug + Send + Sync {
     /// Read the complete record for one token id, if any.
     fn find(&self, token_id: &TokenId) -> Result<Option<StoredTokenRecord>, TokenAuthorityError>;
 
+    /// Read every record the authority holds, oldest first.
+    ///
+    /// Ordering is `(issued_at_unix, token_id)` so an operator listing is stable
+    /// across processes reading the same authority. A store that cannot answer
+    /// fails as [`TokenAuthorityError`] — never as an empty list, because an
+    /// empty listing must mean "no records", not "the authority was unreadable".
+    fn list_records(&self) -> Result<Vec<StoredTokenRecord>, TokenAuthorityError>;
+
     /// The current durable authority generation.
     fn authority_generation(&self) -> Result<AuthorityGeneration, TokenAuthorityError>;
 

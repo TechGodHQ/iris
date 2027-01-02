@@ -427,6 +427,24 @@ impl ScopedTokenAuthority for SqliteTokenAuthority {
         find_in(&guard, token_id)
     }
 
+    fn list_records(&self) -> Result<Vec<StoredTokenRecord>, TokenAuthorityError> {
+        let guard = self.lock()?;
+        let sql =
+            format!("SELECT {SELECT_COLUMNS} FROM token_records ORDER BY issued_at_unix, token_id");
+        let mut statement = guard.prepare(&sql).map_err(|error| unreadable(&error))?;
+        let rows = statement
+            .query_map([], RawRecord::from_row)
+            .map_err(|error| unreadable(&error))?;
+        let mut records = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|error| unreadable(&error))?;
+            records.push(raw.into_record()?);
+        }
+        drop(statement);
+        drop(guard);
+        Ok(records)
+    }
+
     fn authority_generation(&self) -> Result<AuthorityGeneration, TokenAuthorityError> {
         let guard = self.lock()?;
         read_generation(&guard)
@@ -1359,5 +1377,63 @@ fn authority_file_is_owner_only() {
     assert_eq!(
         mode, 0o600,
         "the authority file must be owner-only after open"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn list_records_returns_every_record_in_issue_order_and_never_a_secret() {
+    use fixture::{mint_request, store_path};
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = store_path(&directory);
+    let authority = SqliteTokenAuthority::open(&path, AuthorityGeneration::new(0)).expect("open");
+    assert!(
+        authority.list_records().expect("empty listing").is_empty(),
+        "a fresh authority lists no records"
+    );
+
+    // Mint out of timestamp order so the listing has to sort, not just follow
+    // insertion order.
+    let newer = authority
+        .mint(mint_request(
+            "TB-2",
+            "synthetic-list-secret-two",
+            1_700_003_600,
+        ))
+        .expect("mint newer");
+    let older = authority
+        .mint(mint_request(
+            "TB-1",
+            "synthetic-list-secret-one",
+            1_700_000_000,
+        ))
+        .expect("mint older");
+    authority
+        .revoke_token(&newer.token_id, 1_700_010_000)
+        .expect("revoke the newer record");
+
+    let listed = authority.list_records().expect("listing");
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|record| record.token_id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["TB-1", "TB-2"], "oldest issue instant first");
+    assert_eq!(listed[0], older, "a listed record is the stored record");
+    assert!(
+        listed[1].is_revoked(),
+        "the listing carries lifecycle state, so a revoke is visible to a reader"
+    );
+
+    // The listing must be content-free: no secret material, and the durable file
+    // keeps the digest the listing is built from rather than the secret.
+    let rendered = format!("{listed:?}");
+    assert!(!rendered.contains("synthetic-list-secret"));
+    let raw = fs::read(&path).expect("read the authority file");
+    let raw = String::from_utf8_lossy(&raw);
+    assert!(!raw.contains("synthetic-list-secret"));
+    assert!(
+        raw.contains(&older.digest.to_hex()),
+        "the store persists the digest, which is the only form the secret takes"
     );
 }
