@@ -302,7 +302,7 @@ struct FixtureAudit {
 #[async_trait]
 impl AuditLog for FixtureAudit {
     async fn record(&self, _event: AuditEvent) -> IrisResult<AuditEntry> {
-        unimplemented!("ownership tests use fixed audit entries")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
 
     async fn query(&self, filter: &AuditFilter) -> IrisResult<Vec<AuditEntry>> {
@@ -342,7 +342,7 @@ impl AuditLog for FixtureAudit {
         _source_id: &str,
         _event: AuditEvent,
     ) -> IrisResult<RecordOutcome> {
-        unimplemented!("ownership tests use fixed audit entries")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
 }
 
@@ -356,6 +356,7 @@ fn audit_entry(provider: &str, uuid: u128) -> AuditEntry {
             source_id: None,
             timestamp,
             metadata: json!({}),
+            caller: None,
         },
         prev_hash: None,
         self_hash: "fixture".to_string(),

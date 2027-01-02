@@ -340,6 +340,7 @@ async fn capture_all(
             source_id: Some(occurrence_id.to_owned()),
             timestamp: message.timestamp,
             metadata: json!({ "operation": "send_message" }),
+            caller: None,
         };
         let accepted = AcceptedOutboundResult {
             message: message.clone(),

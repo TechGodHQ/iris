@@ -111,14 +111,19 @@ impl MessageProvider for SpyProvider {
     }
 }
 
-/// Audit backend that denied paths never reach.
+/// Audit backend that absorbs denial entries without touching disk.
 #[derive(Debug)]
 struct NullAudit;
 
 #[async_trait]
 impl AuditLog for NullAudit {
-    async fn record(&self, _event: iris_core::AuditEvent) -> IrisResult<AuditEntry> {
-        unimplemented!("authorization-denial tests must never record audit events")
+    async fn record(&self, event: iris_core::AuditEvent) -> IrisResult<AuditEntry> {
+        Ok(AuditEntry {
+            id: uuid::Uuid::new_v4(),
+            event,
+            prev_hash: None,
+            self_hash: String::new(),
+        })
     }
 
     async fn query(&self, _filter: &AuditFilter) -> IrisResult<Vec<AuditEntry>> {
@@ -131,11 +136,13 @@ impl AuditLog for NullAudit {
 
     async fn record_once(
         &self,
-        _provider: &str,
-        _source_id: &str,
-        _event: iris_core::AuditEvent,
+        provider: &str,
+        source_id: &str,
+        mut event: iris_core::AuditEvent,
     ) -> IrisResult<RecordOutcome> {
-        unimplemented!("authorization-denial tests must never record audit events")
+        provider.clone_into(&mut event.provider);
+        event.source_id = Some(source_id.to_owned());
+        Ok(RecordOutcome::Inserted)
     }
 }
 

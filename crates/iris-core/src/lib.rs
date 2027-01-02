@@ -25,7 +25,10 @@ pub mod storage;
 pub mod trusted_context;
 pub mod wire;
 
-pub use audit::{AuditAction, AuditEntry, AuditEvent, AuditFilter, AuditLog, RecordOutcome};
+pub use audit::{
+    AuditAction, AuditAuthMode, AuditCaller, AuditEntry, AuditEvent, AuditFilter, AuditLog,
+    RecordOutcome,
+};
 pub use credential_policy::{CredentialEntry, CredentialPolicy};
 pub use error::{IrisError, Result};
 pub use forward_cursor::{

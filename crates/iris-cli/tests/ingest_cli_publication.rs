@@ -81,7 +81,7 @@ struct NullAudit;
 #[async_trait]
 impl AuditLog for NullAudit {
     async fn record(&self, _event: AuditEvent) -> Result<AuditEntry> {
-        unimplemented!("no audit event in synthetic CLI publication acceptance")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
     async fn query(&self, _filter: &AuditFilter) -> Result<Vec<AuditEntry>> {
         Ok(Vec::new())
@@ -95,7 +95,7 @@ impl AuditLog for NullAudit {
         _source_id: &str,
         _event: AuditEvent,
     ) -> Result<RecordOutcome> {
-        unimplemented!("no audit event in synthetic CLI publication acceptance")
+        Err(iris_core::IrisError::Storage("no audit sink".to_owned()))
     }
 }
 

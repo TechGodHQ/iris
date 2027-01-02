@@ -609,6 +609,8 @@ async fn query_audit_entries(
             until,
             limit: args.limit.map(|limit| limit as usize),
             source_id: args.source_id,
+            principal_id: args.principal_id,
+            token_id: args.token_id,
         })
         .await
         .map_err(Into::into)
@@ -870,6 +872,7 @@ mod tests {
                 source_id: Some("incoming-1".into()),
                 timestamp: Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap(),
                 metadata: serde_json::json!({}),
+                caller: None,
             })
             .await
             .unwrap();
@@ -880,6 +883,7 @@ mod tests {
                 source_id: Some("outgoing-1".into()),
                 timestamp: Utc.with_ymd_and_hms(2026, 8, 14, 12, 1, 0).unwrap(),
                 metadata: serde_json::json!({}),
+                caller: None,
             })
             .await
             .unwrap();
@@ -892,6 +896,8 @@ mod tests {
                 since: None,
                 until: None,
                 source_id: None,
+                principal_id: None,
+                token_id: None,
                 limit: Some(1),
             },
         )
@@ -1058,5 +1064,77 @@ mod tests {
         let error =
             cli_attachments(Some(&[empty.to_string_lossy().into_owned()]), None).unwrap_err();
         assert!(error.to_string().contains("empty"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn audit_query_filters_by_principal_and_token_from_the_cli_runtime() {
+        use iris_core::AuditCaller;
+
+        let temp = tempfile::tempdir().unwrap();
+        let audit: std::sync::Arc<dyn AuditLog> =
+            std::sync::Arc::new(iris_audit::LocalFsAuditLog::new(temp.path()));
+        let recorded = |action, source: &'static str| AuditEvent {
+            action,
+            provider: "mock".into(),
+            source_id: Some(source.into()),
+            timestamp: Utc.with_ymd_and_hms(2026, 8, 14, 12, 0, 0).unwrap(),
+            metadata: serde_json::json!({}),
+            caller: None,
+        };
+        let first = iris_audit::with_audit_caller(
+            AuditCaller::scoped("TA-A", "P-A", "C-A"),
+            audit.record(recorded(AuditAction::Send, "send-a")),
+        )
+        .await
+        .unwrap();
+        let second = iris_audit::with_audit_caller(
+            AuditCaller::scoped("TA-B", "P-B", "C-B"),
+            audit.record(recorded(AuditAction::Send, "send-b")),
+        )
+        .await
+        .unwrap();
+
+        let by_principal = query_audit_entries(
+            &audit,
+            generated::AuditQueryArgs {
+                provider: None,
+                action: None,
+                since: None,
+                until: None,
+                source_id: None,
+                principal_id: Some("P-A".into()),
+                token_id: None,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_principal, vec![first]);
+        let by_token = query_audit_entries(
+            &audit,
+            generated::AuditQueryArgs {
+                provider: None,
+                action: None,
+                since: None,
+                until: None,
+                source_id: None,
+                principal_id: None,
+                token_id: Some("TA-B".into()),
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_token, vec![second]);
+        assert_eq!(
+            by_token[0]
+                .event
+                .caller
+                .as_ref()
+                .unwrap()
+                .principal_id
+                .as_deref(),
+            Some("P-B")
+        );
     }
 }
