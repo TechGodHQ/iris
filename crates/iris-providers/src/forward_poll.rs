@@ -298,6 +298,41 @@ impl ForwardPollService {
         })
     }
 
+    /// Resolve the authoritative owner instance for one thread without provider
+    /// I/O.
+    ///
+    /// Applies the same configured-instance and incarnation validation the poll
+    /// path uses, so a caller can authorize the exact instance before any
+    /// provider page read.
+    pub fn resolve_thread_owner(&self, thread_id: &str) -> Result<String, ForwardPollError> {
+        let thread_uuid =
+            Uuid::parse_str(thread_id).map_err(|_| ForwardPollError::InvalidCursor)?;
+        let owners = self.owners.as_ref().ok_or_else(|| {
+            ForwardPollError::Owner(OwnerIndexError::Incomplete(
+                "owner index is not configured".to_owned(),
+            ))
+        })?;
+        let resolution: OwnerResolution = owners
+            .validate_owner(&thread_uuid, None)
+            .map_err(ForwardPollError::Owner)?;
+        let configured_incarnation =
+            *self
+                .incarnations
+                .get(&resolution.instance_id)
+                .ok_or_else(|| {
+                    ForwardPollError::Owner(OwnerIndexError::Incomplete(format!(
+                        "resolved owner instance '{}' is not a configured instance",
+                        resolution.instance_id
+                    )))
+                })?;
+        if configured_incarnation != resolution.instance_incarnation {
+            return Err(ForwardPollError::Owner(OwnerIndexError::InstanceRetired(
+                resolution.instance_id,
+            )));
+        }
+        Ok(resolution.instance_id)
+    }
+
     fn provider_by_instance(&self, provider_instance: &str) -> Option<Arc<dyn MessageProvider>> {
         self.providers
             .iter()

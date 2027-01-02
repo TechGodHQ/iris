@@ -57,6 +57,16 @@ pub struct AppState {
     /// Best-effort cache mapping Iris thread IDs seen through the HTTP API to
     /// their observed owner or a bounded negative result.
     pub thread_owners: Arc<RwLock<HashMap<String, ThreadOwnerEntry>>>,
+    /// Provider instances observed listing each thread ID.
+    ///
+    /// Unlike the single-owner cache this retains every observation, so a
+    /// source-granted request can resolve the thread inside its own grant and
+    /// distinguish "owned by an ungranted mailbox" from "unknown". It is
+    /// ownership evidence, never an authorization cache: absent evidence fails
+    /// closed for an explicit grant.
+    pub thread_sources: Arc<RwLock<HashMap<String, BTreeSet<String>>>>,
+    /// Provider instances observed serving each stored attachment ID.
+    pub attachment_sources: Arc<RwLock<HashMap<uuid::Uuid, BTreeSet<String>>>>,
     /// Attachment storage backend.
     pub attachments: Arc<dyn AttachmentStore>,
     /// Tamper-evident provider audit backend.
@@ -345,6 +355,8 @@ pub fn create_app_with_auth_settings(
     let state = AppState {
         providers,
         thread_owners: Arc::new(RwLock::new(HashMap::new())),
+        thread_sources: Arc::new(RwLock::new(HashMap::new())),
+        attachment_sources: Arc::new(RwLock::new(HashMap::new())),
         attachments,
         audit,
         ingest,

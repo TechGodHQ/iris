@@ -7,6 +7,7 @@
 pub mod app;
 pub mod auth;
 pub mod mcp;
+pub mod ownership;
 pub mod publication;
 pub mod routes;
 pub mod sse;

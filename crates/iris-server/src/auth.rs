@@ -45,6 +45,28 @@ use sha2::{Digest, Sha256};
 use crate::app::AppState;
 use crate::trusted_context::{ForwardPollContextRejection, ResolvedPrincipal};
 
+tokio::task_local! {
+    /// The authentication outcome for the current request.
+    ///
+    /// The authorization gate binds this for every authenticated request so
+    /// handlers reached through the generated HTTP/MCP dispatch can apply the
+    /// caller's source grants without re-parsing credentials. A handler with
+    /// no bound value is a local-process invocation (CLI/MCP stdio) and keeps
+    /// the unrestricted historical behavior.
+    pub static REQUEST_AUTH: RequestAuth;
+}
+
+/// The authentication outcome bound to this request, when one is present.
+#[must_use]
+pub fn current_request_auth() -> Option<RequestAuth> {
+    REQUEST_AUTH.try_with(Clone::clone).ok()
+}
+
+/// Run the downstream router with the request's authentication outcome bound.
+async fn run_with_auth(auth: RequestAuth, request: Request, next: Next) -> Response {
+    REQUEST_AUTH.scope(auth, next.run(request)).await
+}
+
 /// The configured authorization mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthModeSetting {
@@ -273,12 +295,12 @@ pub async fn authorization_gate(
         }
         if state.api_token.is_none() {
             request.extensions_mut().insert(RequestAuth::StaticBearer);
-            return next.run(request).await;
+            return run_with_auth(RequestAuth::StaticBearer, request, next).await;
         }
         let expected = state.api_token.as_deref().expect("checked above");
         if static_credential(request.headers(), expected) {
             request.extensions_mut().insert(RequestAuth::StaticBearer);
-            return next.run(request).await;
+            return run_with_auth(RequestAuth::StaticBearer, request, next).await;
         }
         return static_unauthorized();
     }
@@ -292,7 +314,7 @@ pub async fn authorization_gate(
         && static_credential(request.headers(), expected)
     {
         request.extensions_mut().insert(RequestAuth::StaticBearer);
-        return next.run(request).await;
+        return run_with_auth(RequestAuth::StaticBearer, request, next).await;
     }
 
     let attempt = admit_scoped(&state, request.headers()).await;
@@ -307,10 +329,9 @@ pub async fn authorization_gate(
             }) else {
                 // An unknown path authenticates, then falls through to the
                 // router's own 404/405; there is no operation to scope-check.
-                request
-                    .extensions_mut()
-                    .insert(RequestAuth::Scoped(context));
-                return next.run(request).await;
+                let auth = RequestAuth::Scoped(context);
+                request.extensions_mut().insert(auth.clone());
+                return run_with_auth(auth, request, next).await;
             };
             if context.authorize(operation.scope()).is_err() {
                 return scope_denied(operation.scope());
@@ -323,10 +344,9 @@ pub async fn authorization_gate(
                         reader_operation,
                     )));
             }
-            request
-                .extensions_mut()
-                .insert(RequestAuth::Scoped(context));
-            next.run(request).await
+            let auth = RequestAuth::Scoped(context);
+            request.extensions_mut().insert(auth.clone());
+            run_with_auth(auth, request, next).await
         }
         ScopedAttempt::NotScoped
             if poll_operation.is_some() && state.auth_mode.accepts_static() =>
@@ -560,7 +580,7 @@ async fn run_forward_poll_compatibility(
                 .insert(ForwardPollContextRejection::Credential(rejection));
         }
     }
-    next.run(request).await
+    run_with_auth(RequestAuth::StaticBearer, request, next).await
 }
 
 /// Constant-time comparison for the compatibility static bearer.
@@ -641,6 +661,32 @@ fn scope_denied(scope: Scope) -> Response {
             .insert(header::WWW_AUTHENTICATE, value);
     }
     response
+}
+
+/// Scoped-mode 403 for a resource outside the credential's source grants.
+///
+/// The body carries no resource id, owner or existence detail: a denial looks
+/// the same whether the item exists in another source or nowhere.
+pub(crate) fn resource_not_granted() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(AuthErrorBody {
+            error: "resource_not_granted",
+            error_description: "resource is outside the credential's source grants".to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+/// Structured 404 for an attachment reference that cannot be resolved inside
+/// the caller's grants. Unknown, archived and cross-source references share
+/// this exact shape so none reveals another source's attachment existence.
+pub(crate) fn attachment_not_available() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": "attachment_not_available" })),
+    )
+        .into_response()
 }
 
 /// Scoped-mode 503 when the authority cannot answer, and the stale-generation

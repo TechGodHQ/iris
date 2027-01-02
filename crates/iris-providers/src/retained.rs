@@ -5,6 +5,7 @@
 //! is HTTP, CLI or MCP. The service has no message provider and therefore no
 //! path to upstream I/O.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iris_core::{
@@ -33,10 +34,27 @@ impl RetainedQueryService {
         limit: Option<u32>,
         cursor: Option<String>,
     ) -> Result<RetainedPage<Message>> {
+        self.list_messages_scoped(thread_id, limit, cursor, None)
+            .await
+    }
+
+    /// Read one messages page restricted to the caller's permitted instances.
+    pub async fn list_messages_scoped(
+        &self,
+        thread_id: &str,
+        limit: Option<u32>,
+        cursor: Option<String>,
+        allowed_provider_instances: Option<&BTreeSet<String>>,
+    ) -> Result<RetainedPage<Message>> {
         let thread_id = Uuid::parse_str(thread_id).map_err(|error| {
             RetainedError::QueryInvalid(format!("thread_id is not a UUID: {error}"))
         })?;
-        let query = query(RetainedOperation::Messages { thread_id }, limit, cursor)?;
+        let query = query(
+            RetainedOperation::Messages { thread_id },
+            limit,
+            cursor,
+            allowed_provider_instances,
+        )?;
         match self.reader.retained_page(query).await? {
             RetainedQueryResult::Messages(page) => Ok(page),
             _ => Err(RetainedError::StoreUnavailable(
@@ -52,7 +70,22 @@ impl RetainedQueryService {
         limit: Option<u32>,
         cursor: Option<String>,
     ) -> Result<RetainedPage<Thread>> {
-        let query = query(RetainedOperation::Threads, limit, cursor)?;
+        self.list_threads_scoped(limit, cursor, None).await
+    }
+
+    /// Read one threads page restricted to the caller's permitted instances.
+    pub async fn list_threads_scoped(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<String>,
+        allowed_provider_instances: Option<&BTreeSet<String>>,
+    ) -> Result<RetainedPage<Thread>> {
+        let query = query(
+            RetainedOperation::Threads,
+            limit,
+            cursor,
+            allowed_provider_instances,
+        )?;
         match self.reader.retained_page(query).await? {
             RetainedQueryResult::Threads(page) => Ok(page),
             _ => Err(RetainedError::StoreUnavailable(
@@ -68,7 +101,22 @@ impl RetainedQueryService {
         limit: Option<u32>,
         cursor: Option<String>,
     ) -> Result<RetainedPage<Contact>> {
-        let query = query(RetainedOperation::Contacts, limit, cursor)?;
+        self.list_contacts_scoped(limit, cursor, None).await
+    }
+
+    /// Read one contacts page restricted to the caller's permitted instances.
+    pub async fn list_contacts_scoped(
+        &self,
+        limit: Option<u32>,
+        cursor: Option<String>,
+        allowed_provider_instances: Option<&BTreeSet<String>>,
+    ) -> Result<RetainedPage<Contact>> {
+        let query = query(
+            RetainedOperation::Contacts,
+            limit,
+            cursor,
+            allowed_provider_instances,
+        )?;
         match self.reader.retained_page(query).await? {
             RetainedQueryResult::Contacts(page) => Ok(page),
             _ => Err(RetainedError::StoreUnavailable(
@@ -83,6 +131,7 @@ fn query(
     operation: RetainedOperation,
     limit: Option<u32>,
     cursor: Option<String>,
+    allowed_provider_instances: Option<&BTreeSet<String>>,
 ) -> Result<RetainedQuery> {
     let limit = RetainedQuery::normalize_limit(limit)?;
     if cursor.as_deref().is_some_and(str::is_empty) {
@@ -93,6 +142,7 @@ fn query(
         limit,
         cursor,
         access_scope: DEFAULT_RETAINED_ACCESS_SCOPE.to_owned(),
+        allowed_provider_instances: allowed_provider_instances.cloned(),
     })
 }
 

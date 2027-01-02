@@ -1,7 +1,7 @@
 //! HTTP boundary for the composed scoped-token authorization gate (IRIS-138).
 //!
-//! Matrix rows covered: STA-01 through STA-04, STA-06 through STA-08, STA-10,
-//! STA-15, STA-21, STA-26, STA-27 and STA-29 of
+//! Matrix rows covered: STA-01 through STA-04, STA-06 through STA-10, STA-15,
+//! STA-21, STA-26, STA-27 and STA-29 of
 //! `openspec/changes/add-scoped-token-authentication/design.md`, plus the same
 //! read/send checks over the MCP Streamable HTTP mount.
 //!
@@ -29,8 +29,8 @@ use iris_core::{
     AuthorityGeneration, ClientId, ClockSkew, Contact, IrisError, Message, MessageProvider,
     MintTokenRequest, OutboundMessage, PrincipalId, PrincipalRevocation, ProviderCapability,
     ProviderMetadata, RecordOutcome, Result as IrisResult, Scope, ScopeSet, ScopedTokenAuthority,
-    SourceGrantSet, StoredTokenRecord, Thread, ThreadFilter, TokenAuthorityError, TokenDigest,
-    TokenGrants, TokenId, TokenState,
+    SourceGrantSet, SourceId, StoredTokenRecord, Thread, ThreadFilter, TokenAuthorityError,
+    TokenDigest, TokenGrants, TokenId, TokenState,
 };
 use iris_server::{
     AuthModeSetting, AuthSettings, IngestPublicationSettings, ScopedAuthSettings, SseSettings,
@@ -1077,4 +1077,153 @@ async fn attachment_content_requires_the_attachments_scope() {
         "text/plain"
     );
     assert_eq!(fixture.attachments.reads(), 1, "one admitted read");
+}
+
+/// STA-09 also needs a scoped source-grant read: with an explicit grant, only
+/// the granted instance is queried and only its records are returned.
+#[derive(Debug)]
+struct GrantProvider {
+    instance: &'static str,
+    thread: Thread,
+    list_calls: AtomicUsize,
+}
+
+impl GrantProvider {
+    fn list_calls(&self) -> usize {
+        self.list_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MessageProvider for GrantProvider {
+    fn metadata(&self) -> &ProviderMetadata {
+        &METADATA
+    }
+
+    fn id(&self) -> &str {
+        self.instance
+    }
+
+    async fn list_threads(
+        &self,
+        _limit: Option<u32>,
+        _filter: &ThreadFilter,
+    ) -> IrisResult<Vec<Thread>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![self.thread.clone()])
+    }
+
+    async fn list_messages(
+        &self,
+        _thread_id: &str,
+        _before: Option<chrono::DateTime<chrono::Utc>>,
+        _limit: Option<u32>,
+    ) -> IrisResult<Vec<Message>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+
+    async fn list_contacts(&self, _limit: Option<u32>) -> IrisResult<Vec<Contact>> {
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+    }
+
+    async fn send_message(
+        &self,
+        _thread_id: &str,
+        _message: &OutboundMessage,
+    ) -> IrisResult<Message> {
+        Err(IrisError::UnsupportedCapability {
+            provider: self.instance.to_owned(),
+            capability: "send_message".to_owned(),
+        })
+    }
+}
+
+fn grant_record(
+    token_id: &str,
+    secret: &str,
+    scopes: &[Scope],
+    instances: &[&str],
+) -> StoredTokenRecord {
+    let mut record = record(token_id, secret, scopes, false, 3_600);
+    record.source_grants = SourceGrantSet::explicit(
+        instances
+            .iter()
+            .map(|instance| SourceId::new(*instance).expect("instance id")),
+    );
+    record
+}
+
+fn grant_thread(instance: &str, id: u128) -> Thread {
+    Thread {
+        id: uuid::Uuid::from_u128(id),
+        source: "email".to_owned(),
+        provider_instance: Some(instance.to_owned()),
+        source_id: format!("{instance}-thread"),
+        title: Some(instance.to_owned()),
+        participants: Vec::new(),
+        last_message_at: chrono::Utc::now(),
+        unread_count: None,
+        metadata: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn sta_09_consumer_scoped_read() {
+    let authority = TestAuthority::with_records(vec![grant_record(
+        "TA-A",
+        "secret-a",
+        &[Scope::MessagesRead],
+        &["alpha.primary"],
+    )]);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let alpha = Arc::new(GrantProvider {
+        instance: "alpha.primary",
+        thread: grant_thread("alpha.primary", 0xA1),
+        list_calls: AtomicUsize::new(0),
+    });
+    let ops = Arc::new(GrantProvider {
+        instance: "email.ops",
+        thread: grant_thread("email.ops", 0xB1),
+        list_calls: AtomicUsize::new(0),
+    });
+    let auth = AuthSettings {
+        mode: AuthModeSetting::ScopedTokens,
+        scoped: Some(ScopedAuthSettings {
+            authority: authority.clone(),
+            generation_floor: AuthorityGeneration::new(0),
+            clock_skew: ClockSkew::ZERO,
+        }),
+    };
+    let app = create_app_with_auth_settings(
+        vec![
+            alpha.clone() as Arc<dyn MessageProvider>,
+            ops.clone() as Arc<dyn MessageProvider>,
+        ],
+        Arc::new(CountingStore {
+            inner: iris_storage::LocalFsStore::new(tmp.path()),
+            reads: AtomicUsize::new(0),
+        }),
+        Arc::new(NullAudit),
+        None,
+        [],
+        BTreeMap::new(),
+        SseSettings::default(),
+        None,
+        IngestPublicationSettings::default(),
+        Vec::new(),
+        None,
+        auth,
+    );
+
+    let (status, body, _) = send(app, Method::GET, "/threads", Some("secret-a"), None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("alpha.primary"), "body: {body}");
+    assert!(
+        !body.contains("email.ops"),
+        "ungranted source absent: {body}"
+    );
+    assert_eq!(alpha.list_calls(), 1);
+    assert_eq!(ops.list_calls(), 0, "ungranted instance never queried");
 }

@@ -666,6 +666,7 @@ async fn independent_process_reader_sees_the_same_scoped_snapshot() {
             limit: 50,
             cursor: None,
             access_scope: iris_core::DEFAULT_RETAINED_ACCESS_SCOPE.into(),
+            allowed_provider_instances: None,
         })
         .await
         .unwrap();
