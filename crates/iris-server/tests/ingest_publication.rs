@@ -4,7 +4,7 @@
 //! over the durable `LocalFsIngestStore` and the server-owned publisher. The
 //! fixtures are synthetic; no provider, credential or real message is used.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,12 +15,16 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
 use iris_core::{
     AttachmentContent, AttachmentRef, AttachmentStore, AuditEntry, AuditEvent, AuditFilter,
-    AuditLog, Contact, IngestBatch, IngestMutation, IngestScope, IngestScopeRegistration,
-    IngestScopeRegistry, IngestStore, IngestedInboxReader, IrisError, Message, MessageKind,
-    RecordOutcome, Result, Thread, ingested_contact, ingested_message, ingested_thread,
+    AuditLog, AuthorityGeneration, ClientId, ClockSkew, Contact, IngestBatch, IngestMutation,
+    IngestScope, IngestScopeRegistration, IngestScopeRegistry, IngestStore, IngestedInboxReader,
+    IrisError, Message, MessageKind, MintTokenRequest, PrincipalId, PrincipalRevocation,
+    RecordOutcome, Result, Scope, ScopeSet, ScopedTokenAuthority, SourceGrantSet,
+    StoredTokenRecord, Thread, TokenAuthorityError, TokenDigest, TokenGrants, TokenId, TokenState,
+    ingested_contact, ingested_message, ingested_thread,
 };
 use iris_server::{
-    IngestPublicationSettings, SseSettings, create_app_with_ingest_sse_api_token_and_publication,
+    AuthModeSetting, AuthSettings, IngestPublicationSettings, ScopedAuthSettings, SseSettings,
+    create_app_with_auth_settings,
 };
 use iris_storage::LocalFsIngestStore;
 use serde_json::json;
@@ -102,21 +106,134 @@ impl AuditLog for NullAudit {
     }
 }
 
+/// Synthetic durable authority for the publication acceptance app.
+#[derive(Debug, Default)]
+struct PublicationAuthority {
+    records: std::sync::Mutex<Vec<StoredTokenRecord>>,
+}
+
+impl PublicationAuthority {
+    const fn with_records(records: Vec<StoredTokenRecord>) -> Self {
+        Self {
+            records: std::sync::Mutex::new(records),
+        }
+    }
+}
+
+impl ScopedTokenAuthority for PublicationAuthority {
+    fn mint(
+        &self,
+        _request: MintTokenRequest,
+    ) -> std::result::Result<StoredTokenRecord, TokenAuthorityError> {
+        unimplemented!("publication acceptance does not mint")
+    }
+
+    fn update_grants(
+        &self,
+        _token_id: &TokenId,
+        _grants: TokenGrants,
+    ) -> std::result::Result<StoredTokenRecord, TokenAuthorityError> {
+        unimplemented!("publication acceptance does not change grants")
+    }
+
+    fn revoke_token(
+        &self,
+        _token_id: &TokenId,
+        _revoked_at_unix: u64,
+    ) -> std::result::Result<StoredTokenRecord, TokenAuthorityError> {
+        unimplemented!("publication acceptance does not revoke")
+    }
+
+    fn revoke_principal(
+        &self,
+        _principal_id: &PrincipalId,
+        _revoked_at_unix: u64,
+    ) -> std::result::Result<PrincipalRevocation, TokenAuthorityError> {
+        unimplemented!("publication acceptance does not revoke principals")
+    }
+
+    fn find_by_digest(
+        &self,
+        digest: TokenDigest,
+    ) -> std::result::Result<Option<StoredTokenRecord>, TokenAuthorityError> {
+        Ok(self
+            .records
+            .lock()
+            .expect("authority records")
+            .iter()
+            .find(|record| record.digest.ct_eq(digest))
+            .cloned())
+    }
+
+    fn find(
+        &self,
+        token_id: &TokenId,
+    ) -> std::result::Result<Option<StoredTokenRecord>, TokenAuthorityError> {
+        Ok(self
+            .records
+            .lock()
+            .expect("authority records")
+            .iter()
+            .find(|record| record.token_id == *token_id)
+            .cloned())
+    }
+
+    fn authority_generation(
+        &self,
+    ) -> std::result::Result<AuthorityGeneration, TokenAuthorityError> {
+        Ok(AuthorityGeneration::new(1))
+    }
+}
+
+/// One synthetic token holding exactly the ingest and events scopes.
+fn token_record() -> StoredTokenRecord {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock after the epoch")
+        .as_secs();
+    StoredTokenRecord {
+        token_id: TokenId::new("TA-PUBLICATION").expect("token id"),
+        digest: TokenDigest::of_secret(SECRET),
+        principal_id: PrincipalId::new("P-PUBLICATION").expect("principal"),
+        client_id: ClientId::new("C-PUBLICATION").expect("client"),
+        label: None,
+        scopes: ScopeSet::from_scopes([Scope::IngestWrite, Scope::EventsRead, Scope::MessagesRead]),
+        source_grants: SourceGrantSet::all(),
+        issued_at_unix: now.saturating_sub(100),
+        expires_at_unix: now.saturating_add(3_600),
+        revoked_at_unix: None,
+        state: TokenState::Active,
+        authority_generation: AuthorityGeneration::new(1),
+        created_by: PrincipalId::new("OPS").expect("operator"),
+        audit_correlation_id: Uuid::nil(),
+    }
+}
+
 fn app_with(store: Arc<LocalFsIngestStore>, poll_ms: u64) -> axum::Router {
     let ingest: Arc<dyn IngestStore> = store;
-    create_app_with_ingest_sse_api_token_and_publication(
+    let auth = AuthSettings {
+        mode: AuthModeSetting::ScopedTokens,
+        scoped: Some(ScopedAuthSettings {
+            authority: Arc::new(PublicationAuthority::with_records(vec![token_record()])),
+            generation_floor: AuthorityGeneration::new(0),
+            clock_skew: ClockSkew::ZERO,
+        }),
+    };
+    create_app_with_auth_settings(
         Vec::new(),
         Arc::new(NullStore),
         Arc::new(NullAudit),
         Some(ingest),
         [SOURCE.to_owned()],
-        BTreeMap::from([(SOURCE.to_owned(), SECRET.to_owned())]),
         SseSettings {
             heartbeat_interval: Duration::from_secs(30),
         },
         None,
         IngestPublicationSettings::new(Duration::from_millis(poll_ms))
             .expect("synthetic poll interval is valid"),
+        Vec::new(),
+        None,
+        auth,
     )
 }
 
@@ -331,7 +448,13 @@ fn take_frame(buffer: &mut String) -> Option<SseFrame> {
 async fn subscribe(app: &axum::Router, uri: &str) -> SseReader {
     let response = app
         .clone()
-        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -503,6 +626,7 @@ async fn concurrent_commit_and_subscription_loses_no_committed_message() {
     let app = app_with(store.clone(), 50);
     let subscribe_request = Request::builder()
         .uri("/v1/events")
+        .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
         .body(Body::empty())
         .unwrap();
     let ingest = ingest_request(&seeded_batch("event-1"), true);
@@ -541,6 +665,7 @@ async fn concurrent_commit_and_subscription_loses_no_committed_message() {
         .oneshot(
             Request::builder()
                 .uri(format!("/v2/messages/{THREAD_ID}?limit=200"))
+                .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -600,6 +725,7 @@ async fn restart_preserves_committed_history_through_the_durable_reader() {
         .oneshot(
             Request::builder()
                 .uri(format!("/v2/messages/{THREAD_ID}?limit=200"))
+                .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -615,6 +741,7 @@ async fn restart_preserves_committed_history_through_the_durable_reader() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn full_handoff_queue_emits_overflow_and_a_new_snapshot_recovers_every_id() {
     let temp = tempfile::tempdir().unwrap();
     let store = store(&temp);
@@ -710,7 +837,13 @@ async fn full_handoff_queue_emits_overflow_and_a_new_snapshot_recovers_every_id(
         );
         let response = app
             .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);

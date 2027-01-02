@@ -39,10 +39,10 @@ use axum::{
 use iris_core::{
     AuditAction, AuditCaller, AuditEvent, AuthenticatedContext, AuthorityAdmissionError,
     AuthorityGeneration, ClockSkew, CredentialEpoch, PrincipalContext, ReaderGrants,
-    ReaderOperation, Scope, ScopedTokenAuthority, TokenAuthorityError, TokenRejection,
+    ReaderOperation, Scope, ScopedTokenAuthority, SourceId, TokenAuthorityError, TokenRejection,
     parse_bearer_header,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -147,6 +147,20 @@ async fn audit_denial(
         caller: Some(caller),
     };
     let _ = state.audit.record(event).await;
+}
+
+/// Record the uniform scoped-only refusal for one ingest surface.
+///
+/// `POST /ingest` and the MCP `ingest_batch` tool share the same credential
+/// class answer, so their denial-audit entry is composed once.
+async fn audit_ingest_requires_scoped_token(state: &AppState) {
+    audit_denial(
+        state,
+        Some(Operation::IngestBatch),
+        "ingest_requires_scoped_token",
+        AuditCaller::unattributed(),
+    )
+    .await;
 }
 
 /// The configured authorization mode.
@@ -371,7 +385,12 @@ pub async fn authorization_gate(
     let poll_operation = poll_operation_for_path(&path);
 
     if !state.auth_mode.accepts_scoped() {
-        // static_bearer: byte-identical to the previous split behavior.
+        // static_bearer: byte-identical to the previous split behavior, except
+        // that `/ingest` is a scoped-only surface in every mode.
+        if operation == Some(Operation::IngestBatch) {
+            audit_ingest_requires_scoped_token(&state).await;
+            return ingest_requires_scoped_token();
+        }
         if let Some(reader_operation) = poll_operation {
             return run_forward_poll_compatibility(&state, reader_operation, request, next).await;
         }
@@ -395,9 +414,20 @@ pub async fn authorization_gate(
     }
 
     // Scoped-capable modes. The static fast path is intentionally skipped for
-    // the two poll routes: they dispatch through the reader-principal seam, and
-    // the deployment-wide token is not a reader credential.
+    // the two poll routes (they dispatch through the reader-principal seam) and
+    // for `/ingest`, which requires a scoped key with a source grant in every
+    // mode. A presented deployment-wide token is answered explicitly instead of
+    // falling through as an unknown token.
+    if operation == Some(Operation::IngestBatch)
+        && state.auth_mode.accepts_static()
+        && let Some(expected) = state.api_token.as_deref()
+        && static_credential(request.headers(), expected)
+    {
+        audit_ingest_requires_scoped_token(&state).await;
+        return ingest_requires_scoped_token();
+    }
     if poll_operation.is_none()
+        && operation != Some(Operation::IngestBatch)
         && state.auth_mode.accepts_static()
         && let Some(expected) = state.api_token.as_deref()
         && static_credential(request.headers(), expected)
@@ -442,6 +472,9 @@ pub async fn authorization_gate(
             }
             let auth = RequestAuth::Scoped(context);
             request.extensions_mut().insert(auth.clone());
+            if operation == Operation::IngestBatch {
+                return admit_ingest_source(&state, auth, request, next).await;
+            }
             run_with_auth(auth, request, next).await
         }
         ScopedAttempt::NotScoped
@@ -498,27 +531,23 @@ async fn scoped_denial_response(
     }
 }
 
-/// Per-tool scope enforcement for the MCP Streamable HTTP mount.
+/// Per-tool enforcement for the MCP Streamable HTTP mount.
 ///
 /// The outer [`authorization_gate`] has already authenticated the request. The
-/// JSON-RPC `tools/call` name is read from the bounded request body (both the
-/// header-validated and legacy forms) and must hold exactly the same scope as
-/// the equivalent HTTP operation. Protocol methods such as `server/discover`
-/// and `tools/list` require authentication but no operation scope.
+/// JSON-RPC `tools/call` entries are read from the bounded request body and
+/// must hold exactly the same scope as the equivalent HTTP operation. The MCP
+/// mount is also an ingest surface: an `ingest_batch` call composes the same
+/// credential class, body bound and source-grant decisions as `POST /ingest`
+/// before dispatch, so it is never an alternate path around them.
+///
+/// Protocol methods such as `server/discover` and `tools/list` require
+/// authentication but no operation scope.
 pub async fn authorize_mcp_tool(
     State(state): State<AppState>,
     request: Request,
     next: Next,
 ) -> Response {
     if request.method() != Method::POST {
-        return next.run(request).await;
-    }
-    // Compatibility static auth needs no per-tool scope and keeps its exact
-    // previous body path: do not buffer or inspect it.
-    if !matches!(
-        request.extensions().get::<RequestAuth>(),
-        Some(RequestAuth::Scoped(_))
-    ) {
         return next.run(request).await;
     }
     let (parts, body) = request.into_parts();
@@ -532,9 +561,16 @@ pub async fn authorize_mcp_tool(
         )
             .into_response();
     };
-    if let Some(RequestAuth::Scoped(context)) = parts.extensions.get::<RequestAuth>() {
-        for name in tools_call_names(&bytes) {
-            let Some(operation) = Operation::from_generated_name(&name) else {
+    let calls = tools_calls(&bytes);
+    let scoped = parts
+        .extensions
+        .get::<RequestAuth>()
+        .and_then(RequestAuth::scoped);
+    // The same per-operation scope as the equivalent HTTP row, checked before
+    // any ingest argument inspection.
+    if let Some(context) = scoped {
+        for call in &calls {
+            let Some(operation) = Operation::from_generated_name(&call.name) else {
                 // Undeclared tools are rejected by the MCP runtime; there is no
                 // operation scope to enforce.
                 continue;
@@ -551,8 +587,67 @@ pub async fn authorize_mcp_tool(
             }
         }
     }
+    let ingest_calls: Vec<&ToolsCall> = calls
+        .iter()
+        .filter(|call| call.name == Operation::IngestBatch.name())
+        .collect();
+    if let Some(response) = admit_mcp_ingest(&state, scoped, &bytes, &ingest_calls).await {
+        return response;
+    }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
+}
+
+/// Compose the `/ingest` credential class, body bound and source-grant checks
+/// for the MCP `ingest_batch` calls in one bounded request body.
+///
+/// Returns the denial response, or `None` when every call is admitted. The
+/// operation scope was already enforced by [`authorize_mcp_tool`]; a static
+/// compatibility request never reaches this mount's ingest surface. A denial
+/// produces zero store writes and the same secret-free answer as `POST /ingest`.
+async fn admit_mcp_ingest(
+    state: &AppState,
+    scoped: Option<&AuthenticatedContext>,
+    bytes: &[u8],
+    ingest_calls: &[&ToolsCall],
+) -> Option<Response> {
+    if ingest_calls.is_empty() {
+        return None;
+    }
+    // Compatibility static auth never opens ingest, on this surface either.
+    // The refusal depends only on the tool call, never on its arguments.
+    let Some(context) = scoped else {
+        audit_ingest_requires_scoped_token(state).await;
+        return Some(ingest_requires_scoped_token());
+    };
+    // The same bounded body as POST /ingest.
+    if bytes.len() > MAX_INGEST_BODY_BYTES {
+        return Some(ingest_bad_request(
+            "ingest request body exceeds the configured limit",
+        ));
+    }
+    for call in ingest_calls {
+        // A call without a readable `batch.source` cannot name a registered
+        // source; leave it to the shared handler's own 400, which performs no
+        // store write.
+        let Some(source) = ingest_call_source(call) else {
+            continue;
+        };
+        let registered = state.ingest_sources.contains(&source);
+        let granted = SourceId::new(&source)
+            .is_ok_and(|source_id| context.authorize_source(&source_id).is_ok());
+        if !registered || !granted {
+            audit_denial(
+                state,
+                Some(Operation::IngestBatch),
+                "resource_not_granted",
+                caller_for_context(context),
+            )
+            .await;
+            return Some(resource_not_granted());
+        }
+    }
+    None
 }
 
 /// Upper bound on one buffered MCP request body, matching the MCP runtime.
@@ -630,6 +725,102 @@ fn attachment_content_id(path: &str) -> Option<&str> {
         return None;
     }
     Some(id)
+}
+
+/// Upper bound on one buffered `/ingest` body, matching the durable store's
+/// input envelope. The credential is authenticated before this bound is applied.
+const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// The one declared `/ingest` request envelope.
+#[derive(Deserialize)]
+struct IngestEnvelope {
+    batch: IngestSource,
+}
+
+/// The source a batch names, read only to compose the grants check.
+#[derive(Deserialize)]
+struct IngestSource {
+    source: String,
+}
+
+/// Compose the source-registration and source-grant checks for `/ingest`.
+///
+/// The composed order is: the credential was already authenticated and scope
+/// checked by [`authorization_gate`]; this function reads the bounded body,
+/// parses the named source, requires that source to be registered and inside
+/// the token's exact source grants, and only then dispatches to the generated
+/// handler. A denial produces zero store writes and reveals nothing about
+/// another source's registration.
+async fn admit_ingest_source(
+    state: &AppState,
+    auth: RequestAuth,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_INGEST_BODY_BYTES).await else {
+        return ingest_bad_request("ingest request body exceeds the configured limit");
+    };
+    let source = match serde_json::from_slice::<IngestEnvelope>(&bytes) {
+        Ok(envelope) => envelope.batch.source,
+        Err(_) => {
+            return ingest_bad_request(
+                "ingest request body must be a JSON object carrying a batch object with a string source",
+            );
+        }
+    };
+    let registered = state.ingest_sources.contains(&source);
+    let granted = SourceId::new(&source).is_ok_and(|source_id| {
+        auth.scoped()
+            .is_some_and(|context| context.authorize_source(&source_id).is_ok())
+    });
+    if !registered || !granted {
+        let caller = auth
+            .scoped()
+            .map_or_else(AuditCaller::unattributed, caller_for_context);
+        audit_denial(
+            state,
+            Some(Operation::IngestBatch),
+            "resource_not_granted",
+            caller,
+        )
+        .await;
+        return resource_not_granted();
+    }
+    run_with_auth(auth, Request::from_parts(parts, Body::from(bytes)), next).await
+}
+
+/// The uniform 400 for a body that cannot reach the durable store.
+fn ingest_bad_request(error: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": error })),
+    )
+        .into_response()
+}
+
+/// 401 for `/ingest` outside scoped-token admission.
+///
+/// The surface never accepts the deployment-wide static token: a source-granted
+/// scoped key is the only credential class that opens it, so the answer names
+/// the replacement instead of pretending the static token was merely invalid.
+fn ingest_requires_scoped_token() -> Response {
+    let mut response = (
+        StatusCode::UNAUTHORIZED,
+        Json(AuthErrorBody {
+            error: "ingest_requires_scoped_token",
+            error_description: "POST /ingest requires a scoped token carrying iris.ingest.write and an exact source grant; the deployment static bearer does not open ingest".to_owned(),
+        }),
+    )
+        .into_response();
+    if let Ok(value) =
+        header::HeaderValue::from_str("Bearer realm=\"iris\", error=\"invalid_token\"")
+    {
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, value);
+    }
+    response
 }
 
 /// Resolve one scoped credential against durable authority.
@@ -893,33 +1084,65 @@ fn stale_generation_response() -> Response {
         .into_response()
 }
 
-/// The tool names carried by JSON-RPC `tools/call` entries in this body.
-fn tools_call_names(bytes: &[u8]) -> Vec<String> {
+/// One JSON-RPC `tools/call` entry in an MCP request body.
+struct ToolsCall {
+    /// The generated tool name from `params.name`.
+    name: String,
+    /// The raw `params.arguments` value, when present.
+    arguments: Option<Value>,
+}
+
+/// The JSON-RPC `tools/call` entries carried by this body.
+///
+/// Each entry is read from `params.name`/`params.arguments`, the same fields
+/// the Streamable HTTP runtime dispatches. Array nesting is walked defensively
+/// so a JSON-RPC batch wrapper cannot carry an unchecked call past this layer,
+/// even though the pinned runtime currently accepts one message per body.
+/// The body is data only: nothing here follows a client-provided destination.
+fn tools_calls(bytes: &[u8]) -> Vec<ToolsCall> {
     let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Vec::new();
     };
-    let mut names = Vec::new();
-    collect_tools_call_names(&value, &mut names);
-    names
+    let mut calls = Vec::new();
+    collect_tools_calls(&value, &mut calls);
+    calls
 }
 
-fn collect_tools_call_names(value: &Value, names: &mut Vec<String>) {
+fn collect_tools_calls(value: &Value, calls: &mut Vec<ToolsCall>) {
     if let Some(array) = value.as_array() {
         for entry in array {
-            collect_tools_call_names(entry, names);
+            collect_tools_calls(entry, calls);
         }
         return;
     }
     if value.get("method").and_then(Value::as_str) != Some("tools/call") {
         return;
     }
-    if let Some(name) = value
-        .get("params")
-        .and_then(|params| params.get("name"))
-        .and_then(Value::as_str)
-    {
-        names.push(name.to_owned());
-    }
+    let Some(params) = value.get("params") else {
+        return;
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return;
+    };
+    calls.push(ToolsCall {
+        name: name.to_owned(),
+        arguments: params.get("arguments").cloned(),
+    });
+}
+
+/// The batch source named by one `ingest_batch` tool call.
+///
+/// The generated location table routes the single `batch` argument to the
+/// request body, so the source the shared handler will read is exactly
+/// `arguments.batch.source`. A call without that string cannot name a batch
+/// and is left to the handler's own 400, which performs no write.
+fn ingest_call_source(call: &ToolsCall) -> Option<String> {
+    call.arguments
+        .as_ref()?
+        .get("batch")?
+        .get("source")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Current Unix time for token lifetime checks.

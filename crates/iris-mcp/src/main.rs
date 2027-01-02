@@ -106,12 +106,10 @@ async fn main() -> anyhow::Result<()> {
             path.push("ingest");
             path.to_string_lossy().into_owned()
         });
-        let ingest_secrets = config.resolved_ingest_secrets();
         let registry = config.resolved_ingest_scopes()?;
         server.with_ingest(
             Arc::new(iris_storage::LocalFsIngestStore::new(ingest_dir, registry)),
             config.ingest.sources.clone(),
-            ingest_secrets.into_keys(),
         )
     };
     let server = match forward_poll_service(&config, providers)? {

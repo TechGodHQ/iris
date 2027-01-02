@@ -80,19 +80,17 @@ fragment), not in repository-tracked instructions.
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `IRIS_INGEST_URL` | yes | Generic ingest endpoint, for example `https://iris.example.com/ingest` or `http://127.0.0.1:9876/ingest`. If the URL has no path, `/ingest` is appended. |
-| `IRIS_INGEST_TOKEN_ENV` | no | Name of the environment variable that holds the bearer credential. Default `IRIS_INGEST_TOKEN`. The credential value itself is never read from a file or tracked setting by the bridge. |
+| `IRIS_INGEST_TOKEN_ENV` | no | Name of the environment variable that holds the bearer credential: a scoped token minted with `iris token mint` carrying `iris.ingest.write` and an exact source grant. Default `IRIS_INGEST_TOKEN`. The credential value itself is never read from a file or tracked setting by the bridge. |
 | `IRIS_HOOK_STATE_DIR` | no | Same state root used by `enqueue`. |
 
 HTTPS is required for remote endpoints. Plain HTTP is accepted only for a
 loopback host (`localhost`, `127.0.0.0/8`, `::1`) as the explicitly documented
 trusted local transport. Userinfo, query strings and fragments are refused.
 
-The sender credential is the per-source ingest secret configured on the
-server. The bridge never uses the deployment-wide API token. Note that the
-current server applies `IRIS_API_TOKEN`, when set, to every HTTP route before
-the per-source ingest gate; the distinct-credential composition is owned by
-COD-493. For a bridge deployment, enable the ingest gate on a listener where
-the deployment-wide API token is not also required, or wait for that slice.
+The sender credential is a scoped token minted with `iris token mint` that
+carries `iris.ingest.write` and an exact source grant for the declared source.
+The bridge never uses the deployment-wide `IRIS_API_TOKEN`, and the server never
+accepts that static token on `/ingest`.
 
 ## Version probing
 
@@ -181,16 +179,12 @@ iris-claude-hooks uninstall --settings ~/.claude/settings.json --apply  # write
 
 ## Server configuration
 
-Declare the source, its secret environment reference and the installation
-scope. A representative TOML fragment (also under
-`contrib/claude-hooks/examples/iris-ingest.toml.example`):
+Declare the source and its installation scope. A representative TOML fragment
+(also under `contrib/claude-hooks/examples/iris-ingest.toml.example`):
 
 ```toml
 [ingest]
 sources = ["agent_hook"]
-
-[ingest.secrets]
-agent_hook = { env = "IRIS_INGEST_AGENT_HOOK_SECRET" }
 
 [[ingest.scopes]]
 source = "agent_hook"
@@ -199,9 +193,12 @@ registration_id = "reg-claude-code-workstation-1"
 ```
 
 The sender's `IRIS_INGEST_TOKEN` (or the variable named by
-`IRIS_INGEST_TOKEN_ENV`) must hold the same secret the server resolves for the
-source. Generate it in your secret store; never commit it. `registration_id` is
-an opaque operator-generated binding for the logical installation.
+`IRIS_INGEST_TOKEN_ENV`) must hold a scoped token minted with
+`iris token mint --scope iris.ingest.write --source agent_hook` (plus any read or
+send scopes the same caller needs). Per-source ingest secrets are retired; a
+config that still declares `[ingest.secrets]` fails at startup. Generate the
+token once in your secret store; never commit it. `registration_id` is an
+opaque operator-generated binding for the logical installation.
 
 ## Run the sender
 

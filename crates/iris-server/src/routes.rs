@@ -98,8 +98,7 @@ pub fn router(state: AppState) -> Router {
 /// authentication, plus an outer hook that sets the contracted 204 status.
 pub(crate) fn router_with_cors(state: AppState, cors_allowed_origins: Vec<HeaderValue>) -> Router {
     debug_assert_ne!(generated::GENERATED_ROUTES, []);
-    let generated = generated::generated_router()
-        .layer(middleware::from_fn_with_state(state.clone(), ingest_auth));
+    let generated = generated::generated_router();
     let router = Router::new()
         .route("/health", get(health))
         .route("/status", get(status))
@@ -148,69 +147,6 @@ async fn preflight_no_content(request: Request<Body>, next: Next) -> Response {
         *response.status_mut() = StatusCode::NO_CONTENT;
     }
     response
-}
-
-const MAX_INGEST_BODY_BYTES: usize = 1024 * 1024;
-
-#[derive(Deserialize)]
-struct IngestEnvelope {
-    batch: IngestSource,
-}
-
-#[derive(Deserialize)]
-struct IngestSource {
-    source: String,
-}
-
-/// Select and authenticate a configured ingest source before JSON extraction
-/// reaches the generated operation handler or durable store.
-async fn ingest_auth(
-    State(state): State<AppState>,
-    request: Request<axum::body::Body>,
-    next: Next,
-) -> Response {
-    if request.uri().path() != "/ingest" {
-        return next.run(request).await;
-    }
-    let (parts, body) = request.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_INGEST_BODY_BYTES).await else {
-        return bad_request("ingest request body exceeds the configured limit").into_response();
-    };
-    let source = match serde_json::from_slice::<IngestEnvelope>(&bytes) {
-        Ok(envelope) => envelope.batch.source,
-        Err(_) => {
-            return bad_request(
-                "ingest request body must be a JSON object carrying a batch object with a string source",
-            )
-            .into_response()
-        }
-    };
-    if !state.ingest_sources.contains(&source) {
-        return bad_request(format!("ingest source is not configured: {source}")).into_response();
-    }
-    let Some(secret) = state.ingest_secrets.get(&source) else {
-        return unavailable("ingest source secret is not configured");
-    };
-    if state.ingest.is_none() {
-        return unavailable("ingest service is not configured");
-    }
-    let authorization = parts
-        .headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
-    if authorization.is_none_or(|provided| !crate::auth::constant_time_secret_eq(secret, provided))
-    {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
-                error: "invalid or missing bearer authorization".to_string(),
-            }),
-        )
-            .into_response();
-    }
-    next.run(Request::from_parts(parts, Body::from(bytes)))
-        .await
 }
 
 fn unavailable(error: &str) -> Response {
@@ -1772,7 +1708,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -1798,7 +1733,6 @@ mod tests {
             Arc::new(NullAudit),
             None,
             std::iter::empty(),
-            BTreeMap::new(),
             crate::sse::SseSettings::default(),
             Some(api_token.to_owned()),
         )
@@ -1909,22 +1843,142 @@ mod tests {
         }
     }
 
-    fn ingest_state(store: Arc<dyn IngestStore>, secret: &str) -> AppState {
-        ingest_state_with_providers(Vec::new(), store, secret)
+    fn ingest_state(store: Arc<dyn IngestStore>) -> AppState {
+        ingest_state_with_providers(Vec::new(), store)
     }
 
     fn ingest_state_with_providers(
         providers: Vec<FakeProvider>,
         store: Arc<dyn IngestStore>,
-        secret: &str,
     ) -> AppState {
         let mut state = state(providers);
         state.ingest = Some(store);
         state.ingest_sources.insert("alpha".to_owned());
         state
-            .ingest_secrets
-            .insert("alpha".to_owned(), Arc::from(secret));
+    }
+
+    /// Scoped mode over the same ingest store: `/ingest` is admitted only by a
+    /// scoped token carrying `iris.ingest.write` and a source grant.
+    fn ingest_scoped_state(store: Arc<dyn IngestStore>) -> AppState {
+        ingest_scoped_state_with_providers(Vec::new(), store)
+    }
+
+    fn ingest_scoped_state_with_providers(
+        providers: Vec<FakeProvider>,
+        store: Arc<dyn IngestStore>,
+    ) -> AppState {
+        let mut state = ingest_state_with_providers(providers, store);
+        state.auth_mode = crate::auth::AuthModeSetting::ScopedTokens;
+        state.scoped_auth = Some(crate::auth::ScopedAuthSettings {
+            authority: Arc::new(IngestTestAuthority::with_records(vec![
+                ingest_token_record(),
+            ])),
+            generation_floor: iris_core::AuthorityGeneration::new(0),
+            clock_skew: iris_core::ClockSkew::ZERO,
+        });
         state
+    }
+
+    /// Synthetic durable authority for route-level `/ingest` tests.
+    #[derive(Debug, Default)]
+    struct IngestTestAuthority {
+        records: std::sync::Mutex<Vec<iris_core::StoredTokenRecord>>,
+    }
+
+    impl IngestTestAuthority {
+        fn with_records(records: Vec<iris_core::StoredTokenRecord>) -> Self {
+            Self {
+                records: std::sync::Mutex::new(records),
+            }
+        }
+    }
+
+    impl iris_core::ScopedTokenAuthority for IngestTestAuthority {
+        fn mint(
+            &self,
+            _request: iris_core::MintTokenRequest,
+        ) -> Result<iris_core::StoredTokenRecord, iris_core::TokenAuthorityError> {
+            unimplemented!("route-level ingest tests do not mint")
+        }
+
+        fn update_grants(
+            &self,
+            _token_id: &iris_core::TokenId,
+            _grants: iris_core::TokenGrants,
+        ) -> Result<iris_core::StoredTokenRecord, iris_core::TokenAuthorityError> {
+            unimplemented!("route-level ingest tests do not change grants")
+        }
+
+        fn revoke_token(
+            &self,
+            _token_id: &iris_core::TokenId,
+            _revoked_at_unix: u64,
+        ) -> Result<iris_core::StoredTokenRecord, iris_core::TokenAuthorityError> {
+            unimplemented!("route-level ingest tests do not revoke")
+        }
+
+        fn revoke_principal(
+            &self,
+            _principal_id: &iris_core::PrincipalId,
+            _revoked_at_unix: u64,
+        ) -> Result<iris_core::PrincipalRevocation, iris_core::TokenAuthorityError> {
+            unimplemented!("route-level ingest tests do not revoke principals")
+        }
+
+        fn find_by_digest(
+            &self,
+            digest: iris_core::TokenDigest,
+        ) -> Result<Option<iris_core::StoredTokenRecord>, iris_core::TokenAuthorityError> {
+            Ok(self
+                .records
+                .lock()
+                .expect("authority records")
+                .iter()
+                .find(|record| record.digest.ct_eq(digest))
+                .cloned())
+        }
+
+        fn find(
+            &self,
+            token_id: &iris_core::TokenId,
+        ) -> Result<Option<iris_core::StoredTokenRecord>, iris_core::TokenAuthorityError> {
+            Ok(self
+                .records
+                .lock()
+                .expect("authority records")
+                .iter()
+                .find(|record| record.token_id == *token_id)
+                .cloned())
+        }
+
+        fn authority_generation(
+            &self,
+        ) -> Result<iris_core::AuthorityGeneration, iris_core::TokenAuthorityError> {
+            Ok(iris_core::AuthorityGeneration::new(1))
+        }
+    }
+
+    fn ingest_token_record() -> iris_core::StoredTokenRecord {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs();
+        iris_core::StoredTokenRecord {
+            token_id: iris_core::TokenId::new("TA-ROUTE").expect("token id"),
+            digest: iris_core::TokenDigest::of_secret("secret"),
+            principal_id: iris_core::PrincipalId::new("P-ROUTE").expect("principal"),
+            client_id: iris_core::ClientId::new("C-ROUTE").expect("client"),
+            label: None,
+            scopes: iris_core::ScopeSet::from_scopes([iris_core::Scope::IngestWrite]),
+            source_grants: iris_core::SourceGrantSet::all(),
+            issued_at_unix: now.saturating_sub(100),
+            expires_at_unix: now.saturating_add(3_600),
+            revoked_at_unix: None,
+            state: iris_core::TokenState::Active,
+            authority_generation: iris_core::AuthorityGeneration::new(1),
+            created_by: iris_core::PrincipalId::new("OPS").expect("operator"),
+            audit_correlation_id: uuid::Uuid::nil(),
+        }
     }
 
     const RETAINED_THREAD_A: Uuid = Uuid::from_u128(0x913cbb28_cb80_5f5a_a5b2_5c1214e62a7c);
@@ -2048,7 +2102,7 @@ mod tests {
         let batch = ingest_batch("event-1");
         let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
 
-        let unauthorized = router(ingest_state(store.clone(), "secret"))
+        let unauthorized = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2063,7 +2117,7 @@ mod tests {
             IngestOutcome::Applied { .. }
         ));
 
-        let idempotent = router(ingest_state(store.clone(), "secret"))
+        let idempotent = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2078,7 +2132,7 @@ mod tests {
         let mut malformed_batch =
             serde_json::json!({"batch": serde_json::to_value(&batch).unwrap()});
         malformed_batch["batch"]["batch_hash"] = serde_json::json!("caller-supplied");
-        let malformed = router(ingest_state(store.clone(), "secret"))
+        let malformed = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2096,7 +2150,7 @@ mod tests {
             installation_id: "install-routes".to_owned(),
             value: "different".to_owned(),
         });
-        let conflict_response = router(ingest_state(store, "secret"))
+        let conflict_response = router(ingest_scoped_state(store))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2119,7 +2173,7 @@ mod tests {
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path().join("ingest")));
         let audit: Arc<dyn AuditLog> =
             Arc::new(iris_audit::LocalFsAuditLog::new(temp.path().join("audit")));
-        let mut state = ingest_state(store, "synthetic-ingest-secret");
+        let mut state = ingest_scoped_state(store);
         state.audit = audit.clone();
         let body =
             serde_json::to_vec(&serde_json::json!({"batch": ingest_batch("event-audit")})).unwrap();
@@ -2127,7 +2181,7 @@ mod tests {
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, "Bearer synthetic-ingest-secret")
+                    .header(header::AUTHORIZATION, "Bearer secret")
                     .body(axum::body::Body::from(body.clone()))
                     .unwrap(),
             )
@@ -2147,8 +2201,8 @@ mod tests {
         assert_eq!(entries[0].event.source_id.as_deref(), Some("event-audit"));
         assert_eq!(
             entries[0].event.caller,
-            Some(AuditCaller::static_bearer()),
-            "the static-mode gate caller is recorded"
+            Some(AuditCaller::scoped("TA-ROUTE", "P-ROUTE", "C-ROUTE")),
+            "the scoped gate caller is recorded"
         );
         assert_eq!(
             entries[0].event.metadata["installation_id"].as_str(),
@@ -2160,7 +2214,7 @@ mod tests {
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .header(header::AUTHORIZATION, "Bearer synthetic-ingest-secret")
+                    .header(header::AUTHORIZATION, "Bearer secret")
                     .body(axum::body::Body::from(body))
                     .unwrap(),
             )
@@ -2216,7 +2270,7 @@ mod tests {
         batch.mutations.push(IngestMutation::AppendMessage(message));
         let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
 
-        let applied = router(ingest_state(store.clone(), "secret"))
+        let applied = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2228,7 +2282,7 @@ mod tests {
             .unwrap();
         assert_eq!(applied.status(), StatusCode::CREATED);
 
-        let retried = router(ingest_state(store, "secret"))
+        let retried = router(ingest_scoped_state(store))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2249,32 +2303,30 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"batch": ingest_batch("event-2")})).unwrap();
         let mut unknown = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
         unknown["batch"]["source"] = serde_json::json!("unknown");
-        let response = router(ingest_state(store.clone(), "secret"))
+        let response = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
                     .body(Body::from(unknown.to_string()))
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let (_, denied) = error_body(response).await;
+        assert_eq!(denied["error"], "resource_not_granted");
 
-        let mut no_secret = ingest_state(store.clone(), "secret");
-        no_secret.ingest_secrets.clear();
-        let response = router(no_secret)
-            .oneshot(
-                Request::post("/ingest")
-                    .body(Body::from(body.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        let mut no_store = ingest_state(store, "secret");
+        let mut no_store = ingest_scoped_state(store);
         no_store.ingest = None;
         let response = router(no_store)
-            .oneshot(Request::post("/ingest").body(Body::from(body)).unwrap())
+            .oneshot(
+                Request::post("/ingest")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer secret")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2286,7 +2338,7 @@ mod tests {
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
         let bare = serde_json::to_vec(&ingest_batch("event-bare")).unwrap();
 
-        let response = router(ingest_state(store.clone(), "secret"))
+        let response = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2317,7 +2369,7 @@ mod tests {
         let batch = ingest_batch("event-wrong-bearer");
         let body = serde_json::to_vec(&serde_json::json!({"batch": &batch})).unwrap();
 
-        let response = router(ingest_state(store.clone(), "secret"))
+        let response = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2348,7 +2400,7 @@ mod tests {
         let mut body = serde_json::json!({"batch": &batch});
         body["extra_member"] = serde_json::json!("undeclared");
 
-        let response = router(ingest_state(store.clone(), "secret"))
+        let response = router(ingest_scoped_state(store.clone()))
             .oneshot(
                 Request::post("/ingest")
                     .header(header::CONTENT_TYPE, "application/json")
@@ -2508,7 +2560,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -2873,7 +2924,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3535,7 +3585,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3579,7 +3628,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3632,7 +3680,6 @@ mod tests {
             )),
             ingest: Some(store.clone() as Arc<dyn IngestStore>),
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3691,7 +3738,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3838,7 +3884,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3881,7 +3926,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3913,7 +3957,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -3956,7 +3999,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -4006,7 +4048,6 @@ mod tests {
             )),
             ingest: None,
             ingest_sources: std::collections::BTreeSet::new(),
-            ingest_secrets: std::collections::BTreeMap::new(),
             sse: crate::sse::SseSettings::default(),
             replay_broker: crate::replay_broker::ReplayBroker::new(),
             api_token: None,
@@ -4052,7 +4093,6 @@ mod tests {
                     .failing("list_messages"),
             ],
             store.clone(),
-            "secret",
         ));
 
         let seed = retained_batch(
@@ -4081,18 +4121,7 @@ mod tests {
                 IngestMutation::UpsertThread(retained_thread(thread_b, 40)),
             ],
         );
-        let (status, _) = retained_call(
-            app.clone(),
-            Request::post("/ingest")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(
-                    serde_json::to_vec(&serde_json::json!({"batch": &seed})).unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
+        store.apply_batch(seed).await.unwrap();
 
         let (status, first) = retained_call(
             app.clone(),
@@ -4117,18 +4146,7 @@ mod tests {
                 40,
             ))],
         );
-        let (status, _) = retained_call(
-            app.clone(),
-            Request::post("/ingest")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(
-                    serde_json::to_vec(&serde_json::json!({"batch": &next})).unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
+        store.apply_batch(next).await.unwrap();
 
         let (status, second) = retained_call(
             app.clone(),
@@ -4207,7 +4225,6 @@ mod tests {
                     )]),
             ],
             store,
-            "secret",
         ));
         let (status, v1) = retained_call(
             app,
@@ -4225,7 +4242,7 @@ mod tests {
     async fn retained_v2_errors_and_coverage_are_structured() {
         let temp = tempfile::tempdir().unwrap();
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
-        let app = router(ingest_state(store, "secret"));
+        let app = router(ingest_state(store));
         let (status, empty) = retained_call(
             app.clone(),
             Request::get("/v2/threads").body(Body::empty()).unwrap(),
@@ -4265,7 +4282,7 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(invalid_cursor["error"], "retained_cursor_invalid");
 
-        let mut no_store = ingest_state(Arc::new(ingest_store(temp.path().join("nope"))), "secret");
+        let mut no_store = ingest_state(Arc::new(ingest_store(temp.path().join("nope"))));
         no_store.ingest = None;
         let (status, unavailable) = retained_call(
             router(no_store),
@@ -4283,7 +4300,7 @@ mod tests {
         let message_one = Uuid::from_u128(0xc32a3d34_fc41_5db5_842a_84929bd91953);
         let message_two = Uuid::from_u128(0x8dbd5bee_168c_5aa2_b59f_6978bd620287);
         let store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
-        let app = router(ingest_state(store, "secret"));
+        let app = router(ingest_state(store.clone()));
         let seed = retained_batch(
             "event-1",
             vec![
@@ -4292,18 +4309,7 @@ mod tests {
                 IngestMutation::AppendMessage(retained_message(message_two, thread_id, "two", 20)),
             ],
         );
-        let (status, _) = retained_call(
-            app.clone(),
-            Request::post("/ingest")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer secret")
-                .body(Body::from(
-                    serde_json::to_vec(&serde_json::json!({"batch": &seed})).unwrap(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
+        store.apply_batch(seed).await.unwrap();
         let (status, first) = retained_call(
             app,
             Request::get(format!("/v2/messages/{thread_id}?limit=1"))
@@ -4315,7 +4321,7 @@ mod tests {
         let cursor = first["next_cursor"].as_str().unwrap().to_owned();
 
         let restarted_store: Arc<dyn IngestStore> = Arc::new(ingest_store(temp.path()));
-        let restarted = router(ingest_state(restarted_store, "secret"));
+        let restarted = router(ingest_state(restarted_store));
         let (status, second) = retained_call(
             restarted.clone(),
             Request::get(format!("/v2/messages/{thread_id}?limit=1&cursor={cursor}"))

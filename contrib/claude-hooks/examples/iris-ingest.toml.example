@@ -1,12 +1,10 @@
 # Iris server-side ingest configuration for the Claude Code hook bridge.
-# Merge into the server's iris.toml; the secret is referenced by environment
-# variable name and must never be written here.
+# Merge into the server's iris.toml. `/ingest` takes a scoped token with
+# `iris.ingest.write` and an exact source grant; per-source ingest secrets are
+# retired and a `[ingest.secrets]` table is a startup error.
 
 [ingest]
 sources = ["agent_hook"]
-
-[ingest.secrets]
-agent_hook = { env = "IRIS_INGEST_AGENT_HOOK_SECRET" }
 
 [[ingest.scopes]]
 source = "agent_hook"

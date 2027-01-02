@@ -10,27 +10,128 @@
 //!
 //! No network, credential or real message is used.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use chrono::{TimeZone, Utc};
 use iris_core::{
-    AcceptedOutboundIdentity, Attachment, AuditFilter, AuditLog, Contact, ForwardPolling,
-    IngestBatch, IngestMutation, IngestScope, IngestScopeRegistration, IngestScopeRegistry,
-    IngestStore, IngestedInboxReader, Message, MessageKind, MessageProvider, OutboundAttachment,
-    OutboundCaptureConflict, OutboundCaptureFailure, OutboundMessage, ProviderDescriptor,
-    ReconciliationKey, RetainedOperation, RetainedQuery, RetainedQueryResult, ThreadFilter,
-    ingested_contact, ingested_message, ingested_thread,
+    AcceptedOutboundIdentity, Attachment, AuditFilter, AuditLog, AuthorityGeneration, ClientId,
+    ClockSkew, Contact, ForwardPolling, IngestBatch, IngestMutation, IngestScope,
+    IngestScopeRegistration, IngestScopeRegistry, IngestStore, IngestedInboxReader, Message,
+    MessageKind, MessageProvider, MintTokenRequest, OutboundAttachment, OutboundCaptureConflict,
+    OutboundCaptureFailure, OutboundMessage, PrincipalId, PrincipalRevocation, ProviderDescriptor,
+    ReconciliationKey, RetainedOperation, RetainedQuery, RetainedQueryResult, Scope, ScopeSet,
+    ScopedTokenAuthority, SourceGrantSet, StoredTokenRecord, ThreadFilter, TokenAuthorityError,
+    TokenDigest, TokenGrants, TokenId, TokenState, ingested_contact, ingested_message,
+    ingested_thread,
 };
 use iris_providers::capture::SendCaptureError;
 use iris_providers::mock::MockProvider;
-use iris_server::SseSettings;
+use iris_server::{AuthModeSetting, AuthSettings, ScopedAuthSettings, SseSettings};
 use iris_storage::{LocalFsIngestStore, LocalFsStore};
 use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
+
+/// Synthetic durable authority for the HTTP schema-conformance ingest check.
+#[derive(Debug)]
+struct SchemaAuthority {
+    records: Mutex<Vec<StoredTokenRecord>>,
+}
+
+impl SchemaAuthority {
+    fn with_secret(secret: &str) -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after the epoch")
+            .as_secs();
+        Self {
+            records: Mutex::new(vec![StoredTokenRecord {
+                token_id: TokenId::new("TA-SCHEMA").expect("token id"),
+                digest: TokenDigest::of_secret(secret),
+                principal_id: PrincipalId::new("P-SCHEMA").expect("principal"),
+                client_id: ClientId::new("C-SCHEMA").expect("client"),
+                label: None,
+                scopes: ScopeSet::from_scopes([Scope::IngestWrite]),
+                source_grants: SourceGrantSet::all(),
+                issued_at_unix: now.saturating_sub(100),
+                expires_at_unix: now.saturating_add(3_600),
+                revoked_at_unix: None,
+                state: TokenState::Active,
+                authority_generation: AuthorityGeneration::new(1),
+                created_by: PrincipalId::new("OPS").expect("operator"),
+                audit_correlation_id: Uuid::nil(),
+            }]),
+        }
+    }
+}
+
+impl ScopedTokenAuthority for SchemaAuthority {
+    fn mint(
+        &self,
+        _request: MintTokenRequest,
+    ) -> std::result::Result<StoredTokenRecord, TokenAuthorityError> {
+        unimplemented!("schema conformance does not mint")
+    }
+
+    fn update_grants(
+        &self,
+        _token_id: &TokenId,
+        _grants: TokenGrants,
+    ) -> std::result::Result<StoredTokenRecord, TokenAuthorityError> {
+        unimplemented!("schema conformance does not change grants")
+    }
+
+    fn revoke_token(
+        &self,
+        _token_id: &TokenId,
+        _revoked_at_unix: u64,
+    ) -> std::result::Result<StoredTokenRecord, TokenAuthorityError> {
+        unimplemented!("schema conformance does not revoke")
+    }
+
+    fn revoke_principal(
+        &self,
+        _principal_id: &PrincipalId,
+        _revoked_at_unix: u64,
+    ) -> std::result::Result<PrincipalRevocation, TokenAuthorityError> {
+        unimplemented!("schema conformance does not revoke principals")
+    }
+
+    fn find_by_digest(
+        &self,
+        digest: TokenDigest,
+    ) -> std::result::Result<Option<StoredTokenRecord>, TokenAuthorityError> {
+        Ok(self
+            .records
+            .lock()
+            .expect("authority records")
+            .iter()
+            .find(|record| record.digest.ct_eq(digest))
+            .cloned())
+    }
+
+    fn find(
+        &self,
+        token_id: &TokenId,
+    ) -> std::result::Result<Option<StoredTokenRecord>, TokenAuthorityError> {
+        Ok(self
+            .records
+            .lock()
+            .expect("authority records")
+            .iter()
+            .find(|record| record.token_id == *token_id)
+            .cloned())
+    }
+
+    fn authority_generation(
+        &self,
+    ) -> std::result::Result<AuthorityGeneration, TokenAuthorityError> {
+        Ok(AuthorityGeneration::new(1))
+    }
+}
 
 /// Models declared by the committed contract document.
 fn contract_models() -> Map<String, Value> {
@@ -505,15 +606,25 @@ async fn check_ingest_outcome(validator: &SchemaValidator<'_>, temp: &tempfile::
     ));
     let attachments = Arc::new(LocalFsStore::new(temp.path().join("attachments")));
     let providers: Vec<Arc<dyn MessageProvider>> = Vec::new();
-    let app = iris_server::create_app_with_ingest_sse_and_api_token(
+    let app = iris_server::create_app_with_auth_settings(
         providers,
         attachments,
         audit,
         Some(store),
         ["mock".to_string()],
-        BTreeMap::from([("mock".to_string(), "schema-test-secret".to_string())]),
         SseSettings::default(),
         None,
+        iris_server::IngestPublicationSettings::default(),
+        Vec::new(),
+        None,
+        AuthSettings {
+            mode: AuthModeSetting::ScopedTokens,
+            scoped: Some(ScopedAuthSettings {
+                authority: Arc::new(SchemaAuthority::with_secret("schema-test-secret")),
+                generation_floor: AuthorityGeneration::new(0),
+                clock_skew: ClockSkew::ZERO,
+            }),
+        },
     );
     let body = serde_json::to_vec(&json!({ "batch": batch })).unwrap();
     let response = app

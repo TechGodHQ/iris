@@ -149,11 +149,14 @@ produces the health thread, contact and message described under
 
 ## Credential separation
 
-The ingest bearer token is its own credential, provisioned locally in
-`~/.config/herdr-iris-bridge/env` as `IRIS_INGEST_TOKEN` (a non-empty single-line
-token). It is not stored in the repository, the systemd unit or the spool, and it
-is never logged. **Never reuse Telegram, OpenAI or Instagram credentials for the
-bridge.**
+The ingest bearer credential is a scoped token minted with
+`iris token mint --scope iris.ingest.write --source herdr`, provisioned locally
+in `~/.config/herdr-iris-bridge/env` as `IRIS_INGEST_TOKEN` (a non-empty
+single-line token). It is not stored in the repository, the systemd unit or the
+spool, and it is never logged. **Never reuse Telegram, OpenAI or Instagram
+credentials for the bridge.** The deployment-wide `IRIS_API_TOKEN`, when set,
+keeps protecting the other routes and never opens `/ingest`; per-source ingest
+secrets are retired.
 
 `IRIS_INGEST_INSTALLATION_ID` is a non-secret identifier, not a credential. It
 must match the installation identifier declared in the Iris server's

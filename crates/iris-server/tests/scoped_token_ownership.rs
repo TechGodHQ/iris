@@ -12,7 +12,7 @@
 //! effect sources a denied request could reach.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -572,7 +572,6 @@ fn fixture() -> Fixture {
         }),
         None,
         [],
-        BTreeMap::new(),
         SseSettings::default(),
         None,
         IngestPublicationSettings::default(),

@@ -7,7 +7,6 @@
 //! application with **zero** configured providers, proving the reader answers
 //! from durable storage without a provider call.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -65,7 +64,6 @@ fn app(
         audit,
         ingest,
         [],
-        BTreeMap::new(),
         SseSettings::default(),
         None,
     )

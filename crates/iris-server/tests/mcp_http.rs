@@ -5,7 +5,7 @@
 //! bearer protection and Origin rejection. Modeled on Hydra's
 //! `examples/notes/tests/mcp_http.rs`.
 
-use std::{collections::BTreeMap, fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
+use std::{fmt::Write as _, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
 use chrono::{TimeZone, Utc};
@@ -136,7 +136,6 @@ fn app_with(
         audit,
         None,
         [],
-        BTreeMap::new(),
         SseSettings::default(),
         api_token.map(str::to_owned),
     )

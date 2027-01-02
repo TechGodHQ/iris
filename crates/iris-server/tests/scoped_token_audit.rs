@@ -11,7 +11,6 @@
 //! provider, and no network or real message is used.
 
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -188,7 +187,6 @@ fn fixture(authority: Arc<TestAuthority>, audit_root: &std::path::Path) -> Fixtu
         audit.clone(),
         None,
         [],
-        BTreeMap::new(),
         SseSettings::default(),
         None,
         IngestPublicationSettings::default(),

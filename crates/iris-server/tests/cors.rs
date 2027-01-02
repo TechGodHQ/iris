@@ -1,6 +1,5 @@
 //! CORS allowlist behavior for the public HTTP surface.
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -146,7 +145,6 @@ fn app_with_cors(
         Arc::new(NullAudit),
         None,
         std::iter::empty(),
-        BTreeMap::new(),
         SseSettings {
             heartbeat_interval: Duration::from_millis(50),
         },
