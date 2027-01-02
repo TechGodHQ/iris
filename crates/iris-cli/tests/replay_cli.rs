@@ -244,9 +244,10 @@ struct RunningWatch {
 fn launch_watch(base_url: &str, args: &[&str]) -> RunningWatch {
     let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
     command
-        .arg("watch")
+        .args(["--mode", "remote", "watch"])
         .args(args)
         .env("IRIS_SERVER_URL", base_url)
+        .env("IRIS_API_KEY", "synthetic-watch-key")
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -301,8 +302,17 @@ async fn next_request(rx: &mut mpsc::UnboundedReceiver<String>, label: &str) -> 
 async fn run_watch_error(base_url: &str, cursor: &str) -> (String, String, i32) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_iris"));
     command
-        .args(["watch", "--provider", "fake", "--cursor", cursor])
+        .args([
+            "--mode",
+            "remote",
+            "watch",
+            "--provider",
+            "fake",
+            "--cursor",
+            cursor,
+        ])
         .env("IRIS_SERVER_URL", base_url)
+        .env("IRIS_API_KEY", "synthetic-watch-key")
         .kill_on_drop(true);
     let output = timeout(FIXTURE_TIMEOUT, command.output())
         .await
