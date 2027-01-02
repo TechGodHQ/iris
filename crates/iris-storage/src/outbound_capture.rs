@@ -207,6 +207,7 @@ mod tests {
                 source_id: Some(occurrence_id.into()),
                 timestamp,
                 metadata: json!({"operation": "send_message"}),
+                caller: None,
             }),
         }
     }

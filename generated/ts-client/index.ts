@@ -28,7 +28,15 @@ export interface Attachment {
 export type AttachmentContentStatus = "complete" | "reference_only" | "mixed" | "not_applicable";
 
 /** Declared response model `AuditAction`. */
-export type AuditAction = "normalize" | "send" | "fetch_attachment";
+export type AuditAction = "normalize" | "send" | "fetch_attachment" | "ingest" | "authorization_denied";
+
+/** Declared response model `AuditCaller`. */
+export interface AuditCaller {
+  auth_mode: "scoped_token" | "static_bearer" | "local" | "system" | "unattributed";
+  client_id?: string | null;
+  principal_id?: string | null;
+  token_id?: string | null;
+}
 
 /** Declared response model `AuditEntry`. */
 export interface AuditEntry {
@@ -44,6 +52,7 @@ export type AuditEntryList = AuditEntry[];
 /** Declared response model `AuditEvent`. */
 export interface AuditEvent {
   action: AuditAction;
+  caller?: AuditCaller;
   metadata: JsonValue;
   provider: string;
   source_id: string | null;
@@ -334,6 +343,8 @@ export interface AuditQueryParams {
   since?: string;
   until?: string;
   source_id?: string;
+  principal_id?: string;
+  token_id?: string;
   limit?: number;
 }
 
@@ -530,6 +541,12 @@ export class IrisClient {
     }
     if (params.source_id !== undefined) {
       url.searchParams.set("source_id", String(params.source_id));
+    }
+    if (params.principal_id !== undefined) {
+      url.searchParams.set("principal_id", String(params.principal_id));
+    }
+    if (params.token_id !== undefined) {
+      url.searchParams.set("token_id", String(params.token_id));
     }
     if (params.limit !== undefined) {
       url.searchParams.set("limit", String(params.limit));

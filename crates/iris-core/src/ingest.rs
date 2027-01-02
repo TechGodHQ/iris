@@ -1058,6 +1058,7 @@ mod tests {
                 source_id: Some("event-1".into()),
                 timestamp: Utc.timestamp_opt(1_700_000_000, 0).unwrap(),
                 metadata: json!({"nested": {"z": 2, "a": 1}}),
+                caller: None,
             }),
         }
     }

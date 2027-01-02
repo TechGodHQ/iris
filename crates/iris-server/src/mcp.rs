@@ -139,6 +139,7 @@ pub fn mcp_http_router(state: AppState) -> anyhow::Result<Router> {
         tools,
         hydra_mcp_http::OriginPolicy::RejectPresented,
     );
+    let middleware_state = state.clone();
     let runtime = hydra_mcp_http::router(config, move |name, args| {
         let state = state.clone();
         let locations = locations.clone();
@@ -148,5 +149,8 @@ pub fn mcp_http_router(state: AppState) -> anyhow::Result<Router> {
     // The outer authorization gate has already authenticated this request.
     // This inner layer enforces the same per-operation scope as the equivalent
     // HTTP row for every JSON-RPC `tools/call`.
-    Ok(runtime.layer(axum::middleware::from_fn(crate::auth::authorize_mcp_tool)))
+    Ok(runtime.layer(axum::middleware::from_fn_with_state(
+        middleware_state,
+        crate::auth::authorize_mcp_tool,
+    )))
 }

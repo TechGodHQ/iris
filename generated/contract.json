@@ -49,9 +49,48 @@
       "enum": [
         "normalize",
         "send",
-        "fetch_attachment"
+        "fetch_attachment",
+        "ingest",
+        "authorization_denied"
       ],
       "type": "string"
+    },
+    "AuditCaller": {
+      "additionalProperties": false,
+      "properties": {
+        "auth_mode": {
+          "enum": [
+            "scoped_token",
+            "static_bearer",
+            "local",
+            "system",
+            "unattributed"
+          ],
+          "type": "string"
+        },
+        "client_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "principal_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "auth_mode"
+      ],
+      "type": "object"
     },
     "AuditEntry": {
       "additionalProperties": false,
@@ -92,6 +131,9 @@
       "properties": {
         "action": {
           "$ref": "#/models/AuditAction"
+        },
+        "caller": {
+          "$ref": "#/models/AuditCaller"
         },
         "metadata": {},
         "provider": {
@@ -673,7 +715,7 @@
       "output_type": "Vec<AuditEntry>",
       "parameters": [
         {
-          "description": "Include only this action (`normalize`, `send`, or `fetch_attachment`).",
+          "description": "Include only this action (`normalize`, `send`, `fetch_attachment`, `ingest`, or `authorization_denied`).",
           "location": "query",
           "name": "action",
           "required": false,
@@ -685,6 +727,13 @@
           "name": "limit",
           "required": false,
           "type": "u32"
+        },
+        {
+          "description": "Include only entries attributed to this stable principal id.",
+          "location": "query",
+          "name": "principal_id",
+          "required": false,
+          "type": "string"
         },
         {
           "description": "Include only events emitted by this provider.",
@@ -704,6 +753,13 @@
           "description": "Include only this provider-specific source ID.",
           "location": "query",
           "name": "source_id",
+          "required": false,
+          "type": "string"
+        },
+        {
+          "description": "Include only entries attributed to this token instance id.",
+          "location": "query",
+          "name": "token_id",
           "required": false,
           "type": "string"
         },
