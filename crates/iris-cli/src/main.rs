@@ -7,8 +7,12 @@ mod generated {
         "/../../generated/cli.rs"
     ));
 }
+mod invocation;
+mod remote;
 
 use clap::{Parser, Subcommand};
+
+use invocation::InvocationMode;
 
 mod watch;
 
@@ -21,6 +25,17 @@ mod token;
     long_about = "Iris normalizes messages from multiple sources (Telegram, SMS, Email, etc.) into a unified API."
 )]
 struct Cli {
+    /// Invocation mode: `local` runs in-process with local configuration and
+    /// no key; `remote` calls an explicit HTTP server with a key.
+    #[arg(
+        long,
+        global = true,
+        env = "IRIS_CLI_MODE",
+        value_enum,
+        default_value_t = InvocationMode::Local,
+        hide_env_values = true
+    )]
+    mode: InvocationMode,
     /// Protected launcher channel directory supplied by the launch wrapper for
     /// direct CLI reader proofs. Poll commands fail closed without it.
     #[arg(
@@ -46,32 +61,38 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> anyhow::Result<std::process::ExitCode> {
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
     let Cli {
+        mode,
         command,
         launch_channel,
     } = cli;
 
-    match command {
+    let exit = match command {
         Commands::Generated(command) => {
             iris_audit::with_local_caller_if_unset(commands::execute_generated(
                 command,
                 launch_channel.as_deref(),
+                mode,
             ))
-            .await
+            .await?
         }
-        Commands::Serve(args) => commands::serve(args).await,
+        Commands::Serve(args) => {
+            commands::serve(args).await?;
+            std::process::ExitCode::SUCCESS
+        }
         Commands::Token(args) => match token::execute(args).await {
-            Ok(()) => Ok(()),
+            Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("iris token: {error}");
                 std::process::exit(error.exit_code());
             }
         },
-    }
+    };
+    Ok(exit)
 }
 
 #[cfg(test)]
