@@ -119,8 +119,12 @@ impl McpServer {
         match method {
             "initialize" => Ok(json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+                "instructions": "Local-process authority: this stdio host runs Iris in-process with local \
+                                 configuration and no remote token. Remote MCP over HTTP is not \
+                                 implemented in this binary; use `iris serve` (POST /mcp) or the local \
+                                 stdio host.",
             })),
             "notifications/initialized" => Ok(Value::Null),
             "tools/list" => tools_list_result(),

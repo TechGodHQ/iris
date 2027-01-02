@@ -17,6 +17,8 @@ use iris_providers::retained::{RetainedQueryService, retained_error_json};
 use iris_storage::OwnerAcquisition;
 
 use crate::generated;
+use crate::invocation::{InvocationMode, resolve_remote_target};
+use crate::{remote, watch};
 
 /// Default bind address for `iris serve`.
 pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:9876";
@@ -53,32 +55,85 @@ fn get_providers_from_path(
     }
 }
 
-/// Execute a generated API operation command.
+/// Execute a generated API operation command in the declared invocation mode.
+///
+/// `local` runs in-process with local configuration and local-process
+/// authority. `remote` sends the operation to the explicitly configured HTTP
+/// server with a key; it never falls back to local execution when the address
+/// or key is missing. `watch` has no local implementation and is rejected in
+/// local mode instead of quietly calling a server.
 pub async fn execute_generated(
     command: generated::GeneratedCommand,
     launch_channel: Option<&std::path::Path>,
-) -> anyhow::Result<()> {
+    mode: InvocationMode,
+) -> anyhow::Result<std::process::ExitCode> {
     // `describe` never reaches a provider or the runtime: the generated
     // helper prints the compiled-in contract and returns the process exit
-    // code (0 on success, 2 for an unknown operation name).
+    // code (0 on success, 2 for an unknown operation name). Contract metadata
+    // is local in every invocation mode.
     if let Some(exit_code) = command.describe() {
-        if exit_code != 0 {
-            std::process::exit(exit_code);
-        }
-        return Ok(());
+        return Ok(std::process::ExitCode::from(
+            u8::try_from(exit_code).unwrap_or(2),
+        ));
     }
-    match command {
-        // `include_cursor` is intentionally CLI-only and therefore omitted by
-        // `parameters_json()`. Keep the typed generated argument here so the
-        // runtime can honor the output mode without leaking it into HTTP.
-        generated::GeneratedCommand::Watch(args) => subscribe_events(args).await,
-        command => {
-            execute_generated_operation(
-                command.operation_name(),
-                command.parameters_json(),
-                launch_channel,
-            )
-            .await
+    match mode {
+        InvocationMode::Local => match command {
+            generated::GeneratedCommand::Watch(_) => {
+                eprintln!(
+                    "iris: subscribe_events is a remote operation; run with --mode remote \
+                     (IRIS_SERVER_URL and a key are required)"
+                );
+                Ok(std::process::ExitCode::from(2))
+            }
+            command => {
+                // `include_cursor` is intentionally CLI-only and therefore
+                // omitted by `parameters_json()`; watch never reaches here.
+                execute_generated_operation(
+                    command.operation_name(),
+                    command.parameters_json(),
+                    launch_channel,
+                )
+                .await?;
+                Ok(std::process::ExitCode::SUCCESS)
+            }
+        },
+        InvocationMode::Remote => {
+            let target = match resolve_remote_target() {
+                Ok(target) => target,
+                Err(error) => {
+                    eprintln!("iris: {error}");
+                    return Ok(std::process::ExitCode::from(2));
+                }
+            };
+            match command {
+                generated::GeneratedCommand::Watch(args) => {
+                    Ok(watch::watch_target(args, target.base_url(), target.api_key()).await?)
+                }
+                generated::GeneratedCommand::SendMessage(args) => {
+                    match remote::execute_send_message(&args, &target).await {
+                        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+                        Err(error) => {
+                            eprintln!("iris: {error}");
+                            Ok(error.exit_code())
+                        }
+                    }
+                }
+                command => {
+                    match remote::execute_operation(
+                        command.operation_name(),
+                        &command.parameters_json(),
+                        &target,
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(std::process::ExitCode::SUCCESS),
+                        Err(error) => {
+                            eprintln!("iris: {error}");
+                            Ok(error.exit_code())
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -101,7 +156,6 @@ async fn execute_generated_operation(
         "send_message" => send_message(serde_json::from_value(parameters)?).await,
         "audit_query" => audit_query(serde_json::from_value(parameters)?).await,
         "ingest_batch" => ingest_batch(serde_json::from_value(parameters)?).await,
-        "subscribe_events" => subscribe_events(serde_json::from_value(parameters)?).await,
         other => {
             anyhow::bail!("generated operation is not implemented by the CLI runtime: {other}")
         }
@@ -566,18 +620,6 @@ async fn ingest_batch(args: generated::IngestBatchArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `subscribe_events` — the generated `iris watch` surface.
-///
-/// Streams `GET /v1/events` from `IRIS_SERVER_URL` (default
-/// `http://127.0.0.1:9876`): every `message` JSON is written unchanged as
-/// one stdout line by default, or as a `{cursor, message}` checkpoint envelope
-/// with `--include-cursor`; `error` diagnostics go to stderr, and the
-/// process exits non-zero when the selected stream or all aggregate
-/// branches terminate in error. See [`crate::watch`].
-async fn subscribe_events(args: generated::WatchArgs) -> anyhow::Result<()> {
-    crate::watch::watch(args).await
-}
-
 async fn query_audit_entries(
     audit: &std::sync::Arc<dyn AuditLog>,
     args: generated::AuditQueryArgs,
@@ -850,15 +892,6 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use iris_core::{AuditAction, AuditEvent};
-
-    #[test]
-    fn watch_default_url_matches_serve_default_bind() {
-        assert_eq!(
-            crate::watch::DEFAULT_SERVER_URL,
-            format!("http://{DEFAULT_SERVE_BIND}"),
-            "iris watch's default URL and iris serve's default bind must stay aligned"
-        );
-    }
 
     #[tokio::test]
     async fn audit_query_returns_filtered_entries_from_the_cli_runtime() {
